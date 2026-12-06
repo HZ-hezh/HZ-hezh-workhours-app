@@ -1,0 +1,995 @@
+import {
+  isValidDateString,
+  parseTimeToMinutes,
+} from '../core/date.js';
+import {
+  DEFAULT_RULE_SNAPSHOT,
+  formatMinutesToChineseDuration,
+} from '../core/calc.js';
+import {
+  CONFLICT_POLICIES,
+  ITEM_ROLES,
+  extractBatchDaySegments,
+  mergeBatchItemsIntoPlan,
+  removeBatchItem,
+  setBatchDayLocation,
+  setBatchDayLunchPreset,
+  setBatchItemRole,
+  toggleBatchDayTwoSegments,
+  setBatchDayConflictPolicy,
+  applyOvernightMerge,
+  updateBatchItemFields,
+} from '../core/batch.js';
+import {
+  parseBatchPhotosSerial,
+  UNRECOGNIZED_TIME_MESSAGE,
+} from '../core/photo-parse.js';
+import {
+  escapeHtml,
+  showToast,
+  setVisible,
+  openSheet,
+  openConfirmDialog,
+  openPhotoViewer,
+  renderLunchPresetBar,
+  formatCandidateSourcesLabel,
+  formatChineseWeekday,
+} from './components.js';
+
+const PENDING_REASON_TEXT = {
+  conflict: '识别到多个候选日期，请点选或手动选择归档日期',
+  missing_date: '未识别到拍摄日期，请手动选择（选定后自动归档）',
+};
+
+const CONFLICT_POLICY_OPTIONS = [
+  { value: CONFLICT_POLICIES.APPEND_ATTACHMENTS, label: '仅追加为附件（默认）' },
+  { value: CONFLICT_POLICIES.OVERWRITE, label: '覆盖当日记录' },
+  { value: CONFLICT_POLICIES.SKIP, label: '跳过当日' },
+];
+
+function formatLocationSourcesLabel(sources = []) {
+  const list = Array.isArray(sources) ? sources.map((s) => String(s).toUpperCase()) : [];
+  if (list.includes('PHOTO_META')) return '水印记录';
+  if (list.includes('WATERMARK_OCR')) return '水印识别';
+  if (list.includes('EXIF_GPS')) return '常用地点匹配';
+  if (list.includes('OFFLINE_GEO')) return '照片坐标地区';
+  if (list.includes('REVERSE_GEO')) return '定位地址解析';
+  if (list.includes('EXIF')) return '照片信息';
+  if (list.includes('OCR')) return '文字识别';
+  return '本地识别';
+}
+
+/**
+ * Opens the local serial batch photo import sheet.
+ * Reuses single-photo time/date/location recognition (watermark OCR + offline EXIF GPS),
+ * auto-archives photos by date with photo-by-photo display, flags unrecognized photos for
+ * instant inline fine-tuning without blocking other photos, preserves incremental re-uploads,
+ * intercepts duplicates strictly by active DB contentHash + current pending queue,
+ * and provides corner delete icons on every photo.
+ */
+export function openBatchImportFlow(store) {
+  store.beginDraft('batch-import');
+
+  let closed = false;
+  let parsing = false;
+  let committing = false;
+  let abortController = null;
+  let plan = null;
+  let ocrWarning = '';
+  let dupWarning = '';
+  const customLunchOpenDates = new Set();
+
+  // Map itemId -> objectURL for thumbnails; revoked per-item on delete or all on close
+  const thumbUrls = new Map();
+
+  const revokeThumb = (itemId) => {
+    const url = thumbUrls.get(itemId);
+    if (url) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+      thumbUrls.delete(itemId);
+    }
+  };
+
+  const revokeAllThumbs = () => {
+    for (const url of thumbUrls.values()) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }
+    thumbUrls.clear();
+  };
+
+  const getThumbUrl = (item) => {
+    if (thumbUrls.has(item.id)) {
+      return thumbUrls.get(item.id);
+    }
+    const blob = item.photoData?.blob || item.blob || null;
+    if (!blob) return null;
+    const url = URL.createObjectURL(blob);
+    thumbUrls.set(item.id, url);
+    return url;
+  };
+
+  /**
+   * Collects active photo file hashes freshly from IndexedDB (`photos` verified against
+   * `photo_blobs`, excluding cleaned/missing/deleted photos) plus current pending batch items'
+   * raw `contentHash` ONLY (never re-compressed `blobHash` to avoid false collisions).
+   */
+  const collectFreshExistingHashes = async () => {
+    const hashes = new Set();
+    if (typeof store.getActivePhotoHashes === 'function') {
+      const dbActive = await store.getActivePhotoHashes();
+      for (const h of dbActive.hashes || []) {
+        hashes.add(h);
+      }
+    } else {
+      const state = store.getState();
+      for (const p of state.photos || []) {
+        if (!p || p.cleaned || p.missingFile) continue;
+        if (p.contentHash) {
+          hashes.add(p.contentHash);
+        } else if (p.blobHash) {
+          hashes.add(p.blobHash);
+        }
+      }
+    }
+    if (plan) {
+      for (const item of plan.pendingItems || []) {
+        if (item.contentHash) hashes.add(item.contentHash);
+      }
+      for (const group of plan.dayGroups || []) {
+        for (const item of group.items || []) {
+          if (item.contentHash) hashes.add(item.contentHash);
+        }
+      }
+    }
+    return hashes;
+  };
+
+  const bodyEl = document.createElement('div');
+  bodyEl.style.display = 'flex';
+  bodyEl.style.flexDirection = 'column';
+  bodyEl.style.gap = '14px';
+
+  // Top file selector & progress box
+  const topBox = document.createElement('div');
+  topBox.style.display = 'flex';
+  topBox.style.flexDirection = 'column';
+  topBox.style.gap = '10px';
+  topBox.innerHTML = `
+    <label class="btn btn-primary btn-block" style="position:relative;overflow:hidden;">
+      <span data-role="batch-file-label">选择多张相册照片（不叠水印）</span>
+      <input type="file" accept="image/*" multiple style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" data-testid="batch-file-input" />
+    </label>
+    <div class="settings-hint">逐张识别拍摄日期、时间与定位地址并自动按日期归档，原图不叠水印，支持多次追加照片与单张微调。</div>
+    <div data-role="progress-box" hidden style="display:none;flex-direction:column;gap:8px;">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;">
+        <span data-role="progress-text">准备解析…</span>
+        <button type="button" class="btn btn-danger btn-sm" data-role="cancel-parse">取消</button>
+      </div>
+      <div class="progress-bar">
+        <div class="progress-fill" data-role="progress-fill" style="width: 0%"></div>
+      </div>
+    </div>
+    <div class="photo-dup-warning" data-role="dup-warning" hidden style="display:none;"></div>
+    <div class="batch-overnight-banner" data-role="ocr-warning" hidden style="display:none;"></div>
+  `;
+  bodyEl.appendChild(topBox);
+
+  const contentBox = document.createElement('div');
+  contentBox.style.display = 'flex';
+  contentBox.style.flexDirection = 'column';
+  contentBox.style.gap = '14px';
+  bodyEl.appendChild(contentBox);
+
+  // Footer
+  const commitBtn = document.createElement('button');
+  commitBtn.type = 'button';
+  commitBtn.className = 'btn btn-primary btn-block';
+  commitBtn.dataset.testid = 'batch-commit-btn';
+  commitBtn.textContent = '一键确认入库';
+  commitBtn.disabled = true;
+
+  const sheet = openSheet({
+    title: '一键批量导图',
+    bodyEl,
+    footerEl: commitBtn,
+    onClose: () => {
+      if (closed) return;
+      closed = true;
+      if (abortController) {
+        abortController.abort();
+        abortController = null;
+      }
+      plan = null;
+      dupWarning = '';
+      ocrWarning = '';
+      customLunchOpenDates.clear();
+      revokeAllThumbs();
+      store.endDraft('batch-import');
+    },
+  });
+
+  const fileInput = topBox.querySelector('[data-testid="batch-file-input"]');
+  const fileLabelEl = topBox.querySelector('[data-role="batch-file-label"]');
+  const progressBox = topBox.querySelector('[data-role="progress-box"]');
+  const progressText = topBox.querySelector('[data-role="progress-text"]');
+  const progressFill = topBox.querySelector('[data-role="progress-fill"]');
+  const cancelParseBtn = topBox.querySelector('[data-role="cancel-parse"]');
+  const dupWarningEl = topBox.querySelector('[data-role="dup-warning"]');
+  const ocrWarningEl = topBox.querySelector('[data-role="ocr-warning"]');
+
+  function handleRemoveItem(itemId) {
+    if (!plan) return;
+    try {
+      plan = removeBatchItem(plan, itemId);
+      dupWarning = '';
+      revokeThumb(itemId);
+      renderPlan();
+    } catch (err) {
+      showToast(err?.message || '删除照片失败', 'error');
+    }
+  }
+
+  function handleInlineFieldUpdate(itemId, patch) {
+    if (!plan) return;
+    try {
+      plan = updateBatchItemFields(plan, itemId, patch);
+      renderPlan();
+    } catch (err) {
+      showToast(err?.message || '更新照片信息失败', 'error');
+    }
+  }
+
+  function updateCommitButtonState() {
+    const hasAnyItems = Boolean(
+      plan && ((plan.pendingItems?.length || 0) > 0 || (plan.dayGroups?.length || 0) > 0),
+    );
+    fileLabelEl.textContent = hasAnyItems
+      ? '继续添加相册照片（保留已选）'
+      : '选择多张相册照片（不叠水印）';
+
+    if (parsing || committing || !plan) {
+      commitBtn.disabled = true;
+      return;
+    }
+    const activeDayCount = plan.dayGroups.filter(
+      (g) => g.conflictPolicy !== CONFLICT_POLICIES.SKIP,
+    ).length;
+    commitBtn.disabled = activeDayCount === 0;
+    commitBtn.textContent =
+      activeDayCount > 0
+        ? `一键确认入库（${activeDayCount} 天）`
+        : '一键确认入库';
+  }
+
+  function renderPlan() {
+    contentBox.innerHTML = '';
+
+    if (dupWarning) {
+      dupWarningEl.textContent = dupWarning;
+      setVisible(dupWarningEl, true);
+    } else {
+      setVisible(dupWarningEl, false);
+    }
+
+    if (ocrWarning) {
+      ocrWarningEl.textContent = ocrWarning;
+      setVisible(ocrWarningEl, true);
+    } else {
+      setVisible(ocrWarningEl, false);
+    }
+
+    if (!plan) {
+      contentBox.innerHTML = `
+        <div class="empty-state">
+          <p>选择多张打卡照片后，系统会自动按日期归档、识别上下班时间与地点，并检测跨夜班次。</p>
+        </div>
+      `;
+      updateCommitButtonState();
+      return;
+    }
+
+    if (plan.pendingItems.length === 0 && plan.dayGroups.length === 0) {
+      contentBox.innerHTML = `
+        <div class="empty-state">
+          <p>暂无待导入的照片，请继续选择图片。</p>
+        </div>
+      `;
+      updateCommitButtonState();
+      return;
+    }
+
+    // 1. Lightweight inline adjustment area ONLY for photos missing a shooting date
+    if (plan.pendingItems.length > 0) {
+      const pendingSection = document.createElement('section');
+      pendingSection.className = 'batch-section';
+      pendingSection.dataset.testid = 'batch-pending-section';
+
+      const heading = document.createElement('h3');
+      heading.style.fontSize = '14px';
+      heading.style.fontWeight = '700';
+      heading.textContent = `待微调（${plan.pendingItems.length} 张 · 未识别拍摄日期）`;
+      pendingSection.appendChild(heading);
+
+      const subHint = document.createElement('div');
+      subHint.className = 'settings-hint';
+      subHint.textContent = '选择日期后会自动归档到对应日期，不影响下方其他已识别照片入库。';
+      pendingSection.appendChild(subHint);
+
+      for (const item of plan.pendingItems) {
+        const card = document.createElement('div');
+        card.className = 'batch-pending-card';
+        card.dataset.itemId = item.id;
+        card.dataset.testid = 'batch-pending-item';
+
+        const thumbUrl = getThumbUrl(item);
+        const reasonText =
+          PENDING_REASON_TEXT[item.pendingReason] || '未识别到拍摄日期，请手动选择';
+        const hasValidTime = parseTimeToMinutes(item.time) !== null;
+
+        const header = document.createElement('div');
+        header.className = 'batch-item-row';
+        header.style.borderTop = 'none';
+        header.style.padding = '0';
+        header.innerHTML = `
+          <div class="photo-thumb" style="cursor:pointer;" data-action="view-thumb">
+            ${
+              thumbUrl
+                ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" />`
+                : `<div class="photo-placeholder" style="min-height:0;padding:4px;">无图</div>`
+            }
+            <button type="button" class="photo-delete-btn" data-action="delete-batch-photo" data-testid="delete-batch-photo" aria-label="删除照片">×</button>
+          </div>
+          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;">
+            <strong style="font-size:14px;word-break:break-all;">${escapeHtml(item.fileName || '未命名照片')}</strong>
+            <div class="batch-adjust-warn">${escapeHtml(reasonText)}</div>
+            <div style="font-size:12.5px;color:${hasValidTime ? 'var(--ink-muted)' : 'var(--amber)'};">
+              ${hasValidTime ? `识别时间：${escapeHtml(item.time)}` : escapeHtml(UNRECOGNIZED_TIME_MESSAGE)}
+            </div>
+            ${
+              item.locationName
+                ? `<div><span class="tag ${item.locationSource === 'gps' ? 'tag-gps' : 'tag-manual'}">地点：${escapeHtml(item.locationName)}</span></div>`
+                : item.locationStatus
+                  ? `<div style="font-size:12px;color:var(--ink-muted);">${escapeHtml(item.locationStatus)}</div>`
+                  : ''
+            }
+          </div>
+        `;
+
+        const thumbEl = header.querySelector('[data-action="view-thumb"]');
+        if (thumbEl && thumbUrl) {
+          thumbEl.addEventListener('click', () => {
+            openPhotoViewer({ url: thumbUrl, title: item.fileName || '照片预览' });
+          });
+        }
+
+        header.querySelector('[data-action="delete-batch-photo"]').addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          handleRemoveItem(item.id);
+        });
+
+        card.appendChild(header);
+
+        // Candidate date chips -> instant auto-archive on click
+        if (Array.isArray(item.dateCandidates) && item.dateCandidates.length > 0) {
+          const candLabel = document.createElement('div');
+          candLabel.style.fontSize = '12px';
+          candLabel.style.fontWeight = '600';
+          candLabel.textContent = '候选日期（点击即自动归档）：';
+          card.appendChild(candLabel);
+
+          const chips = document.createElement('div');
+          chips.className = 'candidate-chips';
+          for (const c of item.dateCandidates) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'pill';
+            chip.textContent = `${c.value} · ${formatCandidateSourcesLabel(c.sources, { isSecondary: Boolean(c.isSecondary) })}`;
+            chip.addEventListener('click', () => {
+              handleInlineFieldUpdate(item.id, { workDate: c.value });
+            });
+            chips.appendChild(chip);
+          }
+          card.appendChild(chips);
+        }
+
+        // Candidate time chips -> instant update on click
+        if (Array.isArray(item.timeCandidates) && item.timeCandidates.length > 0) {
+          const candLabel = document.createElement('div');
+          candLabel.style.fontSize = '12px';
+          candLabel.style.fontWeight = '600';
+          candLabel.textContent = '候选时间（点击采用）：';
+          card.appendChild(candLabel);
+
+          const chips = document.createElement('div');
+          chips.className = 'candidate-chips';
+          for (const c of item.timeCandidates) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = `pill${item.time === c.value ? ' active' : ''}`;
+            chip.textContent = `${c.value} · ${formatCandidateSourcesLabel(c.sources, { isSecondary: Boolean(c.isSecondary) })}`;
+            chip.addEventListener('click', () => {
+              handleInlineFieldUpdate(item.id, { time: c.value });
+            });
+            chips.appendChild(chip);
+          }
+          card.appendChild(chips);
+        }
+
+        // Inline date/time inputs -> auto-archive immediately on date change (ZERO confirm buttons!)
+        const manualRow = document.createElement('div');
+        manualRow.className = 'form-row-inline';
+        manualRow.innerHTML = `
+          <div class="form-row">
+            <label class="form-label" style="font-size:12px;">选择日期（自动归档）</label>
+            <input type="date" class="input" value="${escapeHtml(isValidDateString(item.workDate) ? item.workDate : '')}" aria-label="归档日期" data-role="pending-date" data-testid="pending-date-input" />
+          </div>
+          <div class="form-row">
+            <label class="form-label" style="font-size:12px;">拍摄时间（可选）</label>
+            <input type="time" class="input" value="${escapeHtml(hasValidTime ? item.time : '')}" aria-label="拍摄时间" data-role="pending-time" data-testid="pending-time-input" />
+          </div>
+        `;
+        const dateInp = manualRow.querySelector('[data-role="pending-date"]');
+        const timeInp = manualRow.querySelector('[data-role="pending-time"]');
+        dateInp.addEventListener('change', () => {
+          if (isValidDateString(dateInp.value)) {
+            handleInlineFieldUpdate(item.id, {
+              workDate: dateInp.value,
+              time: parseTimeToMinutes(timeInp.value) !== null ? timeInp.value : item.time ?? null,
+            });
+          }
+        });
+        timeInp.addEventListener('change', () => {
+          const val = timeInp.value;
+          if (val === '' || parseTimeToMinutes(val) !== null) {
+            handleInlineFieldUpdate(item.id, { time: val || null });
+          }
+        });
+        card.appendChild(manualRow);
+
+        pendingSection.appendChild(card);
+      }
+
+      contentBox.appendChild(pendingSection);
+    }
+
+    // 2. Auto-Archived Per-Day Group Cards (photo-by-photo display)
+    if (plan.dayGroups.length > 0) {
+      const daysSection = document.createElement('section');
+      daysSection.className = 'batch-section';
+      daysSection.dataset.testid = 'batch-days-section';
+
+      const heading = document.createElement('h3');
+      heading.style.fontSize = '14px';
+      heading.style.fontWeight = '700';
+      heading.textContent = `按日期自动归档（${plan.dayGroups.length} 天）`;
+      daysSection.appendChild(heading);
+
+      for (const group of plan.dayGroups) {
+        const card = document.createElement('div');
+        card.className = 'batch-card';
+        card.dataset.workDate = group.workDate;
+
+        const hasShiftRole = group.items.some(
+          (i) =>
+            i.role === ITEM_ROLES.CLOCK_IN ||
+            i.role === ITEM_ROLES.CLOCK_OUT ||
+            i.role === ITEM_ROLES.SEG2_CLOCK_IN ||
+            i.role === ITEM_ROLES.SEG2_CLOCK_OUT,
+        );
+        const previewLabel = group.previewCalc
+          ? `预计 ${formatMinutesToChineseDuration(group.previewCalc.totalMinutes)}`
+          : hasShiftRole
+            ? '单卡待补'
+            : '仅附件';
+
+        const cardHead = document.createElement('div');
+        cardHead.style.display = 'flex';
+        cardHead.style.alignItems = 'center';
+        cardHead.style.justifyContent = 'space-between';
+        cardHead.style.gap = '8px';
+        cardHead.innerHTML = `
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong>${escapeHtml(group.workDate)} ${escapeHtml(formatChineseWeekday(group.workDate))}</strong>
+            ${!group.scheduledWorkday ? '<span class="tag tag-last">非应出勤</span>' : ''}
+            ${group.splitTwoSegments ? '<span class="tag tag-gps">两段上班</span>' : ''}
+          </div>
+          <span style="font-size:13px;font-weight:700;color:var(--primary);" data-testid="batch-day-total">${escapeHtml(previewLabel)}</span>
+        `;
+        card.appendChild(cardHead);
+
+        // Explicit lunch deduction & regular/overtime breakdown (Req 2)
+        if (group.previewCalc) {
+          const breakdownEl = document.createElement('div');
+          breakdownEl.style.fontSize = '12.5px';
+          breakdownEl.style.color = 'var(--ink-muted)';
+          breakdownEl.dataset.testid = 'batch-day-breakdown';
+          const segText =
+            Array.isArray(group.previewSegments) && group.previewSegments.length > 1
+              ? ` · 共 ${group.previewSegments.length} 段`
+              : '';
+          breakdownEl.textContent = `正常 ${formatMinutesToChineseDuration(group.previewCalc.regularMinutes)} · 加班 ${formatMinutesToChineseDuration(group.previewCalc.overtimeMinutes)} · 扣午休 ${group.previewCalc.lunchDeductedMinutes} 分钟${segText}`;
+          card.appendChild(breakdownEl);
+        }
+
+        // Segment overlap error banner (Req 8)
+        if (group.segmentOverlapError) {
+          const overlapEl = document.createElement('div');
+          overlapEl.className = 'photo-dup-warning';
+          overlapEl.dataset.testid = 'batch-segment-overlap-error';
+          overlapEl.textContent = group.segmentOverlapError;
+          card.appendChild(overlapEl);
+        }
+
+        // Overnight merge suggestion banner
+        if (group.overnightSuggestion) {
+          const sug = group.overnightSuggestion;
+          const banner = document.createElement('div');
+          banner.className = 'batch-overnight-banner';
+          banner.innerHTML = `
+            <span>疑似跨夜下班（${escapeHtml(sug.itemTime)}）</span>
+            <button type="button" class="btn btn-primary btn-sm" data-action="merge-overnight">${escapeHtml(sug.buttonText)}</button>
+          `;
+          banner.querySelector('[data-action="merge-overnight"]').addEventListener('click', () => {
+            try {
+              plan = applyOvernightMerge(plan, group.workDate, sug.itemId, sug.targetDate);
+              renderPlan();
+              showToast(`已归入 ${sug.targetDate} 作为跨夜下班`, 'success');
+            } catch (err) {
+              showToast(err?.message || '跨夜合并失败', 'error');
+            }
+          });
+          card.appendChild(banner);
+        }
+
+        // Existing record conflict policy selector (default: append_attachments)
+        if (group.hasExistingRecord) {
+          const hasOvernightItem = group.items.some((it) => it.isOvernightMerged);
+          const conflictRow = document.createElement('div');
+          conflictRow.className = 'form-row';
+          conflictRow.innerHTML = `
+            <span class="form-label">当日已有记录，处理方式：</span>
+            <select class="select" data-role="conflict-policy" aria-label="当日冲突处理方式">
+              ${CONFLICT_POLICY_OPTIONS.map(
+                (opt) =>
+                  `<option value="${escapeHtml(opt.value)}"${group.conflictPolicy === opt.value ? ' selected' : ''}>${escapeHtml(opt.label)}</option>`,
+              ).join('')}
+            </select>
+            ${
+              hasOvernightItem && group.conflictPolicy === CONFLICT_POLICIES.APPEND_ATTACHMENTS
+                ? '<div class="settings-hint">若需将跨夜卡写入该日下班时间，可切换为「覆盖当日记录」（会保留原上班时间）。</div>'
+                : ''
+            }
+          `;
+          const sel = conflictRow.querySelector('[data-role="conflict-policy"]');
+          sel.addEventListener('change', () => {
+            try {
+              plan = setBatchDayConflictPolicy(plan, group.workDate, sel.value);
+              renderPlan();
+            } catch (err) {
+              showToast(err?.message || '切换策略失败', 'error');
+            }
+          });
+          card.appendChild(conflictRow);
+        }
+
+        // Editable per-day recognized location row + candidate chips
+        const locRow = document.createElement('div');
+        locRow.className = 'form-row';
+        const locSourceTag =
+          group.locationSource === 'gps' && group.locationName
+            ? '<span class="tag tag-gps">定位识别</span>'
+            : group.locationName
+              ? '<span class="tag tag-manual">已识别/填写</span>'
+              : '<span class="tag tag-empty">未填写</span>';
+        locRow.innerHTML = `
+          <label class="form-label">
+            <span>打卡地点</span>
+            ${locSourceTag}
+          </label>
+          <input type="text" class="input" placeholder="自动识别定位地址或手动填写（可留空）" value="${escapeHtml(group.locationName || '')}" data-role="batch-day-location" data-testid="batch-day-location" />
+        `;
+        const locInp = locRow.querySelector('[data-role="batch-day-location"]');
+        locInp.addEventListener('input', () => {
+          const val = locInp.value;
+          try {
+            plan = setBatchDayLocation(
+              plan,
+              group.workDate,
+              val,
+              val.trim() ? 'manual' : 'empty',
+            );
+          } catch {
+            // ignore transient edit errors
+          }
+        });
+        locInp.addEventListener('change', () => {
+          const val = locInp.value;
+          try {
+            plan = setBatchDayLocation(
+              plan,
+              group.workDate,
+              val,
+              val.trim() ? 'manual' : 'empty',
+            );
+            renderPlan();
+          } catch (err) {
+            showToast(err?.message || '更新地点失败', 'error');
+          }
+        });
+
+        if (Array.isArray(group.locationCandidates) && group.locationCandidates.length > 0) {
+          const locChips = document.createElement('div');
+          locChips.className = 'candidate-chips';
+          for (const cand of group.locationCandidates) {
+            const candVal = typeof cand === 'string' ? cand : cand?.value;
+            const candSources = typeof cand === 'string' ? [] : cand?.sources || [];
+            if (!candVal) continue;
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = `pill${group.locationName === candVal ? ' active' : ''}`;
+            chip.textContent =
+              candSources.length > 0
+                ? `${candVal} · ${formatLocationSourcesLabel(candSources)}`
+                : candVal;
+            chip.addEventListener('click', () => {
+              const src =
+                candSources.includes('EXIF_GPS') || candSources.includes('REVERSE_GEO')
+                  ? 'gps'
+                  : 'manual';
+              plan = setBatchDayLocation(plan, group.workDate, candVal, src);
+              renderPlan();
+            });
+            locChips.appendChild(chip);
+          }
+          locRow.appendChild(locChips);
+        }
+        card.appendChild(locRow);
+
+        // Compact lunch preset pills + optional manual 2-segment split button (Req 2 & 8)
+        if (
+          group.conflictPolicy === CONFLICT_POLICIES.CREATE ||
+          group.conflictPolicy === CONFLICT_POLICIES.OVERWRITE
+        ) {
+          const lunchBar = renderLunchPresetBar({
+            ruleSnapshot: group.ruleSnapshot,
+            baseLunchStart: plan.baseLunchStart,
+            compact: true,
+            allowCustom: true,
+            forceCustomOpen: customLunchOpenDates.has(group.workDate),
+            showCustomMinutes: true,
+            shiftSegments: extractBatchDaySegments(group, plan.existingByDate),
+            onChange: (nextSnapshot, key) => {
+              try {
+                if (key === 'custom') {
+                  customLunchOpenDates.add(group.workDate);
+                  plan = setBatchDayLunchPreset(plan, group.workDate, {
+                    preset: 'custom',
+                    lunchStart: nextSnapshot.lunchStart,
+                    lunchEnd: nextSnapshot.lunchEnd,
+                  });
+                } else {
+                  customLunchOpenDates.delete(group.workDate);
+                  plan = setBatchDayLunchPreset(plan, group.workDate, key);
+                }
+                renderPlan();
+              } catch (err) {
+                showToast(err?.message || '更新午休失败', 'error');
+              }
+            },
+          });
+          card.appendChild(lunchBar.el);
+
+          const timedCount = group.items.filter(
+            (it) => parseTimeToMinutes(it.time) !== null,
+          ).length;
+          if (timedCount >= 4 || group.splitTwoSegments) {
+            const splitBtn = document.createElement('button');
+            splitBtn.type = 'button';
+            splitBtn.className = 'btn btn-secondary btn-sm btn-block';
+            splitBtn.dataset.testid = 'btn-toggle-two-segments';
+            splitBtn.textContent = group.splitTwoSegments
+              ? '合并为一段上班'
+              : '拆分为两段上班（当日有 4 张及以上带时间照片）';
+            splitBtn.addEventListener('click', () => {
+              try {
+                plan = toggleBatchDayTwoSegments(plan, group.workDate);
+                renderPlan();
+              } catch (err) {
+                showToast(err?.message || '切换两段上班失败', 'error');
+              }
+            });
+            card.appendChild(splitBtn);
+          }
+        }
+
+        // Photo-by-photo display within this day group
+        const itemsWrap = document.createElement('div');
+
+        for (const item of group.items) {
+          const row = document.createElement('div');
+          row.className = 'batch-item-row';
+          row.dataset.itemId = item.id;
+          const thumbUrl = getThumbUrl(item);
+          const hasValidTime = parseTimeToMinutes(item.time) !== null;
+          const hasMultiTimes = Array.isArray(item.timeCandidates) && item.timeCandidates.length > 1;
+          const showInlineTimeAdjust = !hasValidTime || hasMultiTimes || Boolean(item.needsTimeAdjust);
+
+          const roleButtonsHtml = group.splitTwoSegments
+            ? `
+                <button type="button" class="pill${item.role === ITEM_ROLES.CLOCK_IN ? ' active' : ''}" data-role-val="${ITEM_ROLES.CLOCK_IN}"${!hasValidTime ? ' disabled' : ''}>1段上</button>
+                <button type="button" class="pill${item.role === ITEM_ROLES.CLOCK_OUT ? ' active' : ''}" data-role-val="${ITEM_ROLES.CLOCK_OUT}"${!hasValidTime ? ' disabled' : ''}>1段下</button>
+                <button type="button" class="pill${item.role === ITEM_ROLES.SEG2_CLOCK_IN ? ' active' : ''}" data-role-val="${ITEM_ROLES.SEG2_CLOCK_IN}"${!hasValidTime ? ' disabled' : ''}>2段上</button>
+                <button type="button" class="pill${item.role === ITEM_ROLES.SEG2_CLOCK_OUT ? ' active' : ''}" data-role-val="${ITEM_ROLES.SEG2_CLOCK_OUT}"${!hasValidTime ? ' disabled' : ''}>2段下</button>
+                <button type="button" class="pill${item.role === ITEM_ROLES.ATTACHMENT ? ' active' : ''}" data-role-val="${ITEM_ROLES.ATTACHMENT}">附件</button>
+              `
+            : `
+                <button type="button" class="pill${item.role === ITEM_ROLES.CLOCK_IN ? ' active' : ''}" data-role-val="${ITEM_ROLES.CLOCK_IN}"${!hasValidTime ? ' disabled' : ''}>上班</button>
+                <button type="button" class="pill${item.role === ITEM_ROLES.CLOCK_OUT ? ' active' : ''}" data-role-val="${ITEM_ROLES.CLOCK_OUT}"${!hasValidTime ? ' disabled' : ''}>下班</button>
+                <button type="button" class="pill${item.role === ITEM_ROLES.ATTACHMENT ? ' active' : ''}" data-role-val="${ITEM_ROLES.ATTACHMENT}">附件</button>
+              `;
+
+          row.innerHTML = `
+            <div class="photo-thumb" style="cursor:pointer;" data-action="view-thumb">
+              ${
+                thumbUrl
+                  ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" />`
+                  : `<div class="photo-placeholder" style="min-height:0;padding:4px;">无图</div>`
+              }
+              <button type="button" class="photo-delete-btn" data-action="delete-batch-photo" data-testid="delete-batch-photo" aria-label="删除照片">×</button>
+            </div>
+            <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="tag tag-empty">${escapeHtml(group.workDate)}</span>
+                <strong data-role="batch-item-time">${escapeHtml(hasValidTime ? item.time : '未识别时间')}</strong>
+                ${item.isOvernightMerged ? '<span class="tag tag-last">次日跨夜</span>' : ''}
+                <span style="font-size:12px;color:var(--ink-muted);word-break:break-all;">${escapeHtml(item.fileName || '相册图片')}</span>
+              </div>
+              ${
+                item.locationName
+                  ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <span class="tag ${item.locationSource === 'gps' ? 'tag-gps' : 'tag-manual'}" data-role="batch-item-location">地点：${escapeHtml(item.locationName)}</span>
+                    </div>`
+                  : item.locationStatus
+                    ? `<div style="font-size:12px;color:var(--ink-muted);">${escapeHtml(item.locationStatus)}</div>`
+                    : ''
+              }
+              ${
+                !hasValidTime
+                  ? `<div class="batch-adjust-warn" data-testid="batch-item-time-unrecognized">${escapeHtml(UNRECOGNIZED_TIME_MESSAGE)}</div>`
+                  : ''
+              }
+              <div data-role="item-inline-adjust" style="${showInlineTimeAdjust ? 'display:flex;flex-direction:column;gap:6px;' : 'display:none;'}"></div>
+              <div class="pill-group">${roleButtonsHtml}</div>
+            </div>
+          `;
+
+          const thumbEl = row.querySelector('[data-action="view-thumb"]');
+          if (thumbEl && thumbUrl) {
+            thumbEl.addEventListener('click', () => {
+              openPhotoViewer({ url: thumbUrl, title: `${group.workDate} ${item.time || ''}` });
+            });
+          }
+
+          row.querySelector('[data-action="delete-batch-photo"]').addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            handleRemoveItem(item.id);
+          });
+
+          if (showInlineTimeAdjust) {
+            const adjustBox = row.querySelector('[data-role="item-inline-adjust"]');
+            if (Array.isArray(item.timeCandidates) && item.timeCandidates.length > 0) {
+              const candChips = document.createElement('div');
+              candChips.className = 'candidate-chips';
+              for (const c of item.timeCandidates) {
+                const chip = document.createElement('button');
+                chip.type = 'button';
+                chip.className = `pill${item.time === c.value ? ' active' : ''}`;
+                chip.textContent = `${c.value} · ${formatCandidateSourcesLabel(c.sources, { isSecondary: Boolean(c.isSecondary) })}`;
+                chip.addEventListener('click', () => {
+                  handleInlineFieldUpdate(item.id, { time: c.value });
+                });
+                candChips.appendChild(chip);
+              }
+              adjustBox.appendChild(candChips);
+            }
+
+            const timeEditInp = document.createElement('input');
+            timeEditInp.type = 'time';
+            timeEditInp.className = 'input';
+            timeEditInp.value = hasValidTime ? item.time : '';
+            timeEditInp.setAttribute('aria-label', '手动调整拍摄时间');
+            timeEditInp.dataset.role = 'item-time-adjust';
+            timeEditInp.dataset.testid = 'batch-item-time-input';
+            timeEditInp.addEventListener('change', () => {
+              const val = timeEditInp.value;
+              if (val === '' || parseTimeToMinutes(val) !== null) {
+                handleInlineFieldUpdate(item.id, { time: val || null });
+              }
+            });
+            adjustBox.appendChild(timeEditInp);
+          }
+
+          row.querySelectorAll('[data-role-val]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const nextRole = btn.dataset.roleVal;
+              if (nextRole === item.role) return;
+              try {
+                plan = setBatchItemRole(plan, group.workDate, item.id, nextRole);
+                renderPlan();
+              } catch (err) {
+                showToast(err?.message || '角色切换失败', 'error');
+              }
+            });
+          });
+
+          itemsWrap.appendChild(row);
+        }
+
+        card.appendChild(itemsWrap);
+        daysSection.appendChild(card);
+      }
+
+      contentBox.appendChild(daysSection);
+    }
+
+    updateCommitButtonState();
+  }
+
+  cancelParseBtn.addEventListener('click', () => {
+    if (abortController) {
+      abortController.abort();
+    }
+  });
+
+  // Incremental merge (preserves existing photos & edits, auto-archives dated photos)
+  fileInput.addEventListener('change', async (ev) => {
+    const files = Array.from(ev.target.files || []);
+    ev.target.value = '';
+    if (files.length === 0) return;
+
+    if (abortController) {
+      abortController.abort();
+    }
+
+    ocrWarning = '';
+    dupWarning = '';
+    parsing = true;
+    updateCommitButtonState();
+
+    abortController = new AbortController();
+    setVisible(progressBox, true);
+    progressBox.style.display = 'flex';
+    progressText.textContent = `正在解析第 0 / ${files.length} 张…`;
+    progressFill.style.width = '0%';
+    renderPlan();
+
+    const preState = store.getState();
+    const existingHashes = await collectFreshExistingHashes();
+    if (closed) return;
+
+    try {
+      const result = await parseBatchPhotosSerial(files, {
+        signal: abortController.signal,
+        savedLocations: preState.locations || [],
+        existingHashes,
+        nowMs: Date.now(),
+        onProgress: ({ index, total, fileName }) => {
+          if (closed) return;
+          const pct = total > 0 ? Math.round((index / total) * 100) : 0;
+          progressText.textContent = `正在解析第 ${index} / ${total} 张：${fileName || ''}`;
+          progressFill.style.width = `${pct}%`;
+        },
+      });
+
+      if (closed) return;
+
+      parsing = false;
+      abortController = null;
+      setVisible(progressBox, false);
+
+      if (result.ocrFailed && result.errorMessage) {
+        ocrWarning = result.errorMessage;
+      }
+
+      // Duplicate photo interception warning banner & toast
+      if (Array.isArray(result.duplicates) && result.duplicates.length > 0) {
+        const names = result.duplicates.map((d) => d.fileName || '未命名照片').join('、');
+        dupWarning = `已拦截 ${result.duplicates.length} 张重复照片（${names}），不能重复导入相同照片`;
+        showToast(dupWarning, 'warning', 4000);
+      }
+
+      const state = store.getState();
+      const defaultRuleSnapshot =
+        state.settings?.defaultRuleSnapshot || DEFAULT_RULE_SNAPSHOT;
+
+      if (Array.isArray(result.items) && result.items.length > 0) {
+        plan = mergeBatchItemsIntoPlan(plan, result.items, {
+          existingByDate: state.recordsByDate || {},
+          dayOverrides: state.dayOverrides || {},
+          defaultRuleSnapshot,
+          weekendWorkMode: state.settings?.weekendWorkMode || 'overtime',
+          baseLunchStart: defaultRuleSnapshot.lunchStart || '12:00',
+          autoArchiveDateOnly: true,
+        });
+      }
+
+      if (result.cancelled) {
+        showToast(
+          result.items?.length > 0
+            ? `已取消，保留已解析的 ${result.items.length} 张照片`
+            : '已取消本次批量解析',
+          'info',
+        );
+      }
+
+      renderPlan();
+    } catch (err) {
+      if (closed) return;
+      parsing = false;
+      abortController = null;
+      setVisible(progressBox, false);
+      showToast(err?.message || '批量解析失败', 'error');
+      renderPlan();
+    }
+  });
+
+  commitBtn.addEventListener('click', async () => {
+    if (committing || parsing || !plan || store.getState().saving) return;
+
+    const overlapGroup = plan.dayGroups.find(
+      (g) => g.conflictPolicy !== CONFLICT_POLICIES.SKIP && Boolean(g.segmentOverlapError),
+    );
+    if (overlapGroup) {
+      showToast(`${overlapGroup.workDate}：${overlapGroup.segmentOverlapError}`, 'error', 4200);
+      return;
+    }
+
+    const activeDayCount = plan.dayGroups.filter(
+      (g) => g.conflictPolicy !== CONFLICT_POLICIES.SKIP,
+    ).length;
+
+    if (plan.pendingItems.length > 0) {
+      const proceed = await openConfirmDialog({
+        title: '部分照片未识别拍摄日期',
+        message: `还有 ${plan.pendingItems.length} 张照片未选归档日期。继续入库将正常保存已归档的 ${activeDayCount} 天照片，未归档照片会被跳过。确定继续吗？`,
+        confirmText: '跳过未归档并入库',
+        cancelText: '返回微调',
+      });
+      if (!proceed) return;
+    }
+
+    committing = true;
+    commitBtn.disabled = true;
+    commitBtn.textContent = '正在入库…';
+
+    try {
+      const summary = await store.commitBatchPlan(plan);
+      const parts = [];
+      if (summary.createdDays > 0) parts.push(`新增 ${summary.createdDays} 天`);
+      if (summary.overwrittenDays > 0) parts.push(`覆盖 ${summary.overwrittenDays} 天`);
+      if (summary.appendedDays > 0) parts.push(`追加附件 ${summary.appendedDays} 天`);
+      if (summary.savedPhotos > 0) parts.push(`保存 ${summary.savedPhotos} 张照片`);
+      showToast(
+        parts.length > 0 ? `批量入库完成：${parts.join('，')}` : '已完成批量导入',
+        'success',
+        3500,
+      );
+      sheet.close();
+    } catch (err) {
+      committing = false;
+      updateCommitButtonState();
+      showToast(err?.message || '批量入库失败', 'error', 3600);
+    }
+  });
+
+  renderPlan();
+  return sheet;
+}

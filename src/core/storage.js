@@ -1,0 +1,1896 @@
+/**
+ * Single-transaction IndexedDB storage layer (dual-mode ready for Step 3 Android Capacitor).
+ * Guarantees atomic writes for shift records, photo metadata, photo blobs, locations, and meta.
+ */
+
+import { openDB } from 'idb';
+import {
+  isValidDateString,
+  parseTimeToMinutes,
+  computeCleanupCutoffDate,
+  isScheduledWorkday,
+} from './date.js';
+import {
+  SCHEMA_VERSION,
+  CALC_VERSION,
+  LOCATION_SOURCES,
+  WEEKEND_WORK_MODES,
+  isPlainObject,
+  isValidInteger,
+  validateRuleSnapshot,
+  validateDayOverrides,
+  validateDayNotes,
+  validateLocation,
+  parseAndValidateBackupJson,
+  migrateRecordToV2,
+  migrateBackupPayloadToV2,
+  assertValid,
+} from './validate.js';
+import {
+  DEFAULT_RULE_SNAPSHOT,
+  createRuleSnapshot,
+  resolveRuleSnapshotForDate,
+} from './calc.js';
+import { normalizeRecordOnSave } from './status.js';
+import { upsertLocationOnConfirm } from './location.js';
+import {
+  CONFLICT_POLICIES,
+  ITEM_ROLES,
+  extractBatchDaySegments,
+} from './batch.js';
+
+export const DB_NAME = 'workhours_local_db';
+export const DB_VERSION = 1;
+
+const DEFAULT_SETTINGS_RULE_SNAPSHOT = Object.freeze({
+  ...DEFAULT_RULE_SNAPSHOT,
+  overtimeOutsideStandard: true,
+  standardWorkStart: '08:00',
+  standardWorkEnd: '17:00',
+});
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  workerName: '',
+  defaultClockIn: '08:00',
+  defaultClockOut: '17:00',
+  remindBeforeMinutes: 10,
+  defaultRuleSnapshot: DEFAULT_SETTINGS_RULE_SNAPSHOT,
+  lastLocationName: '',
+  clockOffsetMs: 0,
+  allowClockTimeEdit: false,
+  weekendWorkMode: 'overtime',
+});
+
+const PHOTO_PURPOSES = Object.freeze([
+  'clock_in',
+  'clock_out',
+  'field',
+  'midway',
+  'makeup',
+  'no_work',
+  'comp_off',
+  'attachment',
+]);
+
+let dbPromise = null;
+let persistRequested = false;
+
+function generateId(prefix = 'id') {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return `${prefix}_${globalThis.crypto.randomUUID()}`;
+  }
+  const rand = Math.random().toString(36).slice(2, 10);
+  return `${prefix}_${Date.now()}_${rand}`;
+}
+
+function requestStoragePersistOnce() {
+  if (persistRequested) {
+    return;
+  }
+  persistRequested = true;
+  try {
+    globalThis.navigator?.storage?.persist?.().catch(() => {});
+  } catch {
+    // Ignore environments without StorageManager.
+  }
+}
+
+function validateSettingsFields(settings) {
+  const errors = [];
+  if (!isPlainObject(settings)) {
+    return { valid: false, errors: ['settings must be a plain object'] };
+  }
+  if (settings.workerName !== undefined && typeof settings.workerName !== 'string') {
+    errors.push('settings.workerName must be a string');
+  }
+  if (settings.lastLocationName !== undefined && typeof settings.lastLocationName !== 'string') {
+    errors.push('settings.lastLocationName must be a string');
+  }
+  if (
+    settings.defaultClockIn !== undefined &&
+    parseTimeToMinutes(settings.defaultClockIn) === null
+  ) {
+    errors.push(`Invalid settings.defaultClockIn: ${String(settings.defaultClockIn)}`);
+  }
+  if (
+    settings.defaultClockOut !== undefined &&
+    parseTimeToMinutes(settings.defaultClockOut) === null
+  ) {
+    errors.push(`Invalid settings.defaultClockOut: ${String(settings.defaultClockOut)}`);
+  }
+  if (
+    settings.remindBeforeMinutes !== undefined &&
+    (!isValidInteger(settings.remindBeforeMinutes) ||
+      settings.remindBeforeMinutes < 0 ||
+      settings.remindBeforeMinutes > 1440)
+  ) {
+    errors.push('settings.remindBeforeMinutes must be a safe integer in [0, 1440]');
+  }
+  if (settings.clockOffsetMs !== undefined && !isValidInteger(settings.clockOffsetMs)) {
+    errors.push('settings.clockOffsetMs must be a safe integer');
+  }
+  if (
+    settings.allowClockTimeEdit !== undefined &&
+    typeof settings.allowClockTimeEdit !== 'boolean'
+  ) {
+    errors.push('settings.allowClockTimeEdit must be a boolean');
+  }
+  if (
+    settings.weekendWorkMode !== undefined &&
+    (typeof settings.weekendWorkMode !== 'string' ||
+      !WEEKEND_WORK_MODES.includes(settings.weekendWorkMode))
+  ) {
+    errors.push(`Invalid settings.weekendWorkMode: ${String(settings.weekendWorkMode)}`);
+  }
+  if (settings.defaultRuleSnapshot !== undefined) {
+    const ruleRes = validateRuleSnapshot(settings.defaultRuleSnapshot);
+    if (!ruleRes.valid) {
+      for (const err of ruleRes.errors) {
+        errors.push(`settings.defaultRuleSnapshot: ${err}`);
+      }
+    }
+  }
+  return { valid: errors.length === 0, errors };
+}
+
+export function mergeWithDefaultSettings(raw) {
+  const src = isPlainObject(raw) ? raw : {};
+  const defaultClockIn =
+    typeof src.defaultClockIn === 'string' && parseTimeToMinutes(src.defaultClockIn) !== null
+      ? src.defaultClockIn
+      : DEFAULT_SETTINGS.defaultClockIn;
+  const defaultClockOut =
+    typeof src.defaultClockOut === 'string' && parseTimeToMinutes(src.defaultClockOut) !== null
+      ? src.defaultClockOut
+      : DEFAULT_SETTINGS.defaultClockOut;
+
+  let defaultRuleSnapshot;
+  try {
+    if (isPlainObject(src.defaultRuleSnapshot)) {
+      if (src.defaultRuleSnapshot.overtimeOutsideStandard === undefined) {
+        defaultRuleSnapshot = createRuleSnapshot(src.defaultRuleSnapshot, {
+          overtimeOutsideStandard: true,
+          standardWorkStart:
+            parseTimeToMinutes(src.defaultRuleSnapshot.standardWorkStart) !== null
+              ? src.defaultRuleSnapshot.standardWorkStart
+              : defaultClockIn,
+          standardWorkEnd:
+            parseTimeToMinutes(src.defaultRuleSnapshot.standardWorkEnd) !== null
+              ? src.defaultRuleSnapshot.standardWorkEnd
+              : defaultClockOut,
+        });
+      } else if (
+        src.defaultRuleSnapshot.overtimeOutsideStandard === true &&
+        (src.defaultRuleSnapshot.standardWorkStart === undefined ||
+          src.defaultRuleSnapshot.standardWorkEnd === undefined)
+      ) {
+        defaultRuleSnapshot = createRuleSnapshot(src.defaultRuleSnapshot, {
+          standardWorkStart: src.defaultRuleSnapshot.standardWorkStart ?? defaultClockIn,
+          standardWorkEnd: src.defaultRuleSnapshot.standardWorkEnd ?? defaultClockOut,
+        });
+      } else {
+        defaultRuleSnapshot = createRuleSnapshot(src.defaultRuleSnapshot);
+      }
+    } else {
+      defaultRuleSnapshot = createRuleSnapshot(DEFAULT_SETTINGS.defaultRuleSnapshot, {
+        standardWorkStart: defaultClockIn,
+        standardWorkEnd: defaultClockOut,
+      });
+    }
+  } catch {
+    defaultRuleSnapshot = createRuleSnapshot(DEFAULT_SETTINGS.defaultRuleSnapshot, {
+      standardWorkStart: defaultClockIn,
+      standardWorkEnd: defaultClockOut,
+    });
+  }
+
+  return {
+    workerName: typeof src.workerName === 'string' ? src.workerName : DEFAULT_SETTINGS.workerName,
+    defaultClockIn,
+    defaultClockOut,
+    remindBeforeMinutes:
+      isValidInteger(src.remindBeforeMinutes) &&
+      src.remindBeforeMinutes >= 0 &&
+      src.remindBeforeMinutes <= 1440
+        ? src.remindBeforeMinutes
+        : DEFAULT_SETTINGS.remindBeforeMinutes,
+    defaultRuleSnapshot,
+    lastLocationName:
+      typeof src.lastLocationName === 'string'
+        ? src.lastLocationName
+        : DEFAULT_SETTINGS.lastLocationName,
+    clockOffsetMs: isValidInteger(src.clockOffsetMs)
+      ? src.clockOffsetMs
+      : DEFAULT_SETTINGS.clockOffsetMs,
+    allowClockTimeEdit:
+      typeof src.allowClockTimeEdit === 'boolean'
+        ? src.allowClockTimeEdit
+        : DEFAULT_SETTINGS.allowClockTimeEdit,
+    weekendWorkMode:
+      typeof src.weekendWorkMode === 'string' && WEEKEND_WORK_MODES.includes(src.weekendWorkMode)
+        ? src.weekendWorkMode
+        : DEFAULT_SETTINGS.weekendWorkMode,
+  };
+}
+
+function buildPhotoPair(workDate, photo, nowMs) {
+  if (!isValidDateString(workDate)) {
+    throw new RangeError(`Invalid photo workDate: ${String(workDate)}`);
+  }
+  if (!photo || typeof photo !== 'object') {
+    throw new TypeError('photo must be an object');
+  }
+  if (!photo.blob) {
+    throw new RangeError('photo.blob is required');
+  }
+
+  const id =
+    typeof photo.id === 'string' && photo.id.trim().length > 0
+      ? photo.id.trim()
+      : generateId('photo');
+  const purpose =
+    typeof photo.purpose === 'string' && PHOTO_PURPOSES.includes(photo.purpose)
+      ? photo.purpose
+      : typeof photo.purpose === 'string' && photo.purpose.trim().length > 0
+        ? photo.purpose.trim()
+        : 'attachment';
+  const source =
+    typeof photo.source === 'string' && photo.source.trim().length > 0
+      ? photo.source.trim()
+      : 'camera';
+  const mime =
+    typeof photo.mime === 'string' && photo.mime.trim().length > 0
+      ? photo.mime.trim()
+      : photo.blob?.type || 'image/jpeg';
+  const ext =
+    typeof photo.ext === 'string' && photo.ext.trim().length > 0 ? photo.ext.trim() : '.jpg';
+  const rawSize = photo.byteSize ?? photo.blob?.size ?? 0;
+  const byteSize =
+    typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize >= 0
+      ? Math.round(rawSize)
+      : 0;
+  const width =
+    typeof photo.width === 'number' && Number.isFinite(photo.width) && photo.width >= 0
+      ? Math.round(photo.width)
+      : 0;
+  const height =
+    typeof photo.height === 'number' && Number.isFinite(photo.height) && photo.height >= 0
+      ? Math.round(photo.height)
+      : 0;
+  const createdAt = isValidInteger(photo.createdAt) ? photo.createdAt : nowMs;
+  const takenTime =
+    typeof photo.takenTime === 'string' && parseTimeToMinutes(photo.takenTime) !== null
+      ? photo.takenTime
+      : null;
+  const contentHash =
+    typeof photo.contentHash === 'string' && photo.contentHash.trim().length > 0
+      ? photo.contentHash.trim()
+      : null;
+  const blobHash =
+    typeof photo.blobHash === 'string' && photo.blobHash.trim().length > 0
+      ? photo.blobHash.trim()
+      : null;
+
+  const meta = {
+    id,
+    workDate,
+    purpose,
+    source,
+    mime,
+    ext,
+    byteSize,
+    width,
+    height,
+    createdAt,
+    takenTime,
+    locationName: typeof photo.locationName === 'string' ? photo.locationName : '',
+    workerName: typeof photo.workerName === 'string' ? photo.workerName : '',
+    cleaned: false,
+    missingFile: false,
+    filePath: typeof photo.filePath === 'string' ? photo.filePath : null,
+    contentHash,
+    blobHash,
+  };
+
+  return {
+    meta,
+    blobEntry: {
+      id,
+      blob: photo.blob,
+    },
+  };
+}
+
+function sortRecordsAsc(records) {
+  return [...records].sort((a, b) =>
+    a.workDate < b.workDate ? -1 : a.workDate > b.workDate ? 1 : 0,
+  );
+}
+
+function sortPhotosAsc(photos) {
+  return [...photos].sort((a, b) => {
+    const ca = a.createdAt ?? 0;
+    const cb = b.createdAt ?? 0;
+    if (ca !== cb) return ca - cb;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+function sortLocationsDesc(locations) {
+  return [...locations].sort((a, b) => {
+    const la = a.lastUsedAt ?? 0;
+    const lb = b.lastUsedAt ?? 0;
+    if (la !== lb) return lb - la;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+/**
+ * Pure helper scanning active (non-cleaned, non-missing, optionally blob-verified) photos
+ * for a matching contentHash or blobHash.
+ * Returns the first matching photo metadata entry, or null if no duplicate is found.
+ */
+export function findDuplicatePhoto(
+  photos = [],
+  { contentHash = null, blobHash = null, activeBlobIds = null } = {},
+) {
+  if (!Array.isArray(photos) || photos.length === 0) {
+    return null;
+  }
+  const normContent =
+    typeof contentHash === 'string' && contentHash.trim().length > 0 ? contentHash.trim() : null;
+  const normBlob =
+    typeof blobHash === 'string' && blobHash.trim().length > 0 ? blobHash.trim() : null;
+
+  if (!normContent && !normBlob) {
+    return null;
+  }
+
+  for (let i = 0; i < photos.length; i += 1) {
+    const p = photos[i];
+    if (!p || p.cleaned || p.missingFile) {
+      continue;
+    }
+    if (activeBlobIds instanceof Set && !activeBlobIds.has(p.id)) {
+      continue;
+    }
+    const pContent =
+      typeof p.contentHash === 'string' && p.contentHash.trim().length > 0
+        ? p.contentHash.trim()
+        : null;
+    const pBlob =
+      typeof p.blobHash === 'string' && p.blobHash.trim().length > 0 ? p.blobHash.trim() : null;
+
+    if (
+      (normContent && pContent && pContent === normContent) ||
+      (normBlob && pBlob && pBlob === normBlob) ||
+      (normContent && pBlob && pBlob === normContent) ||
+      (normBlob && pContent && pContent === normBlob)
+    ) {
+      return p;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Queries IndexedDB directly for all currently active registered photos that have real
+ * non-cleaned, non-missing blobs in `photo_blobs`, returning both active metadata list and
+ * a Set of active SHA-256 file content hashes (plus direct-capture blobHash when contentHash is null).
+ */
+export async function getActivePhotoHashes() {
+  const db = await openAppDb();
+  const tx = db.transaction(['photos', 'photo_blobs'], 'readonly');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  const [rawPhotos, blobKeys] = await Promise.all([
+    tx.objectStore('photos').getAll(),
+    tx.objectStore('photo_blobs').getAllKeys(),
+  ]);
+  await donePromise;
+
+  const activeBlobIds = new Set(blobKeys);
+  const activePhotos = [];
+  const hashes = new Set();
+
+  for (const p of rawPhotos) {
+    if (!p || typeof p.id !== 'string' || p.cleaned || p.missingFile || !activeBlobIds.has(p.id)) {
+      continue;
+    }
+    activePhotos.push(p);
+    if (typeof p.contentHash === 'string' && p.contentHash.trim()) {
+      hashes.add(p.contentHash.trim());
+    } else if (typeof p.blobHash === 'string' && p.blobHash.trim()) {
+      // Direct camera photos have contentHash === null; track their watermarked JPEG hash
+      // so re-importing the exact exported watermark photo is still detected.
+      hashes.add(p.blobHash.trim());
+    }
+  }
+
+  return {
+    activePhotos,
+    activeBlobIds,
+    hashes,
+  };
+}
+
+/**
+ * Pure helper computing active registered photo storage totals from metadata entries.
+ */
+export function computeRegisteredPhotoStats(photos = []) {
+  let totalBytes = 0;
+  let photoCount = 0;
+  if (!Array.isArray(photos)) {
+    return { totalBytes: 0, photoCount: 0 };
+  }
+  for (let i = 0; i < photos.length; i += 1) {
+    const p = photos[i];
+    if (!p || p.cleaned || p.missingFile) {
+      continue;
+    }
+    photoCount += 1;
+    if (typeof p.byteSize === 'number' && Number.isFinite(p.byteSize) && p.byteSize > 0) {
+      totalBytes += p.byteSize;
+    }
+  }
+  return { totalBytes, photoCount };
+}
+
+/**
+ * Opens the singleton IndexedDB connection and silently requests persistent storage once.
+ */
+export function openAppDb() {
+  requestStoragePersistOnce();
+  if (!dbPromise) {
+    dbPromise = openDB(DB_NAME, DB_VERSION, {
+      upgrade(db) {
+        if (!db.objectStoreNames.contains('records')) {
+          db.createObjectStore('records', { keyPath: 'workDate' });
+        }
+        if (!db.objectStoreNames.contains('photos')) {
+          const photoStore = db.createObjectStore('photos', { keyPath: 'id' });
+          photoStore.createIndex('by_workDate', 'workDate', { unique: false });
+        }
+        if (!db.objectStoreNames.contains('photo_blobs')) {
+          db.createObjectStore('photo_blobs', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('locations')) {
+          db.createObjectStore('locations', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('meta')) {
+          db.createObjectStore('meta', { keyPath: 'key' });
+        }
+      },
+      terminated() {
+        dbPromise = null;
+      },
+    }).catch((err) => {
+      dbPromise = null;
+      throw err;
+    });
+  }
+  return dbPromise;
+}
+
+/**
+ * Loads all persisted records (losslessly migrated to v2 segments[] in memory),
+ * blob-verified photo metadata, locations, settings, dayOverrides, and dayNotes.
+ */
+export async function loadAllState() {
+  const db = await openAppDb();
+  const tx = db.transaction(['records', 'photos', 'photo_blobs', 'locations', 'meta'], 'readonly');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  const [
+    rawRecords,
+    rawPhotos,
+    rawBlobKeys,
+    rawLocations,
+    settingsEntry,
+    overridesEntry,
+    notesEntry,
+  ] = await Promise.all([
+    tx.objectStore('records').getAll(),
+    tx.objectStore('photos').getAll(),
+    tx.objectStore('photo_blobs').getAllKeys(),
+    tx.objectStore('locations').getAll(),
+    tx.objectStore('meta').get('settings'),
+    tx.objectStore('meta').get('dayOverrides'),
+    tx.objectStore('meta').get('dayNotes'),
+  ]);
+  await donePromise;
+
+  const settings = mergeWithDefaultSettings(settingsEntry?.value);
+  const rawOverrides = overridesEntry?.value;
+  const dayOverrides =
+    isPlainObject(rawOverrides) && validateDayOverrides(rawOverrides).valid
+      ? { ...rawOverrides }
+      : {};
+  const rawNotes = notesEntry?.value;
+  const dayNotes =
+    isPlainObject(rawNotes) && validateDayNotes(rawNotes).valid ? { ...rawNotes } : {};
+
+  // Verify actual blob presence so orphaned photo metadata never causes phantom duplicate blocks
+  const blobKeySet = new Set(rawBlobKeys);
+  const verifiedPhotos = rawPhotos.map((p) => {
+    if (!p || typeof p.id !== 'string') return p;
+    if (!p.cleaned && !blobKeySet.has(p.id)) {
+      return { ...p, missingFile: true };
+    }
+    return p;
+  });
+
+  const photosByDate = new Map();
+  for (const p of verifiedPhotos) {
+    if (!p || typeof p.workDate !== 'string') continue;
+    if (!photosByDate.has(p.workDate)) {
+      photosByDate.set(p.workDate, []);
+    }
+    photosByDate.get(p.workDate).push(p);
+  }
+
+  const migratedRecords = rawRecords.map((rec) =>
+    migrateRecordToV2(rec, { dayPhotos: photosByDate.get(rec.workDate) || [] }),
+  );
+
+  return {
+    records: sortRecordsAsc(migratedRecords),
+    photos: sortPhotosAsc(verifiedPhotos),
+    locations: sortLocationsDesc(rawLocations),
+    settings,
+    dayOverrides,
+    dayNotes,
+  };
+}
+
+/**
+ * Looks up a photo blob by id and returns an object URL handle.
+ * Never deletes or alters any shift record if the blob is missing or cleaned.
+ */
+export async function getPhotoBlobUrl(photoId) {
+  if (typeof photoId !== 'string' || photoId.trim().length === 0) {
+    return { url: null, missing: true, cleaned: false, revoke: () => {} };
+  }
+
+  const db = await openAppDb();
+  const tx = db.transaction(['photos', 'photo_blobs'], 'readonly');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  const [meta, blobEntry] = await Promise.all([
+    tx.objectStore('photos').get(photoId),
+    tx.objectStore('photo_blobs').get(photoId),
+  ]);
+  await donePromise;
+
+  if (meta?.cleaned || meta?.missingFile || !blobEntry?.blob) {
+    return {
+      url: null,
+      missing: true,
+      cleaned: Boolean(meta?.cleaned),
+      revoke: () => {},
+    };
+  }
+
+  const url = URL.createObjectURL(blobEntry.blob);
+  let revoked = false;
+  return {
+    url,
+    missing: false,
+    cleaned: false,
+    revoke: () => {
+      if (!revoked) {
+        revoked = true;
+        URL.revokeObjectURL(url);
+      }
+    },
+  };
+}
+
+/**
+ * Atomically saves a shift record alongside optional photo(s), location confirmation, and settings patch
+ * inside ONE IndexedDB readwrite transaction.
+ * Supports optional `photoBinding: { segmentId, slot: 'in'|'out' }` to bind the saved primary photo ID
+ * directly onto the target segment slot before writing.
+ */
+export async function saveShiftTransaction({
+  record,
+  isStrictlyNew = false,
+  photo = null,
+  photos = null,
+  photoBinding = null,
+  locationConfirm = null,
+  settingsPatch = null,
+} = {}) {
+  const nowMs = Date.now();
+  const photoInputs = [];
+  if (photo) {
+    photoInputs.push(photo);
+  }
+  if (Array.isArray(photos)) {
+    for (const p of photos) {
+      if (p) {
+        photoInputs.push(p);
+      }
+    }
+  }
+
+  const preRecord = {
+    ...record,
+    createdAt: record?.createdAt ?? nowMs,
+    updatedAt: record?.updatedAt ?? nowMs,
+  };
+  const photoPairs = photoInputs.map((p) => buildPhotoPair(preRecord.workDate, p, nowMs));
+
+  if (photoBinding && photoPairs.length > 0 && Array.isArray(preRecord.segments)) {
+    const primaryPhotoId = photoPairs[0].meta.id;
+    const { segmentId, slot } = photoBinding;
+    preRecord.segments = preRecord.segments.map((seg, idx) => {
+      const match = segmentId ? seg.id === segmentId : idx === preRecord.segments.length - 1;
+      if (!match) return seg;
+      if (slot === 'in') {
+        return { ...seg, inPhotoId: primaryPhotoId, inPhotoState: 'present' };
+      }
+      if (slot === 'out') {
+        return { ...seg, outPhotoId: primaryPhotoId, outPhotoState: 'present' };
+      }
+      return seg;
+    });
+  }
+
+  const normalized = normalizeRecordOnSave(preRecord);
+
+  if (settingsPatch !== null && settingsPatch !== undefined) {
+    assertValid(validateSettingsFields(settingsPatch), 'Invalid settingsPatch');
+  }
+
+  const db = await openAppDb();
+  const tx = db.transaction(['records', 'photos', 'photo_blobs', 'locations', 'meta'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let savedLocation = null;
+  let updatedSettings = null;
+
+  try {
+    const recordsStore = tx.objectStore('records');
+    if (isStrictlyNew === true) {
+      await recordsStore.add(normalized);
+    } else {
+      await recordsStore.put(normalized);
+    }
+
+    if (photoPairs.length > 0) {
+      const photosStore = tx.objectStore('photos');
+      const blobsStore = tx.objectStore('photo_blobs');
+      for (const pair of photoPairs) {
+        await photosStore.put(pair.meta);
+        await blobsStore.put(pair.blobEntry);
+      }
+    }
+
+    let confirmedLocationName = '';
+    if (locationConfirm && typeof locationConfirm === 'object') {
+      const locationsStore = tx.objectStore('locations');
+      const existingLocations = await locationsStore.getAll();
+      const confirmNowMs = isValidInteger(locationConfirm.nowMs) ? locationConfirm.nowMs : nowMs;
+      const locResult = upsertLocationOnConfirm(existingLocations, {
+        name: locationConfirm.name,
+        coords: locationConfirm.coords ?? null,
+        radius: locationConfirm.radius,
+        nowMs: confirmNowMs,
+      });
+
+      if (locResult?.savedLocation) {
+        assertValid(validateLocation(locResult.savedLocation), 'Invalid saved location');
+        await locationsStore.put(locResult.savedLocation);
+        savedLocation = locResult.savedLocation;
+      }
+
+      if (typeof locationConfirm.name === 'string' && locationConfirm.name.trim().length > 0) {
+        confirmedLocationName = locationConfirm.name.trim();
+      }
+    }
+
+    if (settingsPatch || confirmedLocationName.length > 0) {
+      const metaStore = tx.objectStore('meta');
+      const settingsEntry = await metaStore.get('settings');
+      const currentSettings = mergeWithDefaultSettings(settingsEntry?.value);
+      const candidateSettings = {
+        ...currentSettings,
+        ...(settingsPatch ?? {}),
+        ...(confirmedLocationName.length > 0 ? { lastLocationName: confirmedLocationName } : {}),
+      };
+      assertValid(validateSettingsFields(candidateSettings), 'Invalid merged settings');
+      updatedSettings = mergeWithDefaultSettings(candidateSettings);
+      await metaStore.put({ key: 'settings', value: updatedSettings });
+    }
+
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Transaction may already be aborted by ConstraintError or other IDB error.
+    }
+    throw normalizeStorageError(err);
+  }
+
+  const savedPhotoMetas = photoPairs.map((pair) => pair.meta);
+  return {
+    record: normalized,
+    photo: savedPhotoMetas[0] ?? null,
+    photos: savedPhotoMetas,
+    location: savedLocation,
+    settings: updatedSettings,
+  };
+}
+
+/**
+ * Atomically saves a photo and binds it to a specific segment's clock-in or clock-out slot
+ * (used for Day Detail one-tap 补照, clearing missing_photo back to present).
+ */
+export async function attachPhotoToSegmentSlotTransaction({
+  workDate,
+  segmentId,
+  slot, // 'in' | 'out'
+  photo,
+} = {}) {
+  if (!isValidDateString(workDate)) {
+    throw new RangeError(`Invalid workDate: ${String(workDate)}`);
+  }
+  if (slot !== 'in' && slot !== 'out') {
+    throw new RangeError(`Invalid segment photo slot: ${String(slot)}`);
+  }
+  const nowMs = Date.now();
+  const purpose = slot === 'in' ? 'clock_in' : 'clock_out';
+  const normalizedInput = {
+    purpose,
+    source: 'gallery',
+    ...photo,
+    purpose,
+  };
+  const { meta, blobEntry } = buildPhotoPair(workDate, normalizedInput, nowMs);
+
+  const db = await openAppDb();
+  const tx = db.transaction(['records', 'photos', 'photo_blobs'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let updatedRecord = null;
+  try {
+    const recordsStore = tx.objectStore('records');
+    const photosStore = tx.objectStore('photos');
+    const blobsStore = tx.objectStore('photo_blobs');
+
+    const existing = await recordsStore.get(workDate);
+    if (!existing) {
+      throw new Error(`未找到 ${workDate} 的打卡记录，无法绑定补照`);
+    }
+
+    const dayPhotos = await photosStore.index('by_workDate').getAll(workDate);
+    const migrated = migrateRecordToV2(existing, { dayPhotos });
+    const targetIdx = segmentId
+      ? migrated.segments.findIndex((s) => s.id === segmentId)
+      : 0;
+    if (targetIdx === -1) {
+      throw new Error(`未找到目标班次段：${String(segmentId)}`);
+    }
+
+    const targetSeg = migrated.segments[targetIdx];
+    const slotTime = slot === 'in' ? targetSeg.clockIn : targetSeg.clockOut;
+    if (slotTime && !meta.takenTime) {
+      meta.takenTime = slotTime;
+    }
+
+    const nextSegments = migrated.segments.map((seg, idx) => {
+      if (idx !== targetIdx) return seg;
+      return slot === 'in'
+        ? { ...seg, inPhotoId: meta.id, inPhotoState: 'present' }
+        : { ...seg, outPhotoId: meta.id, outPhotoState: 'present' };
+    });
+
+    updatedRecord = normalizeRecordOnSave({
+      ...migrated,
+      segments: nextSegments,
+      updatedAt: nowMs,
+    });
+
+    await photosStore.put(meta);
+    await blobsStore.put(blobEntry);
+    await recordsStore.put(updatedRecord);
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw normalizeStorageError(err);
+  }
+
+  return { record: updatedRecord, photo: meta };
+}
+
+/**
+ * Atomically saves a short note for ANY date (including rest/leave days without any shift record).
+ * Never creates a fake shift record when none exists; if a shift record exists, syncs record.note too.
+ */
+export async function saveDayNoteTransaction(workDate, noteText = '') {
+  if (!isValidDateString(workDate)) {
+    throw new RangeError(`Invalid workDate: ${String(workDate)}`);
+  }
+  if (typeof noteText !== 'string') {
+    throw new TypeError('noteText must be a string');
+  }
+
+  const trimmed = noteText.trim();
+  const nowMs = Date.now();
+  const db = await openAppDb();
+  const tx = db.transaction(['meta', 'records'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let nextNotes = {};
+  try {
+    const metaStore = tx.objectStore('meta');
+    const existingEntry = await metaStore.get('dayNotes');
+    const currentNotes =
+      isPlainObject(existingEntry?.value) && validateDayNotes(existingEntry.value).valid
+        ? { ...existingEntry.value }
+        : {};
+
+    if (trimmed.length > 0) {
+      currentNotes[workDate] = trimmed;
+    } else {
+      delete currentNotes[workDate];
+    }
+    assertValid(validateDayNotes(currentNotes), 'Invalid dayNotes');
+    nextNotes = currentNotes;
+    await metaStore.put({ key: 'dayNotes', value: nextNotes });
+
+    const recordsStore = tx.objectStore('records');
+    const existingRec = await recordsStore.get(workDate);
+    if (existingRec) {
+      const normalized = normalizeRecordOnSave({
+        ...existingRec,
+        note: trimmed,
+        updatedAt: nowMs,
+      });
+      await recordsStore.put(normalized);
+    }
+
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw normalizeStorageError(err);
+  }
+
+  return { workDate, note: trimmed, dayNotes: nextNotes };
+}
+
+/**
+ * Atomically saves an attachment photo ONLY to `photos` and `photo_blobs`.
+ * Never creates, reads, or modifies any record in `records`.
+ */
+export async function addAttachmentPhotoTransaction({ workDate, photo } = {}) {
+  if (!isValidDateString(workDate)) {
+    throw new RangeError(`Invalid workDate: ${String(workDate)}`);
+  }
+  const nowMs = Date.now();
+  const normalizedInput = {
+    purpose: 'attachment',
+    source: 'gallery',
+    ...photo,
+  };
+  const { meta, blobEntry } = buildPhotoPair(workDate, normalizedInput, nowMs);
+
+  const db = await openAppDb();
+  const tx = db.transaction(['photos', 'photo_blobs'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  try {
+    await tx.objectStore('photos').put(meta);
+    await tx.objectStore('photo_blobs').put(blobEntry);
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw normalizeStorageError(err);
+  }
+
+  return meta;
+}
+
+/**
+ * Deletes a single photo metadata entry and its blob in ONE readwrite transaction,
+ * and atomically updates any shift segment referencing this photo to `missing_photo`
+ * while preserving the shift record and its times.
+ */
+export async function deletePhotoTransaction(photoId) {
+  if (typeof photoId !== 'string' || photoId.trim().length === 0) {
+    throw new RangeError(`Invalid photoId: ${String(photoId)}`);
+  }
+  const db = await openAppDb();
+  const tx = db.transaction(['records', 'photos', 'photo_blobs'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let affectedWorkDate = null;
+
+  try {
+    const photosStore = tx.objectStore('photos');
+    const blobsStore = tx.objectStore('photo_blobs');
+    const recordsStore = tx.objectStore('records');
+
+    const photoMeta = await photosStore.get(photoId);
+    await photosStore.delete(photoId);
+    await blobsStore.delete(photoId);
+
+    if (photoMeta && typeof photoMeta.workDate === 'string' && isValidDateString(photoMeta.workDate)) {
+      const existingRec = await recordsStore.get(photoMeta.workDate);
+      if (existingRec) {
+        const remainingDayPhotos = await photosStore.index('by_workDate').getAll(photoMeta.workDate);
+        const migrated = migrateRecordToV2(existingRec, { dayPhotos: remainingDayPhotos });
+        let changed = false;
+
+        const nextSegments = migrated.segments.map((seg) => {
+          let nextSeg = seg;
+          if (seg.inPhotoId === photoId) {
+            nextSeg = { ...nextSeg, inPhotoId: null, inPhotoState: 'missing_photo' };
+            changed = true;
+          }
+          if (seg.outPhotoId === photoId) {
+            nextSeg = { ...nextSeg, outPhotoId: null, outPhotoState: 'missing_photo' };
+            changed = true;
+          }
+          return nextSeg;
+        });
+
+        // If record was v1 (not yet persisted with segments), also persist the missing_photo state when its purpose matched
+        if (changed || !Array.isArray(existingRec.segments)) {
+          const normalized = normalizeRecordOnSave({
+            ...migrated,
+            segments: nextSegments,
+            updatedAt: Date.now(),
+          });
+          await recordsStore.put(normalized);
+          affectedWorkDate = photoMeta.workDate;
+        }
+      }
+    }
+
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw err;
+  }
+
+  return { deletedId: photoId, affectedWorkDate };
+}
+
+/**
+ * Deletes a day's shift record AND all photos (metadata + blobs) for that workDate in ONE transaction.
+ */
+export async function deleteDayTransaction(workDate) {
+  if (!isValidDateString(workDate)) {
+    throw new RangeError(`Invalid workDate: ${String(workDate)}`);
+  }
+  const db = await openAppDb();
+  const tx = db.transaction(['records', 'photos', 'photo_blobs'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let deletedPhotoCount = 0;
+
+  try {
+    await tx.objectStore('records').delete(workDate);
+    const photosStore = tx.objectStore('photos');
+    const blobsStore = tx.objectStore('photo_blobs');
+    const dayPhotos = await photosStore.index('by_workDate').getAll(workDate);
+    for (const p of dayPhotos) {
+      await photosStore.delete(p.id);
+      await blobsStore.delete(p.id);
+      deletedPhotoCount += 1;
+    }
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw err;
+  }
+
+  return { deletedWorkDate: workDate, deletedPhotoCount };
+}
+
+/**
+ * Validates settings (including defaultRuleSnapshot) and dayOverrides, then writes both into `meta`
+ * in ONE readwrite transaction. Never modifies historical shift records.
+ */
+export async function saveSettingsAndOverrides({ settings, dayOverrides } = {}) {
+  let normalizedSettings;
+  let clonedOverrides;
+
+  if (settings !== undefined) {
+    assertValid(validateSettingsFields(settings), 'Invalid settings');
+    assertValid(
+      validateRuleSnapshot(settings.defaultRuleSnapshot),
+      'Invalid settings.defaultRuleSnapshot',
+    );
+    normalizedSettings = mergeWithDefaultSettings(settings);
+  }
+
+  if (dayOverrides !== undefined) {
+    assertValid(validateDayOverrides(dayOverrides), 'Invalid dayOverrides');
+    clonedOverrides = { ...dayOverrides };
+  }
+
+  const db = await openAppDb();
+  const tx = db.transaction(['meta'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  try {
+    const metaStore = tx.objectStore('meta');
+    if (normalizedSettings !== undefined) {
+      await metaStore.put({ key: 'settings', value: normalizedSettings });
+    }
+    if (clonedOverrides !== undefined) {
+      await metaStore.put({ key: 'dayOverrides', value: clonedOverrides });
+    }
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw err;
+  }
+
+  return {
+    settings: normalizedSettings,
+    dayOverrides: clonedOverrides,
+  };
+}
+
+/**
+ * Atomically saves settings (and optional dayOverrides) and, when syncHistoryRecords is true,
+ * batch-updates every saved historical record's ruleSnapshot via resolveRuleSnapshotForDate
+ * in ONE IndexedDB readwrite transaction.
+ */
+export async function saveSettingsAndSyncHistoryTransaction({
+  settings,
+  dayOverrides,
+  syncHistoryRecords = false,
+  nowMs = Date.now(),
+} = {}) {
+  if (!syncHistoryRecords) {
+    const saved = await saveSettingsAndOverrides({ settings, dayOverrides });
+    return { ...saved, updatedHistoryCount: 0 };
+  }
+
+  let normalizedSettings;
+  let clonedOverrides;
+
+  if (settings !== undefined) {
+    assertValid(validateSettingsFields(settings), 'Invalid settings');
+    assertValid(
+      validateRuleSnapshot(settings.defaultRuleSnapshot),
+      'Invalid settings.defaultRuleSnapshot',
+    );
+    normalizedSettings = mergeWithDefaultSettings(settings);
+  }
+  if (dayOverrides !== undefined) {
+    assertValid(validateDayOverrides(dayOverrides), 'Invalid dayOverrides');
+    clonedOverrides = { ...dayOverrides };
+  }
+
+  const effectiveNow = isValidInteger(nowMs) ? nowMs : Date.now();
+  const db = await openAppDb();
+  const tx = db.transaction(['meta', 'records'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let updatedHistoryCount = 0;
+
+  try {
+    const metaStore = tx.objectStore('meta');
+    const recordsStore = tx.objectStore('records');
+
+    const currentSettingsEntry = await metaStore.get('settings');
+    const finalSettings =
+      normalizedSettings !== undefined
+        ? normalizedSettings
+        : mergeWithDefaultSettings(currentSettingsEntry?.value);
+
+    const currentOverridesEntry = await metaStore.get('dayOverrides');
+    const finalOverrides =
+      clonedOverrides !== undefined
+        ? clonedOverrides
+        : isPlainObject(currentOverridesEntry?.value)
+          ? currentOverridesEntry.value
+          : {};
+
+    if (normalizedSettings !== undefined) {
+      await metaStore.put({ key: 'settings', value: finalSettings });
+    }
+    if (clonedOverrides !== undefined) {
+      await metaStore.put({ key: 'dayOverrides', value: finalOverrides });
+    }
+
+    const allRecords = await recordsStore.getAll();
+    for (let i = 0; i < allRecords.length; i += 1) {
+      const rec = allRecords[i];
+      if (!rec || !isValidDateString(rec.workDate)) continue;
+      const nextRule = resolveRuleSnapshotForDate(rec.workDate, {
+        defaultRuleSnapshot: finalSettings.defaultRuleSnapshot,
+        dayOverrides: finalOverrides,
+        weekendWorkMode: finalSettings.weekendWorkMode,
+      });
+      const updatedRec = normalizeRecordOnSave({
+        ...rec,
+        ruleSnapshot: nextRule,
+        calcVersion: CALC_VERSION,
+        updatedAt: effectiveNow,
+      });
+      await recordsStore.put(updatedRec);
+      updatedHistoryCount += 1;
+    }
+
+    await donePromise;
+    return {
+      settings: finalSettings,
+      dayOverrides: finalOverrides,
+      updatedHistoryCount,
+    };
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw normalizeStorageError(err);
+  }
+}
+
+/**
+ * Validates every location entry and replaces the `locations` store in ONE readwrite transaction.
+ */
+export async function saveLocationsList(locations) {
+  if (!Array.isArray(locations)) {
+    throw new TypeError('locations must be an array');
+  }
+
+  const seenIds = new Set();
+  const validated = locations.map((loc, idx) => {
+    assertValid(validateLocation(loc), `Invalid location at index ${idx}`);
+    if (seenIds.has(loc.id)) {
+      throw new RangeError(`Duplicate location id: ${loc.id}`);
+    }
+    seenIds.add(loc.id);
+    return { ...loc };
+  });
+
+  const db = await openAppDb();
+  const tx = db.transaction(['locations'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  try {
+    const store = tx.objectStore('locations');
+    await store.clear();
+    for (const loc of validated) {
+      await store.put(loc);
+    }
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw err;
+  }
+
+  return sortLocationsDesc(validated);
+}
+
+/**
+ * Computes total registered byte size and count of active (non-cleaned, non-missing) photos.
+ */
+export async function getRegisteredPhotoStats() {
+  const db = await openAppDb();
+  const tx = db.transaction(['photos'], 'readonly');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  const allPhotos = await tx.objectStore('photos').getAll();
+  await donePromise;
+  return computeRegisteredPhotoStats(allPhotos);
+}
+
+/**
+ * Cleans up photo blobs older than the natural-month cutoff computed by computeCleanupCutoffDate.
+ * Marks cleaned metadata placeholders as `{ ...p, cleaned: true, byteSize: 0 }`,
+ * updates matching segment photo states to 'cleaned' (never false-alarming missing_photo),
+ * and preserves all shift records.
+ */
+export async function cleanupPhotosOlderThanMonths(nMonths, nowDate = new Date()) {
+  const cutoffDate = computeCleanupCutoffDate(nowDate, nMonths);
+
+  const db = await openAppDb();
+  const tx = db.transaction(['records', 'photos', 'photo_blobs'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let cleanedCount = 0;
+  let freedBytes = 0;
+
+  try {
+    const recordsStore = tx.objectStore('records');
+    const photosStore = tx.objectStore('photos');
+    const blobsStore = tx.objectStore('photo_blobs');
+    const allPhotos = await photosStore.getAll();
+    const cleanedByDate = new Map();
+
+    for (const photo of allPhotos) {
+      if (typeof photo.workDate === 'string' && photo.workDate < cutoffDate && !photo.cleaned) {
+        const bytes =
+          typeof photo.byteSize === 'number' &&
+          Number.isFinite(photo.byteSize) &&
+          photo.byteSize > 0
+            ? photo.byteSize
+            : 0;
+        await blobsStore.delete(photo.id);
+        await photosStore.put({
+          ...photo,
+          cleaned: true,
+          byteSize: 0,
+        });
+        cleanedCount += 1;
+        freedBytes += bytes;
+
+        if (!cleanedByDate.has(photo.workDate)) {
+          cleanedByDate.set(photo.workDate, new Set());
+        }
+        cleanedByDate.get(photo.workDate).add(photo.id);
+      }
+    }
+
+    // Update referencing shift record segment slots to 'cleaned' in the SAME transaction
+    for (const [workDate, cleanedIds] of cleanedByDate.entries()) {
+      const existingRec = await recordsStore.get(workDate);
+      if (!existingRec) continue;
+      const dayPhotos = await photosStore.index('by_workDate').getAll(workDate);
+      const migrated = migrateRecordToV2(existingRec, { dayPhotos });
+      let changed = false;
+      const nextSegments = migrated.segments.map((seg) => {
+        let nextSeg = seg;
+        if (seg.inPhotoId && cleanedIds.has(seg.inPhotoId)) {
+          nextSeg = { ...nextSeg, inPhotoState: 'cleaned' };
+          changed = true;
+        }
+        if (seg.outPhotoId && cleanedIds.has(seg.outPhotoId)) {
+          nextSeg = { ...nextSeg, outPhotoState: 'cleaned' };
+          changed = true;
+        }
+        return nextSeg;
+      });
+      if (changed || !Array.isArray(existingRec.segments)) {
+        const normalized = normalizeRecordOnSave({
+          ...migrated,
+          segments: nextSegments,
+        });
+        await recordsStore.put(normalized);
+      }
+    }
+
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw err;
+  }
+
+  return { cutoffDate, cleanedCount, freedBytes };
+}
+
+/**
+ * Exports v2 records, settings, dayOverrides, dayNotes, and locations as a pretty JSON backup string (without photos).
+ */
+export async function exportBackupJsonString() {
+  const db = await openAppDb();
+  const tx = db.transaction(['records', 'photos', 'locations', 'meta'], 'readonly');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  const [rawRecords, rawPhotos, rawLocations, settingsEntry, overridesEntry, notesEntry] =
+    await Promise.all([
+      tx.objectStore('records').getAll(),
+      tx.objectStore('photos').getAll(),
+      tx.objectStore('locations').getAll(),
+      tx.objectStore('meta').get('settings'),
+      tx.objectStore('meta').get('dayOverrides'),
+      tx.objectStore('meta').get('dayNotes'),
+    ]);
+  await donePromise;
+
+  const settings = mergeWithDefaultSettings(settingsEntry?.value);
+  const rawOverrides = overridesEntry?.value;
+  const dayOverrides =
+    isPlainObject(rawOverrides) && validateDayOverrides(rawOverrides).valid
+      ? { ...rawOverrides }
+      : {};
+  const rawNotes = notesEntry?.value;
+  const dayNotes =
+    isPlainObject(rawNotes) && validateDayNotes(rawNotes).valid ? { ...rawNotes } : {};
+
+  const photosByDate = new Map();
+  for (const p of rawPhotos) {
+    if (!p || typeof p.workDate !== 'string') continue;
+    if (!photosByDate.has(p.workDate)) {
+      photosByDate.set(p.workDate, []);
+    }
+    photosByDate.get(p.workDate).push(p);
+  }
+
+  const migratedRecords = rawRecords.map((rec) =>
+    migrateRecordToV2(rec, { dayPhotos: photosByDate.get(rec.workDate) || [] }),
+  );
+
+  const payload = {
+    schemaVersion: SCHEMA_VERSION,
+    exportedAt: Date.now(),
+    backupType: 'records_only',
+    description: '记录备份（不含照片）',
+    records: sortRecordsAsc(migratedRecords),
+    settings,
+    dayOverrides,
+    dayNotes,
+    locations: sortLocationsDesc(rawLocations),
+  };
+
+  return JSON.stringify(payload, null, 2);
+}
+
+/**
+ * Validates a backup JSON string/object FIRST before touching IndexedDB.
+ * Supports v1 and v2 backups (auto-migrating v1 records to v2 segments[] and marking missing local blobs as restored_no_photo).
+ * If invalid, returns `{ ok: false, errors, restoredCount: 0 }` leaving DB 100% untouched.
+ * If valid, atomically overwrites `records`, `locations` (if present), and `meta` (`settings`/`dayOverrides`/`dayNotes`),
+ * without deleting `photos` or `photo_blobs`.
+ */
+export async function restoreBackupJsonOverwrite(jsonText) {
+  const parsed = parseAndValidateBackupJson(jsonText, { maxSchemaVersion: SCHEMA_VERSION });
+  if (!parsed.valid) {
+    return { ok: false, errors: parsed.errors, restoredCount: 0 };
+  }
+
+  let nextLocations;
+  let nextSettings;
+  let nextDayOverrides;
+  let nextDayNotes;
+
+  try {
+    if (parsed.data.locations !== undefined) {
+      const seenLocIds = new Set();
+      nextLocations = parsed.data.locations.map((loc) => {
+        assertValid(validateLocation(loc), 'Invalid backup location');
+        if (seenLocIds.has(loc.id)) {
+          throw new Error(`Duplicate location id in backup: ${loc.id}`);
+        }
+        seenLocIds.add(loc.id);
+        return { ...loc };
+      });
+    }
+    if (parsed.data.settings !== undefined) {
+      nextSettings = mergeWithDefaultSettings(parsed.data.settings);
+    }
+    if (parsed.data.dayOverrides !== undefined) {
+      nextDayOverrides = { ...parsed.data.dayOverrides };
+    } else if (parsed.data.settings?.dayOverrides !== undefined) {
+      nextDayOverrides = { ...parsed.data.settings.dayOverrides };
+    }
+    if (parsed.data.dayNotes !== undefined) {
+      assertValid(validateDayNotes(parsed.data.dayNotes), 'Invalid backup dayNotes');
+      nextDayNotes = { ...parsed.data.dayNotes };
+    } else {
+      nextDayNotes = {};
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      errors: [err instanceof Error ? err.message : String(err)],
+      restoredCount: 0,
+    };
+  }
+
+  const db = await openAppDb();
+  const tx = db.transaction(['records', 'photos', 'photo_blobs', 'locations', 'meta'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let normalizedRecords = [];
+
+  try {
+    // Check which local photo blobs actually exist on this device (NEVER delete local photos!)
+    const [existingPhotos, existingBlobKeys] = await Promise.all([
+      tx.objectStore('photos').getAll(),
+      tx.objectStore('photo_blobs').getAllKeys(),
+    ]);
+    const blobKeySet = new Set(existingBlobKeys);
+    const localAvailablePhotoIds = new Set();
+    for (const p of existingPhotos) {
+      if (p && typeof p.id === 'string' && !p.cleaned && !p.missingFile && blobKeySet.has(p.id)) {
+        localAvailablePhotoIds.add(p.id);
+      }
+    }
+
+    const migratedPayload = migrateBackupPayloadToV2(parsed.data, { localAvailablePhotoIds });
+    normalizedRecords = migratedPayload.records.map((rec) => normalizeRecordOnSave(rec));
+
+    const recordsStore = tx.objectStore('records');
+    await recordsStore.clear();
+    for (const rec of normalizedRecords) {
+      await recordsStore.put(rec);
+    }
+
+    if (nextLocations !== undefined) {
+      const locationsStore = tx.objectStore('locations');
+      await locationsStore.clear();
+      for (const loc of nextLocations) {
+        await locationsStore.put(loc);
+      }
+    }
+
+    const metaStore = tx.objectStore('meta');
+    if (nextSettings !== undefined) {
+      await metaStore.put({ key: 'settings', value: nextSettings });
+    }
+    if (nextDayOverrides !== undefined) {
+      await metaStore.put({ key: 'dayOverrides', value: nextDayOverrides });
+    }
+    await metaStore.put({ key: 'dayNotes', value: nextDayNotes });
+
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    return {
+      ok: false,
+      errors: [err instanceof Error ? err.message : String(err)],
+      restoredCount: 0,
+    };
+  }
+
+  return {
+    ok: true,
+    errors: [],
+    restoredCount: normalizedRecords.length,
+  };
+}
+
+function mapRoleToPhotoPurpose(role) {
+  if (role === ITEM_ROLES.CLOCK_IN || role === ITEM_ROLES.SEG2_CLOCK_IN) return 'clock_in';
+  if (role === ITEM_ROLES.CLOCK_OUT || role === ITEM_ROLES.SEG2_CLOCK_OUT) return 'clock_out';
+  return 'attachment';
+}
+
+function extractBatchItemPhoto(
+  item,
+  purposeOverride,
+  fallbackWorkerName,
+  fallbackLocationName,
+  nowMsOverride,
+  explicitPhotoId,
+) {
+  const raw =
+    item?.photoData ??
+    item?.photo ??
+    (item?.blob ? { blob: item.blob, ...(item.photoMeta ?? {}) } : null);
+  if (!raw || !raw.blob) {
+    return null;
+  }
+  const fallbackLoc =
+    typeof fallbackLocationName === 'string' ? fallbackLocationName.trim() : '';
+  const itemLoc = typeof item?.locationName === 'string' ? item.locationName.trim() : '';
+  const contentHash =
+    (typeof item?.contentHash === 'string' && item.contentHash.trim().length > 0
+      ? item.contentHash.trim()
+      : null) ??
+    (typeof raw?.contentHash === 'string' && raw.contentHash.trim().length > 0
+      ? raw.contentHash.trim()
+      : null);
+  const blobHash =
+    (typeof raw?.blobHash === 'string' && raw.blobHash.trim().length > 0
+      ? raw.blobHash.trim()
+      : null) ??
+    (typeof item?.blobHash === 'string' && item.blobHash.trim().length > 0
+      ? item.blobHash.trim()
+      : null);
+
+  return {
+    ...(explicitPhotoId ? { id: explicitPhotoId } : {}),
+    purpose: purposeOverride ?? mapRoleToPhotoPurpose(item.role),
+    source: 'batch',
+    blob: raw.blob,
+    mime: raw.mime ?? raw.blob.type ?? 'image/jpeg',
+    ext: raw.ext ?? '.jpg',
+    byteSize: raw.byteSize ?? raw.blob.size ?? 0,
+    width: raw.width ?? 0,
+    height: raw.height ?? 0,
+    takenTime: parseTimeToMinutes(item.time) !== null ? item.time : null,
+    locationName: fallbackLoc || itemLoc,
+    workerName: item.workerName ?? fallbackWorkerName ?? '',
+    contentHash,
+    blobHash,
+    ...(isValidInteger(raw.createdAt)
+      ? { createdAt: raw.createdAt }
+      : isValidInteger(nowMsOverride)
+        ? { createdAt: nowMsOverride }
+        : {}),
+  };
+}
+
+function normalizeExifCoords(rawCoords) {
+  if (
+    !rawCoords ||
+    typeof rawCoords !== 'object' ||
+    typeof rawCoords.lat !== 'number' ||
+    !Number.isFinite(rawCoords.lat) ||
+    rawCoords.lat < -90 ||
+    rawCoords.lat > 90 ||
+    typeof rawCoords.lng !== 'number' ||
+    !Number.isFinite(rawCoords.lng) ||
+    rawCoords.lng < -180 ||
+    rawCoords.lng > 180
+  ) {
+    return null;
+  }
+  const accuracy =
+    typeof rawCoords.accuracy === 'number' &&
+    Number.isFinite(rawCoords.accuracy) &&
+    rawCoords.accuracy >= 0
+      ? rawCoords.accuracy
+      : 30;
+  return {
+    lat: rawCoords.lat,
+    lng: rawCoords.lng,
+    accuracy,
+  };
+}
+
+/**
+ * Commits a batch import plan day by day following each day's conflictPolicy:
+ * - 'skip': skips day
+ * - 'append_attachments': writes all items as attachments via addAttachmentPhotoTransaction without modifying records
+ * - 'create' / 'overwrite': writes normalized v2 shift record (single or multi-segment, using the exact same
+ *   ruleSnapshot/lunch/weekend logic as preview) + all day photos (bound to each segment's inPhotoId/outPhotoId)
+ *   in ONE atomic transaction.
+ */
+export async function commitBatchPlanTransaction(plan) {
+  if (!plan || typeof plan !== 'object' || !Array.isArray(plan.dayGroups)) {
+    throw new TypeError('Invalid batch plan');
+  }
+
+  const db = await openAppDb();
+  const settingsEntry = await db.get('meta', 'settings');
+  const settings = mergeWithDefaultSettings(settingsEntry?.value);
+  const clockOffsetMs = isValidInteger(settings.clockOffsetMs) ? settings.clockOffsetMs : 0;
+
+  let createdDays = 0;
+  let overwrittenDays = 0;
+  let appendedDays = 0;
+  let skippedDays = 0;
+  let savedPhotos = 0;
+
+  for (const group of plan.dayGroups) {
+    const policy = group.conflictPolicy;
+    const workDate = group.workDate;
+    const items = Array.isArray(group.items) ? group.items : [];
+    const trimmedGroupLocation =
+      typeof group.locationName === 'string' ? group.locationName.trim() : '';
+
+    if (policy === CONFLICT_POLICIES.SKIP) {
+      skippedDays += 1;
+      continue;
+    }
+
+    if (policy === CONFLICT_POLICIES.APPEND_ATTACHMENTS) {
+      const nowMs = Date.now() + clockOffsetMs;
+      for (const item of items) {
+        const photoObj = extractBatchItemPhoto(
+          item,
+          'attachment',
+          settings.workerName,
+          trimmedGroupLocation,
+          nowMs,
+        );
+        if (photoObj) {
+          await addAttachmentPhotoTransaction({ workDate, photo: photoObj });
+          savedPhotos += 1;
+        }
+      }
+      appendedDays += 1;
+      continue;
+    }
+
+    if (policy === CONFLICT_POLICIES.CREATE || policy === CONFLICT_POLICIES.OVERWRITE) {
+      const existing = await db.get('records', workDate);
+      const existingMap = existing ? { [workDate]: existing } : {};
+      const extractedSegments = extractBatchDaySegments(group, existingMap);
+      const nowMs = Date.now() + clockOffsetMs;
+
+      // If no main shift times exist in this group, store any photos safely as attachments only.
+      if (extractedSegments.length === 0) {
+        for (const item of items) {
+          const photoObj = extractBatchItemPhoto(
+            item,
+            'attachment',
+            settings.workerName,
+            trimmedGroupLocation,
+            nowMs,
+          );
+          if (photoObj) {
+            await addAttachmentPhotoTransaction({ workDate, photo: photoObj });
+            savedPhotos += 1;
+          }
+        }
+        appendedDays += 1;
+        continue;
+      }
+
+      const scheduledWorkday =
+        typeof group.scheduledWorkday === 'boolean'
+          ? group.scheduledWorkday
+          : isScheduledWorkday(workDate, plan.dayOverrides ?? {});
+
+      // Share exact same ruleSnapshot resolution (lunch + weekend policy) as preview & live clocking
+      const ruleSnapshot = resolveRuleSnapshotForDate(workDate, {
+        defaultRuleSnapshot: settings.defaultRuleSnapshot,
+        dayOverrides: plan.dayOverrides ?? {},
+        weekendWorkMode: plan.weekendWorkMode ?? settings.weekendWorkMode ?? 'overtime',
+        existingRuleSnapshot: group.ruleSnapshot ?? existing?.ruleSnapshot ?? null,
+        useExistingRule: Boolean(group.ruleSnapshot),
+      });
+
+      const clockInItem = items.find((it) => it.role === ITEM_ROLES.CLOCK_IN);
+      const clockOutItem = items.find((it) => it.role === ITEM_ROLES.CLOCK_OUT);
+      const workerName =
+        clockInItem?.workerName ??
+        clockOutItem?.workerName ??
+        existing?.workerName ??
+        settings.workerName ??
+        '';
+
+      const trimmedClockInLoc =
+        typeof clockInItem?.locationName === 'string' ? clockInItem.locationName.trim() : '';
+      const trimmedClockOutLoc =
+        typeof clockOutItem?.locationName === 'string' ? clockOutItem.locationName.trim() : '';
+      const trimmedExistingLoc =
+        typeof existing?.locationName === 'string' ? existing.locationName.trim() : '';
+      const locationName =
+        trimmedGroupLocation ||
+        trimmedClockInLoc ||
+        trimmedClockOutLoc ||
+        (group.locationName === undefined ? trimmedExistingLoc : '');
+
+      const validGroupLocationSource =
+        typeof group.locationSource === 'string' && LOCATION_SOURCES.includes(group.locationSource)
+          ? group.locationSource
+          : null;
+
+      let locationSource;
+      if (locationName.length === 0) {
+        locationSource = 'empty';
+      } else if (validGroupLocationSource && validGroupLocationSource !== 'empty') {
+        locationSource = validGroupLocationSource;
+      } else if (
+        typeof existing?.locationSource === 'string' &&
+        LOCATION_SOURCES.includes(existing.locationSource) &&
+        existing.locationSource !== 'empty' &&
+        existing.locationName === locationName
+      ) {
+        locationSource = existing.locationSource;
+      } else {
+        locationSource = 'manual';
+      }
+
+      const rawExifCoords =
+        group.exifCoords ?? items.find((it) => it && it.exifCoords)?.exifCoords ?? null;
+      const exifCoords = normalizeExifCoords(rawExifCoords);
+      const locationConfirm =
+        locationName.length > 0 && exifCoords
+          ? {
+              name: locationName,
+              coords: exifCoords,
+              nowMs,
+            }
+          : null;
+
+      // Pre-assign deterministic photo IDs per batch item so every segment binds its exact saved photo ID
+      const itemPhotoIdMap = new Map();
+      const dayPhotos = [];
+      for (const item of items) {
+        const photoId = generateId('photo');
+        const photoObj = extractBatchItemPhoto(
+          item,
+          undefined,
+          workerName,
+          locationName,
+          nowMs,
+          photoId,
+        );
+        if (photoObj) {
+          itemPhotoIdMap.set(item.id, photoId);
+          dayPhotos.push(photoObj);
+        }
+      }
+
+      const existingMigrated = existing ? migrateRecordToV2(existing) : null;
+      const recordSegments = extractedSegments.map((seg, idx) => {
+        const boundInId = seg.inItemId ? itemPhotoIdMap.get(seg.inItemId) ?? null : null;
+        const boundOutId = seg.outItemId ? itemPhotoIdMap.get(seg.outItemId) ?? null : null;
+        // Preserve existing seg_1 inPhotoId if overnight clockOut merged onto an existing shift
+        const preservedInId =
+          !boundInId && idx === 0 && !seg.inItemId && existingMigrated?.segments?.[0]?.inPhotoId
+            ? existingMigrated.segments[0].inPhotoId
+            : null;
+        const finalInId = boundInId ?? preservedInId;
+        const finalInState =
+          seg.clockIn === null
+            ? null
+            : finalInId
+              ? 'present'
+              : idx === 0 && !seg.inItemId && existingMigrated?.segments?.[0]?.inPhotoState
+                ? existingMigrated.segments[0].inPhotoState
+                : 'missing_photo';
+        const finalOutState =
+          seg.clockOut === null ? null : boundOutId ? 'present' : 'missing_photo';
+
+        return {
+          id: seg.id || `seg_${idx + 1}`,
+          clockIn: seg.clockIn,
+          clockInAt: null,
+          clockOut: seg.clockOut,
+          clockOutAt: null,
+          inPhotoId: finalInId,
+          outPhotoId: boundOutId,
+          inPhotoState: finalInState,
+          outPhotoState: finalOutState,
+        };
+      });
+
+      const record = {
+        workDate,
+        clockIn: recordSegments[0]?.clockIn ?? null,
+        clockInAt: null,
+        clockOut: recordSegments[recordSegments.length - 1]?.clockOut ?? null,
+        clockOutAt: null,
+        segments: recordSegments,
+        scheduledWorkday,
+        manualMissing: false,
+        noWork: false,
+        ruleSnapshot,
+        calcVersion: CALC_VERSION,
+        workerName,
+        locationName,
+        locationSource,
+        note: existing?.note ?? '',
+        createdAt: existing?.createdAt ?? nowMs,
+        updatedAt: nowMs,
+      };
+
+      await saveShiftTransaction({
+        record,
+        isStrictlyNew: policy === CONFLICT_POLICIES.CREATE,
+        photos: dayPhotos,
+        locationConfirm,
+      });
+
+      savedPhotos += dayPhotos.length;
+      if (policy === CONFLICT_POLICIES.CREATE) {
+        createdDays += 1;
+      } else {
+        overwrittenDays += 1;
+      }
+      continue;
+    }
+
+    throw new RangeError(`Unsupported batch conflict policy: ${String(policy)}`);
+  }
+
+  return {
+    createdDays,
+    overwrittenDays,
+    appendedDays,
+    skippedDays,
+    savedPhotos,
+  };
+}
+
+/**
+ * Translates browser storage QuotaExceededError into a clear plain-Chinese message.
+ */
+export function normalizeStorageError(err) {
+  if (!err) {
+    return new Error('本地存储写入失败，请稍后重试');
+  }
+  const name = err?.name || '';
+  const msg = err?.message || String(err);
+  if (
+    name === 'QuotaExceededError' ||
+    /quota|storage.*full|disk.*full|NS_ERROR_DOM_QUOTA_REACHED/i.test(msg)
+  ) {
+    const friendly = new Error('本地存储空间不足，请先到「设置」按月清理旧照片或导出备份后再试');
+    friendly.name = 'QuotaExceededError';
+    friendly.code = 'STORAGE_QUOTA_EXCEEDED';
+    friendly.cause = err;
+    return friendly;
+  }
+  return err;
+}
+
+/**
+ * Queries browser StorageManager estimate safely (never throws if unsupported).
+ */
+export async function getStorageQuotaEstimate() {
+  try {
+    if (typeof navigator?.storage?.estimate === 'function') {
+      const est = await navigator.storage.estimate();
+      const usage = typeof est?.usage === 'number' && Number.isFinite(est.usage) ? est.usage : 0;
+      const quota = typeof est?.quota === 'number' && Number.isFinite(est.quota) ? est.quota : 0;
+      const ratio = quota > 0 ? usage / quota : 0;
+      return { supported: true, usage, quota, ratio, nearFull: quota > 0 && ratio >= 0.85 };
+    }
+  } catch {
+    // ignore unsupported environments
+  }
+  return { supported: false, usage: 0, quota: 0, ratio: 0, nearFull: false };
+}
+

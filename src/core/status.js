@@ -1,0 +1,793 @@
+/**
+ * Shift status state machine, record normalization (v2 segments[]), time-edit transitions,
+ * active shift scanner, photo-state inspection, summary aggregation, and calendar day display rules.
+ */
+
+import {
+  MS_PER_DAY,
+  isValidDateString,
+  formatLocalTime,
+  parseTimeToMinutes,
+  addDays,
+  buildLocalMinuteTimestamp,
+  floorTimestampToMinute,
+} from './date.js';
+import {
+  CALC_VERSION,
+  PHOTO_STATES,
+  isValidTimestampMs,
+  validateRuleSnapshot,
+  validateRecord,
+  resolveSegmentTimeline,
+  assertValid,
+} from './validate.js';
+import {
+  createRuleSnapshot,
+  calcWorkHours,
+  summarizeMinutes,
+} from './calc.js';
+
+export const RECORD_STATUS = Object.freeze({
+  COMPLETE: 'complete',
+  ACTIVE: 'active',
+  MISSING: 'missing',
+  NO_WORK: 'no_work',
+});
+
+const ALLOWED_EDIT_FIELDS = Object.freeze([
+  'clockIn',
+  'clockOut',
+  'segments',
+  'noWork',
+  'manualMissing',
+  'ruleSnapshot',
+  'scheduledWorkday',
+  'workerName',
+  'locationName',
+  'locationSource',
+  'note',
+  'updatedAt',
+]);
+
+function isPlainObjectLike(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizePhotoStateForSlot(hasTime, photoId, explicitState) {
+  if (!hasTime) {
+    return { photoId: null, photoState: null };
+  }
+  const cleanId =
+    typeof photoId === 'string' && photoId.trim().length > 0 ? photoId.trim() : null;
+  if (explicitState === 'cleaned') {
+    return { photoId: cleanId, photoState: 'cleaned' };
+  }
+  if (explicitState === 'restored_no_photo') {
+    return { photoId: cleanId, photoState: 'restored_no_photo' };
+  }
+  if (cleanId) {
+    return { photoId: cleanId, photoState: 'present' };
+  }
+  if (typeof explicitState === 'string' && PHOTO_STATES.includes(explicitState) && explicitState !== 'present') {
+    return { photoId: null, photoState: explicitState };
+  }
+  return { photoId: null, photoState: 'missing_photo' };
+}
+
+/**
+ * Returns the canonical segments array for a record (reading record.segments when present,
+ * or synthesizing a 1-element view from legacy v1 clockIn/clockOut without mutating record).
+ */
+export function getRecordSegments(record) {
+  if (!isPlainObjectLike(record)) {
+    return [];
+  }
+  if (Array.isArray(record.segments)) {
+    return record.segments;
+  }
+  const hasIn = record.clockIn !== null && record.clockIn !== undefined;
+  const hasOut = record.clockOut !== null && record.clockOut !== undefined;
+  if (!hasIn && !hasOut) {
+    return [];
+  }
+  return [
+    {
+      id: 'seg_1',
+      clockIn: hasIn ? record.clockIn : null,
+      clockInAt: hasIn ? (record.clockInAt ?? null) : null,
+      clockOut: hasOut ? record.clockOut : null,
+      clockOutAt: hasOut ? (record.clockOutAt ?? null) : null,
+      inPhotoId: null,
+      outPhotoId: null,
+      inPhotoState: hasIn ? 'missing_photo' : null,
+      outPhotoState: hasOut ? 'missing_photo' : null,
+    },
+  ];
+}
+
+/**
+ * Returns the open (active/unclosed) segment of a record if one exists, otherwise null.
+ */
+export function getActiveSegment(record) {
+  const segments = getRecordSegments(record);
+  if (segments.length === 0) {
+    return null;
+  }
+  const last = segments[segments.length - 1];
+  if (
+    last &&
+    last.clockIn !== null &&
+    parseTimeToMinutes(last.clockIn) !== null &&
+    last.clockOut === null
+  ) {
+    return last;
+  }
+  return null;
+}
+
+/**
+ * Runs whole-day calcWorkHours for either single-segment or multi-segment complete records.
+ */
+export function calcRecordWorkHours(record) {
+  const segments = getRecordSegments(record);
+  if (segments.length > 0) {
+    return calcWorkHours({
+      segments: segments.map((s) => ({ clockIn: s.clockIn, clockOut: s.clockOut })),
+      ruleSnapshot: record.ruleSnapshot,
+    });
+  }
+  return calcWorkHours({
+    clockIn: record.clockIn,
+    clockOut: record.clockOut,
+    ruleSnapshot: record.ruleSnapshot,
+  });
+}
+
+function buildPhotoLookupMap(photosOrMap) {
+  if (!photosOrMap) {
+    return null;
+  }
+  if (photosOrMap instanceof Map) {
+    return photosOrMap;
+  }
+  const map = new Map();
+  if (Array.isArray(photosOrMap)) {
+    for (let i = 0; i < photosOrMap.length; i += 1) {
+      const p = photosOrMap[i];
+      if (p && typeof p.id === 'string') {
+        map.set(p.id, p);
+      }
+    }
+    return map;
+  }
+  if (isPlainObjectLike(photosOrMap)) {
+    for (const [k, v] of Object.entries(photosOrMap)) {
+      if (v && typeof v === 'object') {
+        map.set(k, v);
+      }
+    }
+    return map;
+  }
+  return null;
+}
+
+/**
+ * Inspects all punched segment slots of a record to classify photo states:
+ * - 'present': local photo blob registered and available
+ * - 'missing_photo': never taken or manually deleted (triggers calendar/detail 缺照 indicator)
+ * - 'cleaned': removed by monthly cleanup (NEVER false-alarms as 缺照)
+ * - 'restored_no_photo': restored from JSON backup without photo blobs (NEVER false-alarms as 缺照)
+ */
+export function getRecordPhotoSummary(record, photosOrMap = null) {
+  const empty = {
+    missingCount: 0,
+    hasMissingPhoto: false,
+    cleanedCount: 0,
+    restoredNoPhotoCount: 0,
+    slots: [],
+  };
+  if (!isPlainObjectLike(record) || record.noWork === true) {
+    return empty;
+  }
+
+  const segments = getRecordSegments(record);
+  if (segments.length === 0) {
+    return empty;
+  }
+
+  const photoMap = buildPhotoLookupMap(photosOrMap);
+  const slots = [];
+  let missingCount = 0;
+  let cleanedCount = 0;
+  let restoredNoPhotoCount = 0;
+
+  const resolveSlotState = (photoId, rawState) => {
+    const meta = photoMap && photoId ? photoMap.get(photoId) ?? null : null;
+    if (rawState === 'cleaned' || meta?.cleaned === true) {
+      return 'cleaned';
+    }
+    if (rawState === 'restored_no_photo' || meta?.missingFile === true) {
+      return 'restored_no_photo';
+    }
+    if (photoId) {
+      if (photoMap) {
+        return meta && !meta.cleaned && !meta.missingFile ? 'present' : 'missing_photo';
+      }
+      return rawState === 'missing_photo' ? 'missing_photo' : 'present';
+    }
+    if (rawState === 'present') {
+      return 'missing_photo';
+    }
+    return 'missing_photo';
+  };
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (!seg) continue;
+
+    if (seg.clockIn !== null && parseTimeToMinutes(seg.clockIn) !== null) {
+      const state = resolveSlotState(seg.inPhotoId ?? null, seg.inPhotoState ?? null);
+      if (state === 'missing_photo') missingCount += 1;
+      else if (state === 'cleaned') cleanedCount += 1;
+      else if (state === 'restored_no_photo') restoredNoPhotoCount += 1;
+      slots.push({
+        segmentId: seg.id || `seg_${i + 1}`,
+        segmentIndex: i,
+        slot: 'in',
+        time: seg.clockIn,
+        photoId: seg.inPhotoId ?? null,
+        state,
+      });
+    }
+
+    if (seg.clockOut !== null && parseTimeToMinutes(seg.clockOut) !== null) {
+      const state = resolveSlotState(seg.outPhotoId ?? null, seg.outPhotoState ?? null);
+      if (state === 'missing_photo') missingCount += 1;
+      else if (state === 'cleaned') cleanedCount += 1;
+      else if (state === 'restored_no_photo') restoredNoPhotoCount += 1;
+      slots.push({
+        segmentId: seg.id || `seg_${i + 1}`,
+        segmentIndex: i,
+        slot: 'out',
+        time: seg.clockOut,
+        photoId: seg.outPhotoId ?? null,
+        state,
+      });
+    }
+  }
+
+  return {
+    missingCount,
+    hasMissingPhoto: missingCount > 0,
+    cleanedCount,
+    restoredNoPhotoCount,
+    slots,
+  };
+}
+
+/**
+ * Derives shift status strictly following the 5-step priority order without mutating record:
+ * 1. Valid record with >=1 segment where every segment has both clockIn and clockOut -> 'complete'
+ * 2. record.noWork === true -> 'no_work'
+ * 3. record.manualMissing === true -> 'missing'
+ * 4. Open last segment with valid clockIn, null clockOut, valid clockInAt, 0 <= (nowMs - clockInAt) < MS_PER_DAY
+ *    (and all prior segments complete) -> 'active'
+ * 5. Fallback -> 'missing'
+ */
+export function deriveRecordStatus(record, nowMs) {
+  if (!isValidTimestampMs(nowMs)) {
+    throw new RangeError(`Invalid nowMs timestamp: ${String(nowMs)}`);
+  }
+  if (!isPlainObjectLike(record)) {
+    throw new TypeError('record must be a plain object');
+  }
+
+  const segments = getRecordSegments(record);
+  const allSegmentsComplete =
+    segments.length > 0 &&
+    segments.every((seg) => seg && seg.clockIn !== null && seg.clockOut !== null);
+
+  // 1. Complete
+  if (allSegmentsComplete && validateRecord(record).valid) {
+    return RECORD_STATUS.COMPLETE;
+  }
+
+  // 2. On-site no-work / comp-off rest (0 minutes, neither active nor missing)
+  if (record.noWork === true) {
+    return RECORD_STATUS.NO_WORK;
+  }
+
+  // 3. Manually marked missing
+  if (record.manualMissing === true) {
+    return RECORD_STATUS.MISSING;
+  }
+
+  // 4. Active shift (strictly < 24h from active segment's clockInAt)
+  if (segments.length > 0) {
+    const priorComplete = segments
+      .slice(0, -1)
+      .every((seg) => seg && seg.clockIn !== null && seg.clockOut !== null);
+    const lastSeg = segments[segments.length - 1];
+    if (
+      priorComplete &&
+      lastSeg &&
+      lastSeg.clockIn !== null &&
+      parseTimeToMinutes(lastSeg.clockIn) !== null &&
+      lastSeg.clockOut === null &&
+      isValidTimestampMs(lastSeg.clockInAt)
+    ) {
+      const elapsed = nowMs - lastSeg.clockInAt;
+      if (elapsed >= 0 && elapsed < MS_PER_DAY) {
+        return RECORD_STATUS.ACTIVE;
+      }
+    }
+  }
+
+  // 5. Fallback missing (preserves original data)
+  return RECORD_STATUS.MISSING;
+}
+
+/**
+ * Normalizes and validates a record prior to saving without mutating input:
+ * - Deep-clones ruleSnapshot
+ * - Normalizes canonical v2 segments[] (computing minute-zeroed clockInAt/clockOutAt across day+1 continuity)
+ * - Syncs top-level clockIn/clockInAt/clockOut/clockOutAt for compatibility
+ * - Auto-clears manualMissing and noWork when all segments are complete
+ * - Clears manualMissing when noWork === true and no open/complete clockOut exists
+ * - Enforces strict record validation via validateRecord + assertValid
+ */
+export function normalizeRecordOnSave(record) {
+  if (!isPlainObjectLike(record)) {
+    throw new TypeError('record must be a plain object');
+  }
+
+  const { workDate } = record;
+  if (!isValidDateString(workDate)) {
+    throw new RangeError(`Invalid workDate: ${String(workDate)}`);
+  }
+
+  assertValid(validateRuleSnapshot(record.ruleSnapshot), 'Invalid ruleSnapshot');
+  const ruleSnapshot = createRuleSnapshot(record.ruleSnapshot);
+
+  let rawSegments;
+  if (Array.isArray(record.segments)) {
+    rawSegments = record.segments.map((seg, idx) => ({
+      id: typeof seg?.id === 'string' && seg.id.trim().length > 0 ? seg.id.trim() : `seg_${idx + 1}`,
+      clockIn: seg?.clockIn ?? null,
+      clockOut: seg?.clockOut ?? null,
+      inPhotoId: seg?.inPhotoId ?? null,
+      outPhotoId: seg?.outPhotoId ?? null,
+      inPhotoState: seg?.inPhotoState ?? null,
+      outPhotoState: seg?.outPhotoState ?? null,
+    }));
+  } else {
+    const rawIn = record.clockIn ?? null;
+    const rawOut = record.clockOut ?? null;
+    if (rawIn === null && rawOut === null) {
+      rawSegments = [];
+    } else {
+      rawSegments = [
+        {
+          id: 'seg_1',
+          clockIn: rawIn,
+          clockOut: rawOut,
+          inPhotoId: null,
+          outPhotoId: null,
+          inPhotoState: rawIn !== null ? 'missing_photo' : null,
+          outPhotoState: rawOut !== null ? 'missing_photo' : null,
+        },
+      ];
+    }
+  }
+
+  // Validate individual segment times & non-overlapping timeline
+  const timeline = resolveSegmentTimeline(rawSegments);
+  if (!timeline.valid) {
+    throw new RangeError(`Invalid segments: ${timeline.errors.join('; ')}`);
+  }
+
+  const normalizedSegments = rawSegments.map((seg, idx) => {
+    const entry = timeline.intervals[idx];
+    const clockIn = seg.clockIn;
+    const clockOut = seg.clockOut;
+
+    const clockInAt =
+      clockIn !== null
+        ? buildLocalMinuteTimestamp(
+            entry.startDayOffset > 0 ? addDays(workDate, entry.startDayOffset) : workDate,
+            clockIn,
+          )
+        : null;
+
+    const clockOutAt =
+      clockOut !== null
+        ? buildLocalMinuteTimestamp(
+            entry.endDayOffset > 0 ? addDays(workDate, entry.endDayOffset) : workDate,
+            clockOut,
+          )
+        : null;
+
+    const inSlot = normalizePhotoStateForSlot(
+      clockIn !== null,
+      seg.inPhotoId,
+      seg.inPhotoState,
+    );
+    const outSlot = normalizePhotoStateForSlot(
+      clockOut !== null,
+      seg.outPhotoId,
+      seg.outPhotoState,
+    );
+
+    return {
+      id: seg.id,
+      clockIn,
+      clockInAt,
+      clockOut,
+      clockOutAt,
+      inPhotoId: inSlot.photoId,
+      outPhotoId: outSlot.photoId,
+      inPhotoState: inSlot.photoState,
+      outPhotoState: outSlot.photoState,
+    };
+  });
+
+  const clockIn = normalizedSegments.length > 0 ? normalizedSegments[0].clockIn : null;
+  const clockInAt = normalizedSegments.length > 0 ? normalizedSegments[0].clockInAt : null;
+  const clockOut =
+    normalizedSegments.length > 0
+      ? normalizedSegments[normalizedSegments.length - 1].clockOut
+      : null;
+  const clockOutAt =
+    normalizedSegments.length > 0
+      ? normalizedSegments[normalizedSegments.length - 1].clockOutAt
+      : null;
+
+  const allComplete =
+    normalizedSegments.length > 0 &&
+    normalizedSegments.every((s) => s.clockIn !== null && s.clockOut !== null);
+
+  let manualMissing = record.manualMissing;
+  let noWork = record.noWork;
+
+  if (allComplete) {
+    manualMissing = false;
+    noWork = false;
+  } else if (noWork === true && clockOut === null) {
+    manualMissing = false;
+  }
+
+  const normalized = {
+    ...record,
+    workDate,
+    clockIn,
+    clockInAt,
+    clockOut,
+    clockOutAt,
+    segments: normalizedSegments,
+    manualMissing,
+    noWork,
+    ruleSnapshot,
+    calcVersion: CALC_VERSION,
+  };
+
+  assertValid(validateRecord(normalized), 'Invalid record');
+  return normalized;
+}
+
+/**
+ * Applies an allowed time/segments/metadata edit patch to a record while preserving workDate,
+ * normalizing timestamps and flags, and returning { record, status, calc }.
+ */
+export function applyTimeEdit(record, patch = {}, nowMs = Date.now()) {
+  if (!isPlainObjectLike(record)) {
+    throw new TypeError('record must be a plain object');
+  }
+  if (!isPlainObjectLike(patch)) {
+    throw new TypeError('patch must be a plain object');
+  }
+  if (!isValidTimestampMs(nowMs)) {
+    throw new RangeError(`Invalid nowMs timestamp: ${String(nowMs)}`);
+  }
+  if (patch.workDate !== undefined && patch.workDate !== record.workDate) {
+    throw new RangeError(
+      `Cannot change workDate via applyTimeEdit (${String(record.workDate)} -> ${String(patch.workDate)})`,
+    );
+  }
+
+  const candidate = { ...record };
+
+  for (let i = 0; i < ALLOWED_EDIT_FIELDS.length; i++) {
+    const field = ALLOWED_EDIT_FIELDS[i];
+    if (Object.prototype.hasOwnProperty.call(patch, field) && patch[field] !== undefined) {
+      candidate[field] = patch[field];
+    }
+  }
+
+  // Keep segments synchronized when caller edits legacy single-segment clockIn / clockOut
+  // without explicitly passing patch.segments.
+  const hasExplicitSegmentsPatch =
+    Object.prototype.hasOwnProperty.call(patch, 'segments') && patch.segments !== undefined;
+  const hasLegacyTimePatch =
+    Object.prototype.hasOwnProperty.call(patch, 'clockIn') ||
+    Object.prototype.hasOwnProperty.call(patch, 'clockOut');
+
+  if (!hasExplicitSegmentsPatch) {
+    if (patch.noWork === true && patch.clockOut === undefined) {
+      candidate.clockOut = null;
+      candidate.clockOutAt = null;
+      candidate.manualMissing = false;
+      const existingSegs = getRecordSegments(record);
+      if (existingSegs.length > 0 && existingSegs[0].clockIn !== null) {
+        candidate.segments = [
+          {
+            ...existingSegs[0],
+            clockOut: null,
+            clockOutAt: null,
+            outPhotoId: null,
+            outPhotoState: null,
+          },
+        ];
+      } else {
+        candidate.segments = [];
+      }
+    } else if (hasLegacyTimePatch) {
+      const existingSegs = getRecordSegments(record);
+      const baseSeg = existingSegs[0] ?? {
+        id: 'seg_1',
+        clockIn: null,
+        clockInAt: null,
+        clockOut: null,
+        clockOutAt: null,
+        inPhotoId: null,
+        outPhotoId: null,
+        inPhotoState: null,
+        outPhotoState: null,
+      };
+      const nextIn =
+        Object.prototype.hasOwnProperty.call(patch, 'clockIn') && patch.clockIn !== undefined
+          ? patch.clockIn
+          : baseSeg.clockIn;
+      const nextOut =
+        Object.prototype.hasOwnProperty.call(patch, 'clockOut') && patch.clockOut !== undefined
+          ? patch.clockOut
+          : baseSeg.clockOut;
+
+      if (nextIn === null && nextOut === null) {
+        candidate.segments = [];
+      } else {
+        candidate.segments = [
+          {
+            ...baseSeg,
+            clockIn: nextIn,
+            clockOut: nextOut,
+            inPhotoId: nextIn === null ? null : baseSeg.inPhotoId ?? null,
+            outPhotoId: nextOut === null ? null : baseSeg.outPhotoId ?? null,
+            inPhotoState: nextIn === null ? null : baseSeg.inPhotoState ?? null,
+            outPhotoState: nextOut === null ? null : baseSeg.outPhotoState ?? null,
+          },
+        ];
+      }
+    }
+  } else if (patch.noWork === true && Array.isArray(candidate.segments)) {
+    candidate.manualMissing = false;
+  }
+
+  const normalized = normalizeRecordOnSave(candidate);
+  const status = deriveRecordStatus(normalized, nowMs);
+  const calc =
+    status === RECORD_STATUS.COMPLETE ? calcRecordWorkHours(normalized) : null;
+
+  return { record: normalized, status, calc };
+}
+
+/**
+ * Scans all records to identify active shifts, conflict state, per-date statuses, and counts.
+ * Never auto-closes or mutates any record.
+ */
+export function scanActiveShifts(records, nowMs = Date.now()) {
+  if (!Array.isArray(records)) {
+    throw new TypeError('records must be an array');
+  }
+  if (!isValidTimestampMs(nowMs)) {
+    throw new RangeError(`Invalid nowMs timestamp: ${String(nowMs)}`);
+  }
+
+  const activeRecords = [];
+  const statusByDate = {};
+  const counts = {
+    complete: 0,
+    active: 0,
+    missing: 0,
+    no_work: 0,
+  };
+
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    const status = deriveRecordStatus(record, nowMs);
+    statusByDate[record.workDate] = status;
+    counts[status] += 1;
+    if (status === RECORD_STATUS.ACTIVE) {
+      activeRecords.push(record);
+    }
+  }
+
+  activeRecords.sort((a, b) => {
+    const aSeg = getActiveSegment(a);
+    const bSeg = getActiveSegment(b);
+    const aAt = aSeg?.clockInAt ?? a.clockInAt ?? 0;
+    const bAt = bSeg?.clockInAt ?? b.clockInAt ?? 0;
+    if (aAt !== bAt) {
+      return aAt - bAt;
+    }
+    if (a.workDate < b.workDate) return -1;
+    if (a.workDate > b.workDate) return 1;
+    return 0;
+  });
+
+  const activeCount = activeRecords.length;
+
+  return {
+    activeRecords,
+    activeCount,
+    hasConflict: activeCount > 1,
+    statusByDate,
+    counts,
+  };
+}
+
+/**
+ * Computes a non-persistent live preview calculation for an active shift (single or multi-segment) at nowMs.
+ * Returns null if record is not active. Never mutates or writes clockOut on record.
+ */
+export function getActivePreviewCalc(record, nowMs = Date.now()) {
+  const status = deriveRecordStatus(record, nowMs);
+  if (status !== RECORD_STATUS.ACTIVE) {
+    return null;
+  }
+
+  const flooredNowMs = floorTimestampToMinute(nowMs);
+  const previewClockOut = formatLocalTime(new Date(flooredNowMs));
+  const segments = getRecordSegments(record);
+
+  if (segments.length <= 1) {
+    return calcWorkHours({
+      clockIn: segments[0]?.clockIn ?? record.clockIn,
+      clockOut: previewClockOut,
+      ruleSnapshot: record.ruleSnapshot,
+    });
+  }
+
+  const previewSegments = segments.map((seg, idx) =>
+    idx === segments.length - 1
+      ? { clockIn: seg.clockIn, clockOut: previewClockOut }
+      : { clockIn: seg.clockIn, clockOut: seg.clockOut },
+  );
+
+  try {
+    return calcWorkHours({
+      segments: previewSegments,
+      ruleSnapshot: record.ruleSnapshot,
+    });
+  } catch {
+    const openSeg = segments[segments.length - 1];
+    return calcWorkHours({
+      clockIn: openSeg.clockIn,
+      clockOut: previewClockOut,
+      ruleSnapshot: record.ruleSnapshot,
+    });
+  }
+}
+
+/**
+ * Summarizes work records strictly counting only 'complete' shifts in minute/hour totals.
+ * 'missing', 'no_work', and 'active' shifts contribute 0 formal minutes.
+ */
+export function summarizeWorkRecords(records, nowMs = Date.now()) {
+  if (!Array.isArray(records)) {
+    throw new TypeError('records must be an array');
+  }
+  if (!isValidTimestampMs(nowMs)) {
+    throw new RangeError(`Invalid nowMs timestamp: ${String(nowMs)}`);
+  }
+
+  const completeCalcs = [];
+  let completeDays = 0;
+  let missingDays = 0;
+  let noWorkDays = 0;
+  let activeDays = 0;
+
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    const status = deriveRecordStatus(record, nowMs);
+
+    if (status === RECORD_STATUS.COMPLETE) {
+      completeDays += 1;
+      completeCalcs.push(calcRecordWorkHours(record));
+    } else if (status === RECORD_STATUS.MISSING) {
+      missingDays += 1;
+    } else if (status === RECORD_STATUS.NO_WORK) {
+      noWorkDays += 1;
+    } else if (status === RECORD_STATUS.ACTIVE) {
+      activeDays += 1;
+    }
+  }
+
+  const summary = summarizeMinutes(completeCalcs);
+
+  return {
+    totalMinutes: summary.totalMinutes,
+    regularMinutes: summary.regularMinutes,
+    overtimeMinutes: summary.overtimeMinutes,
+    lunchDeductedMinutes: summary.lunchDeductedMinutes,
+    totalHours: summary.totalHours,
+    regularHours: summary.regularHours,
+    overtimeHours: summary.overtimeHours,
+    completeDays,
+    missingDays,
+    noWorkDays,
+    activeDays,
+  };
+}
+
+/**
+ * Computes calendar cell display badge, color, status, and formal minutes
+ * according to priority: missing (red/缺) > complete (yellow/加 or green/班) > no_work (slate/空) > active (green/班, 0 min).
+ */
+export function getCalendarDayDisplay(record, options = {}) {
+  const { nowMs = Date.now(), scheduledWorkday = true } = options ?? {};
+
+  if (record === null || record === undefined) {
+    return {
+      status: null,
+      badge: scheduledWorkday ? '' : '休',
+      color: scheduledWorkday ? 'none' : 'rest',
+      minutes: 0,
+    };
+  }
+
+  const status = deriveRecordStatus(record, nowMs);
+
+  // 1. Missing
+  if (status === RECORD_STATUS.MISSING) {
+    return {
+      status,
+      badge: '缺',
+      color: 'red',
+      minutes: 0,
+    };
+  }
+
+  // 2. Complete
+  if (status === RECORD_STATUS.COMPLETE) {
+    const calc = calcRecordWorkHours(record);
+    const isOvertimeDisplay =
+      calc.overtimeMinutes > 0 ||
+      record.ruleSnapshot.dayMode === 'overtime_all' ||
+      (!record.scheduledWorkday && record.ruleSnapshot.dayMode !== 'normal');
+
+    return {
+      status,
+      badge: isOvertimeDisplay ? '加' : '班',
+      color: isOvertimeDisplay ? 'yellow' : 'green',
+      minutes: calc.totalMinutes,
+    };
+  }
+
+  // 3. On-site no-work
+  if (status === RECORD_STATUS.NO_WORK) {
+    return {
+      status,
+      badge: '空',
+      color: 'slate',
+      minutes: 0,
+    };
+  }
+
+  // 4. Active (formal minutes remain 0 while active)
+  return {
+    status,
+    badge: '班',
+    color: 'green',
+    minutes: 0,
+  };
+}

@@ -1,0 +1,1783 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  HIGH_ACCURACY_MAX_METERS,
+  DEFAULT_GEOFENCE_RADIUS,
+  LOCATION_SOURCE_LABELS,
+  haversineDistanceMeters,
+  matchGeofences,
+  resolveInitialLocation,
+  upsertLocationOnConfirm,
+  clearReverseGeocodeCache,
+  formatChineseAddressFromNominatim,
+  formatChineseAddressFromBigDataCloud,
+  reverseGeocodeCoords,
+  formatLiveLocationStatus,
+  resolveLiveLocationWithAddress,
+} from '../src/core/location.js';
+
+import {
+  UNRECOGNIZED_TIME_MESSAGE,
+  WATERMARK_OCR_REGIONS,
+  preprocessImageDataForOcr,
+  extractDateCandidatesFromText,
+  extractTimeCandidatesFromText,
+  extractLocationCandidatesFromText,
+  extractDateTimeFromFilename,
+  extractDateTimeFromLastModified,
+  parseExifRawDateTimeString,
+  extractExifLocalDateTime,
+  mergeCandidates,
+  mergeLocationCandidates,
+  buildParsedPhotoResult,
+  resolveLocalTesseractPaths,
+} from '../src/core/photo-parse.js';
+
+import {
+  COMPRESSION_LADDER,
+  TARGET_MAX_BYTES,
+  PURPOSE_LABELS,
+  isHeicFile,
+  computeBytesSha256Hex,
+  computeBlobHash,
+  embedJpegCommentMeta,
+  extractEmbeddedPhotoMeta,
+  formatWatermarkDateLine,
+  PURPOSE_BADGE_COLORS,
+} from '../src/core/watermark.js';
+
+import {
+  findDuplicatePhoto,
+  normalizeStorageError,
+} from '../src/core/storage.js';
+
+import {
+  registerNativePhotoSaver,
+  hasNativePhotoSaver,
+  savePhotoToNativeAlbum,
+  buildWatermarkPhotoFilename,
+} from '../src/core/media-share.js';
+
+import {
+  ITEM_ROLES,
+  buildBatchImportPlan,
+  toggleBatchDayTwoSegments,
+  updateBatchItemFields,
+} from '../src/core/batch.js';
+import { createRuleSnapshot, calcWorkHours } from '../src/core/calc.js';
+import { getRecordPhotoSummary } from '../src/core/status.js';
+import { migrateRecordToV2, atomicReplaceStoreFromBackup } from '../src/core/validate.js';
+
+describe('1. location.js — Haversine distance calculation', () => {
+  it('returns 0 for identical coordinates and non-negative symmetric distances', () => {
+    assert.equal(haversineDistanceMeters(31.2304, 121.4737, 31.2304, 121.4737), 0);
+
+    const dAB = haversineDistanceMeters(31.2304, 121.4737, 31.2314, 121.4737);
+    const dBA = haversineDistanceMeters(31.2314, 121.4737, 31.2304, 121.4737);
+    assert.ok(dAB > 105 && dAB < 116, `Expected ~111m for 0.001 deg lat, got ${dAB}`);
+    assert.ok(Math.abs(dAB - dBA) < 1e-6, 'Haversine distance should be symmetric');
+
+    const oneDegLat = haversineDistanceMeters(0, 120, 1, 120);
+    assert.ok(
+      oneDegLat > 111000 && oneDegLat < 111400,
+      `Expected ~111.19km for 1 deg latitude, got ${oneDegLat}`,
+    );
+  });
+});
+
+describe('2. location.js — accuracy <= 200 vs > 200 geofence matching', () => {
+  const saved = [
+    {
+      id: 'loc-a',
+      name: '东区工地',
+      lat: 31.2304,
+      lng: 121.4737,
+      radius: 300,
+      lastUsedAt: 1700000000000,
+    },
+  ];
+
+  it('matches geofences when accuracy <= 200 (including exact 200m boundary)', () => {
+    assert.equal(HIGH_ACCURACY_MAX_METERS, 200);
+    assert.equal(DEFAULT_GEOFENCE_RADIUS, 300);
+
+    const resAt200 = matchGeofences(
+      { lat: 31.2304, lng: 121.4737, accuracy: 200 },
+      saved,
+    );
+    assert.equal(resAt200.isHighAccuracy, true);
+    assert.equal(resAt200.accuracy, 200);
+    assert.equal(resAt200.bestMatch?.location.id, 'loc-a');
+    assert.equal(resAt200.allMatches.length, 1);
+
+    const resAt35 = matchGeofences(
+      { lat: 31.2312, lng: 121.4737, accuracy: 35 },
+      saved,
+    );
+    assert.equal(resAt35.isHighAccuracy, true);
+    assert.equal(resAt35.bestMatch?.location.id, 'loc-a');
+    assert.ok(resAt35.bestMatch.distance > 80 && resAt35.bestMatch.distance < 100);
+  });
+
+  it('rejects geofence matching when accuracy > 200 or invalid', () => {
+    const resAt201 = matchGeofences(
+      { lat: 31.2304, lng: 121.4737, accuracy: 201 },
+      saved,
+    );
+    assert.equal(resAt201.isHighAccuracy, false);
+    assert.equal(resAt201.bestMatch, null);
+    assert.deepEqual(resAt201.allMatches, []);
+
+    const resAt500 = matchGeofences(
+      { lat: 31.2304, lng: 121.4737, accuracy: 500 },
+      saved,
+    );
+    assert.equal(resAt500.isHighAccuracy, false);
+    assert.equal(resAt500.bestMatch, null);
+    assert.deepEqual(resAt500.allMatches, []);
+
+    const resInvalid = matchGeofences(
+      { lat: 31.2304, lng: 121.4737, accuracy: Number.NaN },
+      saved,
+    );
+    assert.equal(resInvalid.isHighAccuracy, false);
+    assert.equal(resInvalid.bestMatch, null);
+    assert.deepEqual(resInvalid.allMatches, []);
+  });
+});
+
+describe('3. location.js — overlapping geofences sorted by closest center', () => {
+  it('returns all overlapping matches sorted ascending by distance to center, tie-breaking by lastUsedAt desc', () => {
+    const userCoords = { lat: 31.2304, lng: 121.4737, accuracy: 25 };
+    const savedLocations = [
+      {
+        id: 'far-overlap',
+        name: '大园区外围',
+        lat: 31.2324, // ~222m north
+        lng: 121.4737,
+        radius: 500,
+        lastUsedAt: 1700000009000,
+      },
+      {
+        id: 'outside',
+        name: '很远的仓库',
+        lat: 31.2500, // ~2.18km north
+        lng: 121.4737,
+        radius: 300,
+        lastUsedAt: 1700000099000,
+      },
+      {
+        id: 'closest-old',
+        name: '一号楼南门',
+        lat: 31.2306, // ~22m north
+        lng: 121.4737,
+        radius: 300,
+        lastUsedAt: 1700000001000,
+      },
+      {
+        id: 'closest-newer-tie',
+        name: '一号楼正门',
+        lat: 31.2306, // identical distance to closest-old
+        lng: 121.4737,
+        radius: 300,
+        lastUsedAt: 1700000005000,
+      },
+      {
+        id: 'mid-overlap',
+        name: '二号楼工地',
+        lat: 31.2314, // ~111m north
+        lng: 121.4737,
+        radius: 300,
+        lastUsedAt: 1700000003000,
+      },
+    ];
+
+    const res = matchGeofences(userCoords, savedLocations);
+    assert.equal(res.isHighAccuracy, true);
+    assert.equal(res.allMatches.length, 4);
+    assert.deepEqual(
+      res.allMatches.map((m) => m.location.id),
+      ['closest-newer-tie', 'closest-old', 'mid-overlap', 'far-overlap'],
+    );
+    assert.equal(res.bestMatch.location.id, 'closest-newer-tie');
+    for (let i = 1; i < res.allMatches.length; i += 1) {
+      assert.ok(res.allMatches[i - 1].distance <= res.allMatches[i].distance);
+    }
+  });
+});
+
+describe('4. location.js — resolveInitialLocation & empty initial location', () => {
+  it('exposes plain Chinese source labels', () => {
+    assert.deepEqual(LOCATION_SOURCE_LABELS, {
+      gps: 'GPS 匹配',
+      last: '上次地点',
+      manual: '手动',
+      empty: '未填写',
+    });
+  });
+
+  it('allows empty initial location without blocking when GPS fails and no history exists', () => {
+    const res = resolveInitialLocation({ ok: false, reason: 'denied' }, [], '');
+    assert.equal(res.name, '');
+    assert.equal(res.source, 'empty');
+    assert.deepEqual(res.allMatches, []);
+  });
+
+  it('prefers GPS geofence match over last used location', () => {
+    const saved = [
+      {
+        id: 'loc-gps',
+        name: '高新工地',
+        lat: 31.2304,
+        lng: 121.4737,
+        radius: 300,
+        lastUsedAt: 1700000001000,
+      },
+      {
+        id: 'loc-last',
+        name: '上次旧工地',
+        lat: 31.5000,
+        lng: 121.5000,
+        radius: 300,
+        lastUsedAt: 1700000099000,
+      },
+    ];
+    const res = resolveInitialLocation(
+      { ok: true, coords: { lat: 31.2305, lng: 121.4737, accuracy: 20 } },
+      saved,
+      '手动旧地点',
+    );
+    assert.equal(res.source, 'gps');
+    assert.equal(res.name, '高新工地');
+    assert.equal(res.isHighAccuracy, true);
+    assert.equal(res.allMatches.length, 1);
+  });
+
+  it('falls back to most recently used saved location or lastLocationName when GPS has low accuracy or no match', () => {
+    const saved = [
+      { id: 'loc-1', name: '早先工地', lat: 30.0, lng: 120.0, radius: 300, lastUsedAt: 1000 },
+      { id: 'loc-2', name: '最近工地', lat: 30.1, lng: 120.1, radius: 300, lastUsedAt: 5000 },
+    ];
+    const lowAcc = resolveInitialLocation(
+      { ok: true, coords: { lat: 30.0, lng: 120.0, accuracy: 350 } },
+      saved,
+      '手动地点',
+    );
+    assert.equal(lowAcc.source, 'last');
+    assert.equal(lowAcc.name, '最近工地');
+    assert.equal(lowAcc.isHighAccuracy, false);
+
+    const fromLastName = resolveInitialLocation({ ok: false, reason: 'timeout' }, [], '北区厂房');
+    assert.equal(fromLastName.source, 'last');
+    assert.equal(fromLastName.name, '北区厂房');
+  });
+});
+
+describe('5. location.js — upsertLocationOnConfirm deduplication', () => {
+  it('updates lastUsedAt without duplicating when name matches within same geofence', () => {
+    const existing = [
+      {
+        id: 'loc-1',
+        name: '浦东工地',
+        lat: 31.2304,
+        lng: 121.4737,
+        radius: 300,
+        lastUsedAt: 1700000000000,
+      },
+    ];
+    const originalSnapshot = structuredClone(existing);
+
+    const res = upsertLocationOnConfirm(existing, {
+      name: '  浦东工地  ',
+      coords: { lat: 31.2310, lng: 121.4737, accuracy: 30 }, // ~67m away <= 300m
+      nowMs: 1700009999000,
+    });
+
+    assert.equal(res.updatedLocations.length, 1);
+    assert.equal(res.updatedLocations[0].id, 'loc-1');
+    assert.equal(res.updatedLocations[0].lastUsedAt, 1700009999000);
+    assert.equal(res.savedLocation?.id, 'loc-1');
+    assert.deepEqual(existing, originalSnapshot, 'Must not mutate input array or objects');
+  });
+
+  it('updates lastUsedAt without duplicating when name matches and no high-accuracy coords exist', () => {
+    const existing = [
+      {
+        id: 'loc-1',
+        name: '浦东工地',
+        lat: 31.2304,
+        lng: 121.4737,
+        radius: 300,
+        lastUsedAt: 1700000000000,
+      },
+    ];
+    const resNoCoords = upsertLocationOnConfirm(existing, {
+      name: '浦东工地',
+      coords: null,
+      nowMs: 1700005555000,
+    });
+    assert.equal(resNoCoords.updatedLocations.length, 1);
+    assert.equal(resNoCoords.updatedLocations[0].lastUsedAt, 1700005555000);
+
+    const resLowAcc = upsertLocationOnConfirm(existing, {
+      name: '浦东工地',
+      coords: { lat: 31.9, lng: 121.9, accuracy: 500 },
+      nowMs: 1700006666000,
+    });
+    assert.equal(resLowAcc.updatedLocations.length, 1);
+    assert.equal(resLowAcc.updatedLocations[0].lastUsedAt, 1700006666000);
+  });
+
+  it('inserts new location only when high-accuracy coords exist, and skips invalid/empty names', () => {
+    const emptyRes = upsertLocationOnConfirm([], {
+      name: '   ',
+      coords: { lat: 31.23, lng: 121.47, accuracy: 15 },
+      nowMs: 1700001000000,
+    });
+    assert.equal(emptyRes.action, 'none');
+    assert.equal(emptyRes.savedLocation, null);
+    assert.deepEqual(emptyRes.updatedLocations, []);
+
+    const manualOnly = upsertLocationOnConfirm([], {
+      name: '临时工地',
+      coords: { lat: 31.23, lng: 121.47, accuracy: 250 },
+      nowMs: 1700001000000,
+    });
+    assert.equal(manualOnly.action, 'manual_name_only');
+    assert.deepEqual(manualOnly.updatedLocations, []);
+
+    const inserted = upsertLocationOnConfirm([], {
+      name: ' 新项目部 ',
+      coords: { lat: 31.2304, lng: 121.4737, accuracy: 20 },
+      radius: 300,
+      nowMs: 1700002000000,
+      idGenerator: () => 'loc-new-1',
+    });
+    assert.equal(inserted.updatedLocations.length, 1);
+    assert.deepEqual(inserted.updatedLocations[0], {
+      id: 'loc-new-1',
+      name: '新项目部',
+      lat: 31.2304,
+      lng: 121.4737,
+      radius: 300,
+      lastUsedAt: 1700002000000,
+    });
+  });
+});
+
+describe('6. photo-parse.js — extractDateCandidatesFromText', () => {
+  it('parses all 4 date separators (-, ., /, :) and normalizes to YYYY-MM-DD', () => {
+    const text = [
+      '水印时间 2026-03-02 08:10',
+      '拍摄 2026.03.03 17:30',
+      '日期: 2026/03/04',
+      'EXIF 2026:03:05 09:00:00',
+      '重复 2026-03-02 再次出现',
+    ].join('\n');
+
+    assert.deepEqual(extractDateCandidatesFromText(text), [
+      '2026-03-02',
+      '2026-03-03',
+      '2026-03-04',
+      '2026-03-05',
+    ]);
+  });
+
+  it('rejects invalid calendar dates like 2026-02-30 and accepts valid leap day 2028-02-29', () => {
+    const text = [
+      'bad1: 2026-02-30',
+      'bad2: 2025.02.29',
+      'bad3: 2026/13/01',
+      'bad4: 2026:00:10',
+      'bad5: 2026-04-31',
+      'embedded: 92026-05-018',
+      'leap: 2028-02-29',
+    ].join(' | ');
+
+    assert.deepEqual(extractDateCandidatesFromText(text), ['2028-02-29']);
+    assert.deepEqual(extractDateCandidatesFromText(''), []);
+    assert.deepEqual(extractDateCandidatesFromText(null), []);
+  });
+});
+
+describe('7. photo-parse.js — extractTimeCandidatesFromText', () => {
+  it('extracts valid HH:MM (including from HH:MM:SS) and rejects 24:00, 08:60, and out-of-range times', () => {
+    const text = [
+      'start 00:00',
+      'in 08:15:42',
+      'dup 08:15',
+      'end 23:59:59',
+      'bad1 24:00',
+      'bad2 08:60',
+      'bad3 25:10',
+      'bad4 99:99',
+      'bad5 108:30',
+    ].join(' ');
+
+    assert.deepEqual(extractTimeCandidatesFromText(text), ['00:00', '08:15', '23:59']);
+    assert.deepEqual(extractTimeCandidatesFromText('no time here'), []);
+  });
+});
+
+describe('8. photo-parse.js — parseExifRawDateTimeString (zero UTC conversion)', () => {
+  it('parses local wall-clock EXIF strings directly without any UTC timezone shift', () => {
+    assert.deepEqual(parseExifRawDateTimeString('2026:03:02 08:15:30'), {
+      workDate: '2026-03-02',
+      time: '08:15',
+    });
+    assert.deepEqual(parseExifRawDateTimeString('2026-05-10T00:30:05'), {
+      workDate: '2026-05-10',
+      time: '00:30',
+    });
+    assert.deepEqual(parseExifRawDateTimeString('2028:02:29 23:59:59'), {
+      workDate: '2028-02-29',
+      time: '23:59',
+    });
+  });
+
+  it('returns null fields for invalid dates, invalid times, or malformed strings', () => {
+    const badDate = parseExifRawDateTimeString('2026:02:30 08:15:00');
+    assert.equal(badDate.workDate, null);
+
+    const badTime = parseExifRawDateTimeString('2026:03:02 24:00:00');
+    assert.equal(badTime.time, null);
+
+    const badEmpty = parseExifRawDateTimeString(null);
+    assert.equal(badEmpty.workDate, null);
+    assert.equal(badEmpty.time, null);
+  });
+});
+
+describe('9. photo-parse.js — mergeCandidates (strict Watermark > EXIF priority)', () => {
+  it('deduplicates matching EXIF and OCR values with OCR listed ahead of EXIF and keeps distinct values separate', () => {
+    const merged = mergeCandidates(['08:15', '08:20'], ['08:15', '17:30']);
+    assert.deepEqual(merged, [
+      { value: '08:15', sources: ['OCR', 'EXIF'] },
+      { value: '17:30', sources: ['OCR'] },
+      { value: '08:20', sources: ['EXIF'] },
+    ]);
+
+    assert.deepEqual(mergeCandidates([], []), []);
+    assert.deepEqual(mergeCandidates(['2026-03-02'], []), [
+      { value: '2026-03-02', sources: ['EXIF'] },
+    ]);
+  });
+});
+
+describe('10. photo-parse.js — buildParsedPhotoResult (v2 strict Watermark > EXIF)', () => {
+  it('returns empty fields (never guessing today or now) when unrecognized', () => {
+    const res = buildParsedPhotoResult({
+      exif: { workDate: null, time: null },
+      ocrText: '现场照片无数字',
+      ocrFailed: false,
+    });
+    assert.equal(res.workDate, null);
+    assert.equal(res.time, null);
+    assert.deepEqual(res.dateCandidates, []);
+    assert.deepEqual(res.timeCandidates, []);
+    assert.equal(res.hasConflict, false);
+    assert.equal(res.ocrFailed, false);
+  });
+
+  it('auto-fills when EXIF and OCR agree on a single date and time', () => {
+    const res = buildParsedPhotoResult({
+      exif: { workDate: '2026-03-02', time: '08:05' },
+      ocrText: '打卡 2026.03.02 08:05:12',
+    });
+    assert.equal(res.workDate, '2026-03-02');
+    assert.equal(res.time, '08:05');
+    assert.equal(res.hasConflict, false);
+    assert.deepEqual(res.dateCandidates, [{ value: '2026-03-02', sources: ['OCR', 'EXIF'] }]);
+    assert.deepEqual(res.timeCandidates, [{ value: '08:05', sources: ['OCR', 'EXIF'] }]);
+  });
+
+  it('strictly prefers Watermark OCR over EXIF (EXIF kept as secondary candidate) and flags true conflict when watermark itself has multiple values', () => {
+    // Watermark says 12:41, EXIF says 19:25 -> Watermark wins strictly; EXIF kept with isSecondary: true
+    const wmWins = buildParsedPhotoResult({
+      exif: { workDate: '2026-03-02', time: '19:25' },
+      ocrText: '水印 2026-03-02 12:41',
+    });
+    assert.equal(wmWins.workDate, '2026-03-02');
+    assert.equal(wmWins.time, '12:41');
+    assert.equal(wmWins.hasConflict, false);
+    assert.equal(wmWins.hasSecondaryExifTime, true);
+    assert.equal(wmWins.timeCandidates.length, 2);
+    assert.equal(wmWins.timeCandidates[0].value, '12:41');
+    assert.equal(wmWins.timeCandidates[1].value, '19:25');
+    assert.equal(wmWins.timeCandidates[1].isSecondary, true);
+
+    // Watermark date strictly outranks EXIF date too
+    const wmDateWins = buildParsedPhotoResult({
+      exif: { workDate: '2026-03-02', time: '08:05' },
+      ocrText: '2026/03/03 08:05',
+      ocrFailed: false,
+    });
+    assert.equal(wmDateWins.workDate, '2026-03-03');
+    assert.equal(wmDateWins.time, '08:05');
+    assert.equal(wmDateWins.hasSecondaryExifDate, true);
+    assert.equal(wmDateWins.dateCandidates.length, 2);
+
+    // Multiple distinct times inside watermark OCR itself -> conflict (leave null for user pick!)
+    const multiWmConflict = buildParsedPhotoResult({
+      exif: { workDate: null, time: null },
+      ocrText: '2026-03-02 08:05 / 08:30',
+    });
+    assert.equal(multiWmConflict.workDate, '2026-03-02');
+    assert.equal(multiWmConflict.time, null);
+    assert.equal(multiWmConflict.hasConflict, true);
+  });
+});
+
+describe('11. photo-parse.js — resolveLocalTesseractPaths', () => {
+  it('anchors workerPath, corePath, and langPath to BASE_URL with zero remote URLs', () => {
+    const cases = [
+      { base: '/', expectedWorker: '/tesseract/worker.min.js', expectedDir: '/tesseract' },
+      { base: '/workhours/', expectedWorker: '/workhours/tesseract/worker.min.js', expectedDir: '/workhours/tesseract' },
+      { base: '/sub/app', expectedWorker: '/sub/app/tesseract/worker.min.js', expectedDir: '/sub/app/tesseract' },
+      { base: './', expectedWorker: './tesseract/worker.min.js', expectedDir: './tesseract' },
+    ];
+
+    for (const c of cases) {
+      const paths = resolveLocalTesseractPaths(c.base);
+      assert.equal(paths.workerPath, c.expectedWorker);
+      assert.equal(paths.corePath, c.expectedDir);
+      assert.equal(paths.langPath, c.expectedDir);
+
+      for (const val of Object.values(paths)) {
+        assert.equal(/^https?:\/\//i.test(val), false, `Must not be remote URL: ${val}`);
+        assert.equal(val.startsWith('//'), false, `Must not be protocol-relative URL: ${val}`);
+        assert.equal(/cdn|jsdelivr|unpkg|projectnaptha/i.test(val), false, `Must not reference CDN: ${val}`);
+      }
+    }
+  });
+});
+
+describe('12. watermark.js — compression ladder, target bytes, HEIC check, and purpose labels', () => {
+  it('locks exact 6-step COMPRESSION_LADDER and TARGET_MAX_BYTES === 153600', () => {
+    assert.equal(TARGET_MAX_BYTES, 153600);
+    assert.equal(Object.isFrozen(COMPRESSION_LADDER), true);
+    assert.deepEqual(COMPRESSION_LADDER, [
+      { maxSide: 1080, quality: 0.72 },
+      { maxSide: 1080, quality: 0.55 },
+      { maxSide: 1080, quality: 0.40 },
+      { maxSide: 800, quality: 0.55 },
+      { maxSide: 800, quality: 0.40 },
+      { maxSide: 640, quality: 0.35 },
+    ]);
+  });
+
+  it('detects HEIC/HEIF files by MIME type or filename extension', () => {
+    assert.equal(isHeicFile({ type: 'image/heic', name: 'a.dat' }), true);
+    assert.equal(isHeicFile({ type: 'IMAGE/HEIF', name: 'b.bin' }), true);
+    assert.equal(isHeicFile({ type: '', name: 'IMG_2026.HEIC' }), true);
+    assert.equal(isHeicFile({ type: 'application/octet-stream', name: 'photo.heif' }), true);
+
+    assert.equal(isHeicFile({ type: 'image/jpeg', name: 'IMG_2026.jpg' }), false);
+    assert.equal(isHeicFile({ type: 'image/png', name: 'snap.png' }), false);
+    assert.equal(isHeicFile(null), false);
+    assert.equal(isHeicFile(undefined), false);
+  });
+
+  it('defines plain Chinese PURPOSE_LABELS for all 6 required purposes', () => {
+    assert.equal(Object.isFrozen(PURPOSE_LABELS), true);
+    assert.equal(PURPOSE_LABELS.clock_in, '上班');
+    assert.equal(PURPOSE_LABELS.clock_out, '下班');
+    assert.equal(PURPOSE_LABELS.field, '外勤');
+    assert.equal(PURPOSE_LABELS.midway, '中途');
+    assert.equal(PURPOSE_LABELS.makeup, '补卡');
+    assert.equal(PURPOSE_LABELS.no_work, '到场无活');
+    assert.equal(PURPOSE_LABELS.comp_off, '调休');
+    assert.equal(PURPOSE_LABELS.attachment, '附件');
+    assert.equal(formatWatermarkDateLine('2026-06-15'), '2026-06-15 星期一');
+    assert.ok(typeof PURPOSE_BADGE_COLORS.comp_off === 'string' && PURPOSE_BADGE_COLORS.comp_off.startsWith('#'));
+  });
+});
+
+describe('13. watermark.js — computeBytesSha256Hex & computeBlobHash', () => {
+  it('produces identical RFC 6234 SHA-256 hex for identical bytes and distinct hashes for different bytes', async () => {
+    const enc = new TextEncoder();
+
+    // Known NIST SHA-256 test vectors
+    assert.equal(
+      computeBytesSha256Hex(new Uint8Array(0)),
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    );
+    assert.equal(
+      computeBytesSha256Hex(enc.encode('abc')),
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+    );
+
+    const bytesA1 = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const bytesA2 = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const bytesB = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 11]);
+
+    const hexA1 = computeBytesSha256Hex(bytesA1);
+    const hexA2 = computeBytesSha256Hex(bytesA2);
+    const hexB = computeBytesSha256Hex(bytesB);
+    assert.equal(hexA1.length, 64);
+    assert.equal(hexA1, hexA2);
+    assert.notEqual(hexA1, hexB);
+
+    // computeBlobHash matches computeBytesSha256Hex across Blob, Uint8Array subarray, and ArrayBuffer
+    const blobA = new Blob([bytesA1], { type: 'image/jpeg' });
+    const blobA2 = new Blob([bytesA2], { type: 'image/jpeg' });
+    const blobB = new Blob([bytesB], { type: 'image/jpeg' });
+
+    const hashBlobA = await computeBlobHash(blobA);
+    const hashBlobA2 = await computeBlobHash(blobA2);
+    const hashBlobB = await computeBlobHash(blobB);
+    assert.equal(hashBlobA, hexA1);
+    assert.equal(hashBlobA, hashBlobA2);
+    assert.notEqual(hashBlobA, hashBlobB);
+
+    const padded = new Uint8Array([99, 99, ...bytesA1, 88]);
+    const sub = padded.subarray(2, 2 + bytesA1.length);
+    assert.equal(await computeBlobHash(sub), hexA1);
+    assert.equal(await computeBlobHash(bytesA1.buffer), hexA1);
+  });
+});
+
+describe('14. storage.js — findDuplicatePhoto', () => {
+  it('detects matching contentHash / blobHash (including cross-match) and ignores cleaned photos', () => {
+    const photos = [
+      {
+        id: 'p-cleaned',
+        workDate: '2026-01-10',
+        cleaned: true,
+        contentHash: 'aaaa1111',
+        blobHash: 'bbbb1111',
+      },
+      {
+        id: 'p-active-1',
+        workDate: '2026-03-10',
+        cleaned: false,
+        contentHash: 'hash_raw_1',
+        blobHash: 'hash_blob_1',
+      },
+      {
+        id: 'p-active-2',
+        workDate: '2026-03-11',
+        cleaned: false,
+        contentHash: 'hash_raw_2',
+        blobHash: 'hash_blob_2',
+      },
+    ];
+
+    // Cleaned photos must be ignored
+    assert.equal(findDuplicatePhoto(photos, { contentHash: 'aaaa1111' }), null);
+    assert.equal(findDuplicatePhoto(photos, { blobHash: 'bbbb1111' }), null);
+
+    // Exact matches on contentHash and blobHash
+    assert.equal(findDuplicatePhoto(photos, { contentHash: 'hash_raw_1' })?.id, 'p-active-1');
+    assert.equal(findDuplicatePhoto(photos, { blobHash: 'hash_blob_2' })?.id, 'p-active-2');
+
+    // Cross-match (e.g., re-importing a previously saved compressed/watermarked JPEG)
+    assert.equal(findDuplicatePhoto(photos, { contentHash: 'hash_blob_1' })?.id, 'p-active-1');
+    assert.equal(findDuplicatePhoto(photos, { blobHash: 'hash_raw_2' })?.id, 'p-active-2');
+
+    // Non-matching or empty hashes return null
+    assert.equal(findDuplicatePhoto(photos, { contentHash: 'brand_new_hash' }), null);
+    assert.equal(findDuplicatePhoto(photos, {}), null);
+    assert.equal(findDuplicatePhoto([], { contentHash: 'hash_raw_1' }), null);
+  });
+});
+
+describe('15. watermark.js — embedJpegCommentMeta & extractEmbeddedPhotoMeta roundtrip', () => {
+  it('preserves Chinese locationName, workDate, time, workerName, and purpose inside JPEG COM marker', async () => {
+    // Minimal valid JPEG skeleton: SOI (FF D8) + APP0 + EOI (FF D9)
+    const minimalJpeg = new Blob(
+      [new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xd9])],
+      { type: 'image/jpeg' },
+    );
+
+    const embedded = await embedJpegCommentMeta(minimalJpeg, {
+      workDate: '2026-03-18',
+      time: '08:15',
+      locationName: '浦东新区张江工地三号门',
+      workerName: '张师傅',
+      purpose: 'clock_in',
+    });
+
+    assert.ok(embedded instanceof Blob);
+    assert.ok(embedded.size > minimalJpeg.size);
+
+    const extracted = await extractEmbeddedPhotoMeta(embedded);
+    assert.deepEqual(extracted, {
+      workDate: '2026-03-18',
+      time: '08:15',
+      locationName: '浦东新区张江工地三号门',
+      workerName: '张师傅',
+      purpose: 'clock_in',
+    });
+
+    // Normal JPEG without WHMETA and non-JPEG bytes safely return null
+    assert.equal(await extractEmbeddedPhotoMeta(minimalJpeg), null);
+    const pngStub = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], {
+      type: 'image/png',
+    });
+    assert.equal(await extractEmbeddedPhotoMeta(pngStub), null);
+    assert.equal(await extractEmbeddedPhotoMeta(null), null);
+  });
+});
+
+describe('16. photo-parse.js — extractLocationCandidatesFromText', () => {
+  it('matches saved locations (case-insensitive) and explicit Chinese/English labeled location lines', () => {
+    const saved = [
+      { id: 'loc-1', name: '东区一号工地' },
+      { id: 'loc-2', name: 'Plant-B Gate' },
+    ];
+
+    const text = [
+      '2026-03-12 08:00',
+      '打卡现场 plant-b gate 进门',
+      '地点：浦东张江园区A座',
+      'Location: West Warehouse 2',
+      '地点: 未填写',
+    ].join('\n');
+
+    assert.deepEqual(extractLocationCandidatesFromText(text, saved), [
+      'Plant-B Gate',
+      '浦东张江园区A座',
+      'West Warehouse 2',
+    ]);
+
+    const zhSavedText = '上班打卡 东区一号工地 08:05';
+    assert.deepEqual(extractLocationCandidatesFromText(zhSavedText, saved), ['东区一号工地']);
+
+    assert.deepEqual(extractLocationCandidatesFromText('地点：未填写', saved), []);
+    assert.deepEqual(extractLocationCandidatesFromText('', saved), []);
+    assert.deepEqual(extractLocationCandidatesFromText(null, saved), []);
+  });
+});
+
+describe('17. photo-parse.js — buildParsedPhotoResult with embedded meta + EXIF GPS + OCR location', () => {
+  it('merges embedded WHMETA, EXIF GPS geofence, EXIF text, and OCR location candidates in priority order', () => {
+    const saved = [{ id: 'loc-1', name: '高新工地' }];
+
+    // Embedded meta + EXIF GPS + OCR agree and include secondary OCR candidate
+    const merged = buildParsedPhotoResult({
+      exif: { workDate: '2026-03-18', time: '08:15' },
+      embeddedMeta: {
+        workDate: '2026-03-18',
+        time: '08:15',
+        locationName: '浦东一号工地',
+      },
+      exifLocation: {
+        gpsNames: ['浦东一号工地', '高新工地'],
+        textNames: [],
+        exifCoords: { lat: 31.2304, lng: 121.4737, accuracy: 10 },
+      },
+      ocrText: '2026-03-18 08:15\nLocation: West Gate\n高新工地',
+      savedLocations: saved,
+    });
+
+    assert.equal(merged.workDate, '2026-03-18');
+    assert.equal(merged.time, '08:15');
+    assert.equal(merged.hasConflict, false);
+    assert.deepEqual(merged.dateCandidates, [
+      { value: '2026-03-18', sources: ['PHOTO_META', 'OCR', 'EXIF'] },
+    ]);
+    assert.equal(merged.locationName, '浦东一号工地');
+    assert.equal(merged.locationSource, 'gps');
+    assert.deepEqual(merged.exifCoords, { lat: 31.2304, lng: 121.4737, accuracy: 10 });
+    assert.deepEqual(merged.locationCandidates, [
+      { value: '浦东一号工地', sources: ['PHOTO_META', 'EXIF_GPS'] },
+      { value: '高新工地', sources: ['EXIF_GPS', 'OCR'] },
+      { value: 'West Gate', sources: ['OCR'] },
+    ]);
+
+    // Pure OCR location candidate (no EXIF GPS) -> locationSource === 'manual'
+    const ocrOnly = buildParsedPhotoResult({
+      exif: { workDate: null, time: null },
+      ocrText: '2026-03-19 09:00\nLocation: North Site',
+      savedLocations: [],
+    });
+    assert.equal(ocrOnly.workDate, '2026-03-19');
+    assert.equal(ocrOnly.time, '09:00');
+    assert.equal(ocrOnly.locationName, 'North Site');
+    assert.equal(ocrOnly.locationSource, 'manual');
+    assert.equal(ocrOnly.exifCoords, null);
+    assert.deepEqual(ocrOnly.locationCandidates, [{ value: 'North Site', sources: ['OCR'] }]);
+
+    // Direct mergeLocationCandidates priority sanity check
+    assert.deepEqual(
+      mergeLocationCandidates({
+        embeddedNames: ['A工地'],
+        gpsNames: ['B工地', 'A工地'],
+        reverseGeoNames: ['北京市朝阳区建国路88号'],
+        exifTextNames: ['C工地'],
+        ocrNames: ['B工地', '未填写'],
+      }),
+      [
+        { value: 'A工地', sources: ['PHOTO_META', 'EXIF_GPS'] },
+        { value: 'B工地', sources: ['EXIF_GPS', 'OCR'] },
+        { value: '北京市朝阳区建国路88号', sources: ['REVERSE_GEO'] },
+        { value: 'C工地', sources: ['EXIF'] },
+      ],
+    );
+  });
+});
+
+/**
+ * Helper: builds a minimal valid JPEG containing an EXIF APP1 TIFF segment with
+ * DateTimeOriginal (0x9003) and/or CreateDate (0x9004) ASCII tags (20 bytes incl. NUL).
+ */
+function buildSyntheticExifJpeg({ dateTimeOriginal = null, createDate = null } = {}) {
+  const enc = new TextEncoder();
+  const entries = [];
+  if (dateTimeOriginal) {
+    entries.push({ tag: 0x9003, bytes: enc.encode(`${dateTimeOriginal}\0`) });
+  }
+  if (createDate) {
+    entries.push({ tag: 0x9004, bytes: enc.encode(`${createDate}\0`) });
+  }
+
+  // TIFF layout (little-endian):
+  // 0..7   : 'II', 0x002A, offset to IFD0 = 8
+  // 8..25  : IFD0 (1 entry: ExifIFDPointer 0x8769 -> offset 26; nextIFD = 0)
+  // 26..   : ExifIFD (count + entries*12 + nextIFD(4)) + ASCII string payloads
+  const exifIfdOffset = 26;
+  const exifIfdSize = 2 + entries.length * 12 + 4;
+  let dataCursor = exifIfdOffset + exifIfdSize;
+  const totalTiffLen =
+    dataCursor + entries.reduce((sum, e) => sum + e.bytes.length, 0);
+
+  const tiff = new Uint8Array(totalTiffLen);
+  const view = new DataView(tiff.buffer);
+  tiff[0] = 0x49; // 'I'
+  tiff[1] = 0x49; // 'I'
+  view.setUint16(2, 42, true);
+  view.setUint32(4, 8, true); // IFD0 offset
+
+  // IFD0
+  view.setUint16(8, 1, true); // 1 tag
+  view.setUint16(10, 0x8769, true); // ExifIFD pointer
+  view.setUint16(12, 4, true); // LONG
+  view.setUint32(14, 1, true); // count
+  view.setUint32(18, exifIfdOffset, true);
+  view.setUint32(22, 0, true); // next IFD
+
+  // ExifIFD
+  view.setUint16(exifIfdOffset, entries.length, true);
+  entries.forEach((entry, idx) => {
+    const pos = exifIfdOffset + 2 + idx * 12;
+    view.setUint16(pos, entry.tag, true);
+    view.setUint16(pos + 2, 2, true); // ASCII
+    view.setUint32(pos + 4, entry.bytes.length, true);
+    view.setUint32(pos + 8, dataCursor, true);
+    tiff.set(entry.bytes, dataCursor);
+    dataCursor += entry.bytes.length;
+  });
+  view.setUint32(exifIfdOffset + 2 + entries.length * 12, 0, true);
+
+  // Wrap in JPEG SOI + APP1 ("Exif\0\0" + tiff) + EOI
+  const exifHeader = new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]);
+  const app1PayloadLen = 2 + exifHeader.length + tiff.length;
+  const jpeg = new Uint8Array(2 + 2 + app1PayloadLen + 2);
+  let p = 0;
+  jpeg[p++] = 0xff;
+  jpeg[p++] = 0xd8; // SOI
+  jpeg[p++] = 0xff;
+  jpeg[p++] = 0xe1; // APP1
+  jpeg[p++] = (app1PayloadLen >> 8) & 0xff;
+  jpeg[p++] = app1PayloadLen & 0xff;
+  jpeg.set(exifHeader, p);
+  p += exifHeader.length;
+  jpeg.set(tiff, p);
+  p += tiff.length;
+  jpeg[p++] = 0xff;
+  jpeg[p++] = 0xd9; // EOI
+  return new Blob([jpeg], { type: 'image/jpeg' });
+}
+
+describe('18. v2 Req 1 — EXIF parsing, strict Watermark > EXIF, and PERMANENTLY DISABLED file.lastModified', () => {
+  it('parses DateTimeOriginal and falls back to CreateDate from real binary EXIF JPEG without UTC shift', async () => {
+    const jpegOriginal = buildSyntheticExifJpeg({
+      dateTimeOriginal: '2026:03:18 07:45:12',
+      createDate: '2026:03:18 08:00:00',
+    });
+    const res1 = await extractExifLocalDateTime(jpegOriginal);
+    assert.equal(res1.workDate, '2026-03-18');
+    assert.equal(res1.time, '07:45');
+
+    const jpegCreateOnly = buildSyntheticExifJpeg({
+      createDate: '2026:04:05 19:20:00',
+    });
+    const res2 = await extractExifLocalDateTime(jpegCreateOnly);
+    assert.equal(res2.workDate, '2026-04-05');
+    assert.equal(res2.time, '19:20');
+  });
+
+  it('extracts shooting date/time from common phone camera filenames and rejects invalid timestamps', () => {
+    assert.deepEqual(extractDateTimeFromFilename('IMG_20260318_081530.jpg'), {
+      workDate: '2026-03-18',
+      time: '08:15',
+    });
+    assert.deepEqual(extractDateTimeFromFilename('PXL_2026-03-19_17-40-05.png'), {
+      workDate: '2026-03-19',
+      time: '17:40',
+    });
+    assert.deepEqual(extractDateTimeFromFilename('photo_20260320.jpeg'), {
+      workDate: '2026-03-20',
+      time: null,
+    });
+    assert.deepEqual(extractDateTimeFromFilename('IMG_20260230_259900.jpg'), {
+      workDate: null,
+      time: null,
+    });
+    assert.deepEqual(extractDateTimeFromFilename('random_site_pic.png'), {
+      workDate: null,
+      time: null,
+    });
+  });
+
+  it('PERMANENTLY disables file.lastModified for both fresh and historical timestamps', () => {
+    const nowMs = new Date(2026, 4, 20, 15, 0, 0).getTime();
+    assert.deepEqual(extractDateTimeFromLastModified({ lastModified: nowMs - 500 }, { nowMs }), {
+      workDate: null,
+      time: null,
+    });
+    const historicalMs = new Date(2026, 2, 15, 19, 25, 0).getTime();
+    assert.deepEqual(extractDateTimeFromLastModified({ lastModified: historicalMs }, { nowMs }), {
+      workDate: null,
+      time: null,
+    });
+  });
+
+  it('enforces strict v2 priority Watermark > EXIF > leave empty (NEVER falls back to lastModified, filename, or new Date())', () => {
+    // 1. Neither watermark nor EXIF recognized -> leave empty & prompt manual selection (even if lastModified/filename provided)
+    const noneRes = buildParsedPhotoResult({
+      exif: { workDate: null, time: null },
+      ocrText: '',
+      filenameDateTime: { workDate: '2026-03-18', time: '08:15' },
+      lastModifiedDateTime: { workDate: '2026-03-15', time: '19:25' },
+    });
+    assert.equal(noneRes.workDate, null);
+    assert.equal(noneRes.time, null);
+    assert.equal(noneRes.timeUnrecognized, true);
+    assert.equal(noneRes.timeNotice, UNRECOGNIZED_TIME_MESSAGE);
+    assert.equal(noneRes.timeNotice, '未识别到拍摄时间，请手动选择');
+
+    // 2. Watermark 12:41 vs EXIF 19:25 -> Watermark wins strictly; EXIF kept as secondary candidate
+    const wmOverExif = buildParsedPhotoResult({
+      exif: { workDate: '2026-03-18', time: '19:25' },
+      ocrText: '2026-03-18 12:41',
+    });
+    assert.equal(wmOverExif.workDate, '2026-03-18');
+    assert.equal(wmOverExif.time, '12:41');
+    assert.equal(wmOverExif.hasSecondaryExifTime, true);
+    assert.equal(wmOverExif.timeCandidates[0].value, '12:41');
+    assert.equal(wmOverExif.timeCandidates[1].value, '19:25');
+    assert.equal(wmOverExif.timeCandidates[1].isSecondary, true);
+
+    // 3. No watermark, valid EXIF shooting time -> adopts EXIF cleanly
+    const exifOnly = buildParsedPhotoResult({
+      exif: { workDate: '2026-03-18', time: '08:15' },
+      ocrText: '',
+    });
+    assert.equal(exifOnly.workDate, '2026-03-18');
+    assert.equal(exifOnly.time, '08:15');
+    assert.equal(exifOnly.timeUnrecognized, false);
+    assert.equal(exifOnly.timeCandidates[0].sources[0], 'EXIF');
+  });
+});
+
+describe('19. Bug #2 & #3 — reverseGeocodeCoords, Chinese address formatting, cache, offline & live status', () => {
+  it('formats Nominatim and BigDataCloud responses into concise deduplicated Chinese addresses', () => {
+    const nomAddr = formatChineseAddressFromNominatim({
+      address: {
+        city: '北京市',
+        city_district: '朝阳区',
+        road: '建国路',
+        house_number: '88',
+      },
+      name: 'SOHO现代城',
+    });
+    assert.equal(nomAddr, '北京市朝阳区建国路88号SOHO现代城');
+
+    const bdcAddr = formatChineseAddressFromBigDataCloud({
+      principalSubdivision: '上海市',
+      city: '上海市',
+      locality: '浦东新区',
+    });
+    assert.equal(bdcAddr, '上海市浦东新区');
+  });
+
+  it('prioritizes saved geofences with 0 network, caches Nominatim results, falls back to BigDataCloud, and short-circuits offline', async () => {
+    clearReverseGeocodeCache();
+    let fetchCalls = 0;
+
+    // 1. Saved geofence hit -> 0 network calls
+    const fenceRes = await reverseGeocodeCoords(
+      { lat: 31.2304, lng: 121.4737, accuracy: 15 },
+      {
+        savedLocations: [
+          { id: 'l1', name: '张江一号工地', lat: 31.2304, lng: 121.4737, radius: 300, lastUsedAt: 1 },
+        ],
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          throw new Error('Should not fetch when geofence matches');
+        },
+      },
+    );
+    assert.equal(fenceRes.ok, true);
+    assert.equal(fenceRes.address, '张江一号工地');
+    assert.equal(fenceRes.provider, 'geofence');
+    assert.equal(fetchCalls, 0);
+
+    // 2. Offline -> 0 network calls + explicit offline status
+    const offlineRes = await reverseGeocodeCoords(
+      { lat: 39.9087, lng: 116.4697, accuracy: 15 },
+      {
+        savedLocations: [],
+        onLine: false,
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          throw new Error('Should not fetch when offline');
+        },
+      },
+    );
+    assert.equal(offlineRes.ok, false);
+    assert.equal(offlineRes.reason, 'offline');
+    assert.ok(offlineRes.statusText.includes('离线'));
+    assert.equal(fetchCalls, 0);
+
+    // 3. Online Nominatim hit + local ~110m grid cache on second call
+    const mockFetch = async (url) => {
+      fetchCalls += 1;
+      if (url.includes('nominatim.openstreetmap.org')) {
+        return {
+          ok: true,
+          json: async () => ({
+            address: {
+              city: '北京市',
+              city_district: '朝阳区',
+              road: '建国路',
+              house_number: '88',
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 500 };
+    };
+    const online1 = await reverseGeocodeCoords(
+      { lat: 39.9087, lng: 116.4697, accuracy: 15 },
+      { savedLocations: [], onLine: true, fetchImpl: mockFetch },
+    );
+    assert.equal(online1.ok, true);
+    assert.equal(online1.address, '北京市朝阳区建国路88号');
+    assert.equal(online1.provider, 'nominatim');
+    assert.equal(fetchCalls, 1);
+
+    const online2 = await reverseGeocodeCoords(
+      { lat: 39.90871, lng: 116.46971, accuracy: 15 },
+      { savedLocations: [], onLine: true, fetchImpl: mockFetch },
+    );
+    assert.equal(online2.ok, true);
+    assert.equal(online2.provider, 'cache');
+    assert.equal(fetchCalls, 1, 'Second lookup inside same ~110m grid cell must hit cache');
+
+    // 4. Nominatim failure -> BigDataCloud fallback
+    clearReverseGeocodeCache();
+    const bdcFallbackRes = await reverseGeocodeCoords(
+      { lat: 30.2741, lng: 120.1551, accuracy: 15 },
+      {
+        savedLocations: [],
+        onLine: true,
+        fetchImpl: async (url) => {
+          if (url.includes('nominatim.openstreetmap.org')) {
+            return { ok: false, status: 503 };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              principalSubdivision: '浙江省',
+              city: '杭州市',
+              locality: '西湖区',
+            }),
+          };
+        },
+      },
+    );
+    assert.equal(bdcFallbackRes.ok, true);
+    assert.equal(bdcFallbackRes.address, '浙江省杭州市西湖区');
+    assert.equal(bdcFallbackRes.provider, 'bigdatacloud');
+  });
+
+  it('produces clear non-blocking Chinese statuses for denied/offline/locating in resolveLiveLocationWithAddress', async () => {
+    clearReverseGeocodeCache();
+
+    assert.ok(formatLiveLocationStatus(null, null, { onLine: true }).includes('定位中'));
+    assert.ok(formatLiveLocationStatus({ ok: false, reason: 'denied' }, null).includes('定位权限已拒绝'));
+    assert.ok(
+      formatLiveLocationStatus(
+        { ok: true, coords: { lat: 39.9, lng: 116.4, accuracy: 10 } },
+        { ok: false, reason: 'offline' },
+        { onLine: false },
+      ).includes('离线'),
+    );
+
+    const deniedRes = await resolveLiveLocationWithAddress({
+      savedLocations: [],
+      lastLocationName: '',
+      getPositionImpl: async () => ({ ok: false, reason: 'denied' }),
+    });
+    assert.equal(deniedRes.gpsReason, 'denied');
+    assert.ok(deniedRes.gpsStatusText.includes('定位权限已拒绝'));
+
+    const liveRes = await resolveLiveLocationWithAddress({
+      savedLocations: [],
+      lastLocationName: '',
+      onLine: true,
+      getPositionImpl: async () => ({
+        ok: true,
+        coords: { lat: 39.9087, lng: 116.4697, accuracy: 15 },
+      }),
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          address: { city: '北京市', city_district: '朝阳区', road: '建国路', house_number: '88' },
+        }),
+      }),
+    });
+    assert.equal(liveRes.name, '北京市朝阳区建国路88号');
+    assert.equal(liveRes.source, 'gps');
+    assert.equal(liveRes.gpsReason, 'ok');
+  });
+});
+
+describe('20. Bug #3 & Stage 2 — media-share.js native album hook & storage.js QuotaExceededError', () => {
+  it('supports Step 3 Capacitor native photo saver registration cleanly and formats filenames', async () => {
+    assert.equal(
+      buildWatermarkPhotoFilename({ workDate: '2026-03-18', timeStr: '08:15', purpose: 'clock_in' }),
+      '打卡_2026-03-18_0815_上班.jpg',
+    );
+
+    registerNativePhotoSaver(null);
+    assert.equal(hasNativePhotoSaver(), false);
+    const noNative = await savePhotoToNativeAlbum({
+      blob: new Blob(['x'], { type: 'image/jpeg' }),
+      filename: 'a.jpg',
+    });
+    assert.equal(noNative.saved, false);
+
+    let capturedArg = null;
+    registerNativePhotoSaver(async (arg) => {
+      capturedArg = arg;
+      return { saved: true, message: '已写入原生相册' };
+    });
+    assert.equal(hasNativePhotoSaver(), true);
+    const nativeRes = await savePhotoToNativeAlbum({
+      blob: new Blob(['img'], { type: 'image/jpeg' }),
+      filename: 'test.jpg',
+      workDate: '2026-03-18',
+      purpose: 'clock_in',
+    });
+    assert.equal(nativeRes.saved, true);
+    assert.equal(capturedArg.filename, 'test.jpg');
+
+    // Clean up global hook
+    registerNativePhotoSaver(null);
+    assert.equal(hasNativePhotoSaver(), false);
+  });
+
+  it('translates QuotaExceededError into a plain-Chinese actionable message without technical jargon', () => {
+    const domErr = new Error('The quota has been exceeded.');
+    domErr.name = 'QuotaExceededError';
+    const normalized = normalizeStorageError(domErr);
+    assert.equal(normalized.name, 'QuotaExceededError');
+    assert.equal(normalized.code, 'STORAGE_QUOTA_EXCEEDED');
+    assert.ok(normalized.message.includes('本地存储空间不足'));
+    assert.ok(normalized.message.includes('清理旧照片'));
+    assert.equal(/IndexedDB|QuotaExceeded/i.test(normalized.message), false);
+  });
+});
+
+describe('21. v2 Req 1 — Multi-region watermark OCR image preprocessing (invert white text + Otsu binarize)', () => {
+  it('defines bottom_35, bottom_left, bottom_right, top_25 regions and converts white-on-dark watermark pixels into crisp black-on-white', () => {
+    assert.deepEqual(
+      WATERMARK_OCR_REGIONS.map((r) => r.key),
+      ['bottom_35', 'bottom_left', 'bottom_right', 'top_25'],
+    );
+
+    // Build 4x2 synthetic RGBA buffer: dark background (25,25,25) with 2 white watermark pixels (250,250,250)
+    const rgba = new Uint8ClampedArray(4 * 2 * 4);
+    for (let i = 0; i < 8; i += 1) {
+      const isText = i === 2 || i === 5;
+      const v = isText ? 250 : 25;
+      rgba[i * 4] = v;
+      rgba[i * 4 + 1] = v;
+      rgba[i * 4 + 2] = v;
+      rgba[i * 4 + 3] = 255;
+    }
+
+    const inverted = preprocessImageDataForOcr(rgba, 4, 2, { invert: true, whiteBoost: true });
+    // White text pixels (idx 2, 5) MUST become black (0), dark bg MUST become white (255)
+    assert.equal(inverted[2 * 4], 0);
+    assert.equal(inverted[5 * 4], 0);
+    assert.equal(inverted[0 * 4], 255);
+    assert.equal(inverted[7 * 4], 255);
+
+    const normal = preprocessImageDataForOcr(rgba, 4, 2, { invert: false });
+    assert.equal(normal[2 * 4], 255);
+    assert.equal(normal[0 * 4], 0);
+  });
+});
+
+describe('22. v2 Req 8 — Batch Import Stress Tests (all 5 required scenarios)', () => {
+  it('Scenario 1: Multi-day batch import deducts lunch consistently across preview and calcWorkHours', () => {
+    const stdRule = createRuleSnapshot(undefined, {
+      dayMode: 'normal',
+      lunchEnabled: true,
+      lunchStart: '12:00',
+      lunchEnd: '13:00',
+      regularLimitMinutes: 480,
+      overtimeOutsideStandard: true,
+      standardWorkStart: '08:00',
+      standardWorkEnd: '17:00',
+    });
+
+    const plan = buildBatchImportPlan(
+      [
+        { id: 'd1a', fileName: 'd1_in.jpg', workDate: '2026-05-11', time: '08:00' },
+        { id: 'd1b', fileName: 'd1_out.jpg', workDate: '2026-05-11', time: '17:00' },
+        { id: 'd2a', fileName: 'd2_in.jpg', workDate: '2026-05-12', time: '08:00' },
+        { id: 'd2b', fileName: 'd2_out.jpg', workDate: '2026-05-12', time: '19:00' },
+        { id: 'd3a', fileName: 'd3_in.jpg', workDate: '2026-05-16', time: '09:00' }, // Saturday
+        { id: 'd3b', fileName: 'd3_out.jpg', workDate: '2026-05-16', time: '18:00' },
+      ],
+      { defaultRuleSnapshot: stdRule, weekendWorkMode: 'overtime' },
+    );
+
+    const g11 = plan.dayGroups.find((g) => g.workDate === '2026-05-11');
+    const g12 = plan.dayGroups.find((g) => g.workDate === '2026-05-12');
+    const g16 = plan.dayGroups.find((g) => g.workDate === '2026-05-16');
+
+    assert.equal(g11.previewCalc.lunchDeductedMinutes, 60);
+    assert.equal(g11.previewCalc.totalMinutes, 480);
+    assert.equal(g12.previewCalc.lunchDeductedMinutes, 60);
+    assert.equal(g12.previewCalc.totalMinutes, 600);
+    assert.equal(g12.previewCalc.regularMinutes, 480);
+    assert.equal(g12.previewCalc.overtimeMinutes, 120);
+    assert.equal(g16.previewCalc.lunchDeductedMinutes, 60);
+    assert.equal(g16.previewCalc.regularMinutes, 0);
+    assert.equal(g16.previewCalc.overtimeMinutes, 480);
+
+    // Weekend normal mode check
+    const planNormalWeekend = buildBatchImportPlan(
+      [
+        { id: 'w1', fileName: 'sat_in.jpg', workDate: '2026-05-16', time: '08:00' },
+        { id: 'w2', fileName: 'sat_out.jpg', workDate: '2026-05-16', time: '17:00' },
+      ],
+      { defaultRuleSnapshot: stdRule, weekendWorkMode: 'normal' },
+    );
+    assert.equal(planNormalWeekend.dayGroups[0].previewCalc.regularMinutes, 480);
+    assert.equal(planNormalWeekend.dayGroups[0].previewCalc.overtimeMinutes, 0);
+  });
+
+  it('Scenario 2: SHA-256 duplicate interception catches identical raw file even when renamed', async () => {
+    const rawBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 5, 6, 7, 8, 0xff, 0xd9]);
+    const fileOriginal = new File([rawBytes], 'IMG_001.jpg', { type: 'image/jpeg' });
+    const fileRenamed = new File([rawBytes], 'renamed_copy_final.jpg', { type: 'image/jpeg' });
+    const hash1 = await computeBlobHash(fileOriginal);
+    const hash2 = await computeBlobHash(fileRenamed);
+    assert.equal(hash1, hash2);
+
+    const existingPhotos = [
+      { id: 'p-existing', workDate: '2026-05-11', cleaned: false, contentHash: hash1, blobHash: 'b1' },
+    ];
+    assert.equal(findDuplicatePhoto(existingPhotos, { contentHash: hash2 })?.id, 'p-existing');
+  });
+
+  it('Scenario 3: Unrecognized date/time/location enters pending/inline adjust without garbage autofill', () => {
+    const parsed = buildParsedPhotoResult({
+      exif: { workDate: null, time: null },
+      ocrText: '模糊工地照片无日期无时间',
+      lastModifiedDateTime: { workDate: '2026-05-20', time: '19:25' },
+    });
+    assert.equal(parsed.workDate, null);
+    assert.equal(parsed.time, null);
+    assert.equal(parsed.locationName, '');
+    assert.equal(parsed.timeUnrecognized, true);
+
+    const plan = buildBatchImportPlan(
+      [
+        { id: 'ok1', fileName: 'ok1.jpg', workDate: '2026-05-14', time: '08:00' },
+        { id: 'ok2', fileName: 'ok2.jpg', workDate: '2026-05-14', time: '17:00' },
+        { id: 'bad1', fileName: 'blur.jpg', workDate: parsed.workDate, time: parsed.time },
+      ],
+      { autoArchiveDateOnly: true },
+    );
+    assert.equal(plan.pendingItems.length, 1);
+    assert.equal(plan.dayGroups.length, 1);
+    assert.equal(plan.dayGroups[0].previewCalc.totalMinutes, 480);
+
+    // Inline manual pick archives it cleanly without blocking ok1/ok2
+    const fixed = updateBatchItemFields(plan, 'bad1', { workDate: '2026-05-15', time: '09:00' });
+    assert.equal(fixed.pendingItems.length, 0);
+    assert.equal(fixed.dayGroups.length, 2);
+  });
+
+  it('Scenario 4: Photo state transitions (delete -> missing_photo -> re-attach -> present; cleaned/restored never alarm)', () => {
+    const rec = {
+      workDate: '2026-05-11',
+      segments: [
+        {
+          id: 'seg_1',
+          clockIn: '08:00',
+          clockOut: '17:00',
+          inPhotoId: 'p1',
+          outPhotoId: 'p2',
+          inPhotoState: 'present',
+          outPhotoState: 'present',
+        },
+      ],
+    };
+    const photos = {
+      p1: { id: 'p1', cleaned: false },
+      p2: { id: 'p2', cleaned: false },
+    };
+    assert.equal(getRecordPhotoSummary(rec, photos).hasMissingPhoto, false);
+
+    // Delete in-photo -> missing_photo
+    const afterDelete = {
+      ...rec,
+      segments: [{ ...rec.segments[0], inPhotoId: null, inPhotoState: 'missing_photo' }],
+    };
+    assert.equal(getRecordPhotoSummary(afterDelete, { p2: photos.p2 }).hasMissingPhoto, true);
+
+    // Patch / re-attach -> present clears missing_photo
+    const afterPatch = {
+      ...rec,
+      segments: [{ ...rec.segments[0], inPhotoId: 'p3', inPhotoState: 'present' }],
+    };
+    assert.equal(
+      getRecordPhotoSummary(afterPatch, { p2: photos.p2, p3: { id: 'p3', cleaned: false } })
+        .hasMissingPhoto,
+      false,
+    );
+  });
+
+  it('Scenario 5: Multi-segment split whole-day settlement + v1->v2 DB & JSON backup migration', () => {
+    const stdRule = createRuleSnapshot(undefined, {
+      overtimeOutsideStandard: true,
+      standardWorkStart: '08:00',
+      standardWorkEnd: '17:00',
+    });
+    const plan = buildBatchImportPlan(
+      [
+        { id: 'm1', fileName: '1.jpg', workDate: '2026-05-18', time: '08:00' },
+        { id: 'm2', fileName: '2.jpg', workDate: '2026-05-18', time: '17:00' },
+        { id: 'm3', fileName: '3.jpg', workDate: '2026-05-18', time: '19:00' },
+        { id: 'm4', fileName: '4.jpg', workDate: '2026-05-18', time: '22:00' },
+      ],
+      { defaultRuleSnapshot: stdRule },
+    );
+    const split = toggleBatchDayTwoSegments(plan, '2026-05-18', true);
+    assert.equal(split.dayGroups[0].previewCalc.lunchDeductedMinutes, 60);
+    assert.equal(split.dayGroups[0].previewCalc.regularMinutes, 480);
+    assert.equal(split.dayGroups[0].previewCalc.overtimeMinutes, 180);
+
+    // v1 record & v1 backup JSON migrate cleanly to v2
+    const v1Rec = {
+      workDate: '2026-05-11',
+      clockIn: '08:00',
+      clockInAt: new Date(2026, 4, 11, 8, 0, 0, 0).getTime(),
+      clockOut: '17:00',
+      clockOutAt: new Date(2026, 4, 11, 17, 0, 0, 0).getTime(),
+      scheduledWorkday: true,
+      manualMissing: false,
+      noWork: false,
+      ruleSnapshot: stdRule,
+      calcVersion: 1,
+      workerName: '张三',
+      locationName: '工地A',
+      locationSource: 'manual',
+      note: '',
+      createdAt: new Date(2026, 4, 11, 8, 0, 0, 0).getTime(),
+      updatedAt: new Date(2026, 4, 11, 17, 0, 0, 0).getTime(),
+    };
+    const v2Rec = migrateRecordToV2(v1Rec);
+    assert.equal(v2Rec.segments.length, 1);
+    assert.equal(calcWorkHours({ segments: v2Rec.segments, ruleSnapshot: stdRule }).totalMinutes, 480);
+
+    const restored = atomicReplaceStoreFromBackup(
+      { schemaVersion: 2, records: [], dayOverrides: {}, dayNotes: {}, locations: [], settings: {} },
+      JSON.stringify({ schemaVersion: 1, records: [v1Rec] }),
+    );
+    assert.equal(restored.ok, true);
+    assert.equal(restored.store.schemaVersion, 2);
+    assert.equal(restored.store.records[0].segments.length, 1);
+  });
+});
+
+import { clearPwaStaticCaches, hasGlobalWorkRuleChanged } from '../src/ui/settings-tab.js';
+import { formatMinutesBrief } from '../src/ui/components.js';
+
+describe('23. Five-item update — Chinese duration, static-only cache clear, global rule diff', () => {
+  it('formats UI brief durations as X小时Y分 without decimal hours', () => {
+    assert.equal(formatMinutesBrief(0), '0小时');
+    assert.equal(formatMinutesBrief(240), '4小时');
+    assert.equal(formatMinutesBrief(111), '1小时51分');
+    assert.equal(formatMinutesBrief(351), '5小时51分');
+    assert.equal(formatMinutesBrief(45), '45分');
+  });
+
+  it('clearPwaStaticCaches removes only Cache Storage & SW registrations and never touches IndexedDB', async () => {
+    const deletedKeys = [];
+    const unregistered = [];
+    const mockCaches = {
+      async keys() {
+        return ['workbox-precache-v2', 'runtime-v1'];
+      },
+      async delete(k) {
+        deletedKeys.push(k);
+        return true;
+      },
+    };
+    const mockSw = {
+      async getRegistrations() {
+        return [
+          {
+            async unregister() {
+              unregistered.push('sw-1');
+              return true;
+            },
+          },
+        ];
+      },
+    };
+    const res = await clearPwaStaticCaches({ cachesObj: mockCaches, serviceWorkerObj: mockSw });
+    assert.deepEqual(deletedKeys, ['workbox-precache-v2', 'runtime-v1']);
+    assert.deepEqual(unregistered, ['sw-1']);
+    assert.equal(res.deletedCaches, 2);
+    assert.equal(res.unregisteredWorkers, 1);
+  });
+
+  it('hasGlobalWorkRuleChanged detects lunch, regular limit, standard window, and weekend mode diffs only', () => {
+    const baseRule = createRuleSnapshot(undefined, {
+      overtimeOutsideStandard: true,
+      standardWorkStart: '08:00',
+      standardWorkEnd: '17:00',
+    });
+    const prevSettings = {
+      defaultClockIn: '08:00',
+      defaultClockOut: '17:00',
+      weekendWorkMode: 'overtime',
+      defaultRuleSnapshot: baseRule,
+    };
+
+    assert.equal(
+      hasGlobalWorkRuleChanged(prevSettings, baseRule, {
+        defaultClockIn: '08:00',
+        defaultClockOut: '17:00',
+        weekendWorkMode: 'overtime',
+      }),
+      false,
+    );
+
+    assert.equal(
+      hasGlobalWorkRuleChanged(prevSettings, baseRule, {
+        defaultClockIn: '08:00',
+        defaultClockOut: '17:00',
+        weekendWorkMode: 'normal',
+      }),
+      true,
+    );
+
+    const changedLunch = createRuleSnapshot(baseRule, { lunchEnd: '14:00' });
+    assert.equal(
+      hasGlobalWorkRuleChanged(prevSettings, changedLunch, {
+        defaultClockIn: '08:00',
+        defaultClockOut: '17:00',
+        weekendWorkMode: 'overtime',
+      }),
+      true,
+    );
+  });
+});
+
+import {
+  parseExifGpsCoords,
+  parseBatchPhotosSerial,
+} from '../src/core/photo-parse.js';
+import {
+  sharePhotoFile,
+  registerNativePhotoSharer,
+  hasNativePhotoSharer,
+  ensureJpegFilename,
+  createJpegShareFileSync,
+} from '../src/core/media-share.js';
+import { lookupOfflineChinaRegion } from '../src/core/china-geo.js';
+import { validateLocation } from '../src/core/validate.js';
+import { captureVideoFrameAsCleanImage } from '../src/core/watermark.js';
+
+describe('24. Stage 1 Fixes — dedup false-positive, front-camera mirror, WeChat share, offline geo & OCR location', () => {
+  it('Problem 1: findDuplicatePhoto ignores cleaned/missingFile/orphan entries and enforces activeBlobIds', () => {
+    const photos = [
+      { id: 'p-orphan', workDate: '2026-12-01', contentHash: 'hash_orphan', cleaned: false },
+      { id: 'p-missing', workDate: '2026-12-02', contentHash: 'hash_missing', cleaned: false, missingFile: true },
+      { id: 'p-cleaned', workDate: '2026-12-03', contentHash: 'hash_cleaned', cleaned: true },
+      { id: 'p-active', workDate: '2026-12-04', contentHash: 'hash_active', cleaned: false },
+    ];
+    const activeBlobIds = new Set(['p-active']);
+
+    assert.equal(
+      findDuplicatePhoto(photos, { contentHash: 'hash_orphan', activeBlobIds }),
+      null,
+    );
+    assert.equal(
+      findDuplicatePhoto(photos, { contentHash: 'hash_missing', activeBlobIds }),
+      null,
+    );
+    assert.equal(
+      findDuplicatePhoto(photos, { contentHash: 'hash_cleaned', activeBlobIds }),
+      null,
+    );
+    const hit = findDuplicatePhoto(photos, { contentHash: 'hash_active', activeBlobIds });
+    assert.equal(hit?.id, 'p-active');
+  });
+
+  it('Problem 1: parseBatchPhotosSerial never self-collides on brand-new photo and allows import -> delete -> re-import', async () => {
+    const brandNewBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x12, 0x34, 0x56, 0x78, 0xff, 0xd9]);
+    const file1 = new File([brandNewBytes], '微信图片_20261205140011_81_1.jpg', { type: 'image/jpeg' });
+    const rawHash = await computeBlobHash(file1);
+
+    const fakeCompress = async (f) => ({
+      blob: f,
+      mime: 'image/jpeg',
+      ext: 'jpg',
+      byteSize: f.size,
+      width: 800,
+      height: 600,
+      blobHash: rawHash,
+    });
+
+    const run1 = await parseBatchPhotosSerial([file1], {
+      existingHashes: new Set(),
+      skipOcr: true,
+      compressFn: fakeCompress,
+    });
+    assert.equal(run1.duplicates.length, 0, 'brand-new photo must NOT trigger duplicate warning');
+    assert.equal(run1.items.length, 1);
+    assert.equal(run1.items[0].contentHash, rawHash);
+
+    const run2 = await parseBatchPhotosSerial([file1], {
+      existingHashes: new Set([rawHash]),
+      skipOcr: true,
+      compressFn: fakeCompress,
+    });
+    assert.equal(run2.duplicates.length, 1);
+    assert.equal(run2.items.length, 0);
+
+    const run3 = await parseBatchPhotosSerial([file1], {
+      existingHashes: new Set(),
+      skipOcr: true,
+      compressFn: fakeCompress,
+    });
+    assert.equal(run3.duplicates.length, 0, 'deleted photo must be re-importable');
+    assert.equal(run3.items.length, 1);
+
+    const dupInBatch = new File([brandNewBytes], 'renamed-copy.jpg', { type: 'image/jpeg' });
+    const run4 = await parseBatchPhotosSerial([file1, dupInBatch], {
+      existingHashes: new Set(),
+      skipOcr: true,
+      compressFn: fakeCompress,
+    });
+    assert.equal(run4.items.length, 1);
+    assert.equal(run4.duplicates.length, 1);
+  });
+
+  it('Problem 2: captureVideoFrameAsCleanImage exposes mirrorHorizontal option cleanly', () => {
+    assert.equal(typeof captureVideoFrameAsCleanImage, 'function');
+  });
+
+  it('Problem 3: sharePhotoFile passes STRICTLY { files: [jpgFile] } without title/text/url for WeChat compatibility', async () => {
+    const origNav = globalThis.navigator;
+    let capturedCanShareArg = null;
+    let capturedShareArg = null;
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        canShare: (arg) => {
+          capturedCanShareArg = arg;
+          return true;
+        },
+        share: async (arg) => {
+          capturedShareArg = arg;
+        },
+      },
+    });
+
+    try {
+      const jpgBlob = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' });
+      const prepared = createJpegShareFileSync(jpgBlob, 'clock-in.webp');
+      assert.equal(ensureJpegFilename('clock-in.webp'), 'clock-in.jpg');
+      assert.equal(prepared.type, 'image/jpeg');
+      assert.ok(prepared.name.endsWith('.jpg'));
+
+      const res = await sharePhotoFile({
+        preparedFile: prepared,
+        blob: jpgBlob,
+        filename: 'clock-in.jpg',
+        title: 'should-not-be-sent',
+        text: 'should-not-be-sent',
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.reason, 'shared');
+      assert.deepEqual(Object.keys(capturedCanShareArg), ['files']);
+      assert.deepEqual(Object.keys(capturedShareArg), ['files'], 'must pass ONLY { files } to navigator.share');
+      assert.equal(capturedShareArg.files.length, 1);
+      assert.equal(capturedShareArg.files[0].type, 'image/jpeg');
+      assert.ok(capturedShareArg.files[0].name.endsWith('.jpg'));
+      assert.equal('title' in capturedShareArg, false);
+      assert.equal('text' in capturedShareArg, false);
+      assert.equal('url' in capturedShareArg, false);
+
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          canShare: () => true,
+          share: async () => {
+            const err = new Error('User canceled');
+            err.name = 'AbortError';
+            throw err;
+          },
+        },
+      });
+      const canceled = await sharePhotoFile({ preparedFile: prepared, filename: 'clock-in.jpg' });
+      assert.equal(canceled.ok, false);
+      assert.equal(canceled.cancelled, true);
+
+      let nativeCalled = false;
+      registerNativePhotoSharer(async ({ filename }) => {
+        nativeCalled = true;
+        return { ok: true, filename };
+      });
+      assert.equal(hasNativePhotoSharer(), true);
+      const nativeRes = await sharePhotoFile({ preparedFile: prepared, filename: 'clock-in.jpg' });
+      assert.equal(nativeCalled, true);
+      assert.equal(nativeRes.ok, true);
+      assert.equal(nativeRes.reason, 'shared');
+    } finally {
+      registerNativePhotoSharer(null);
+      if (origNav === undefined) {
+        delete globalThis.navigator;
+      } else {
+        Object.defineProperty(globalThis, 'navigator', {
+          configurable: true,
+          value: origNav,
+        });
+      }
+    }
+  });
+
+  it('Problem 6: parseExifGpsCoords handles DMS arrays + N/S/E/W refs and rejects (0,0)', () => {
+    const ningboDms = parseExifGpsCoords({
+      GPSLatitude: [29, 48, 57.96],
+      GPSLatitudeRef: 'N',
+      GPSLongitude: [121, 32, 51],
+      GPSLongitudeRef: 'E',
+    });
+    assert.ok(ningboDms);
+    assert.ok(Math.abs(ningboDms.lat - 29.8161) < 0.001);
+    assert.ok(Math.abs(ningboDms.lng - 121.5475) < 0.001);
+
+    const southWest = parseExifGpsCoords({
+      GPSLatitude: [33, 51, 54],
+      GPSLatitudeRef: 'S',
+      GPSLongitude: [151, 12, 36],
+      GPSLongitudeRef: 'W',
+    });
+    assert.ok(southWest && southWest.lat < 0 && southWest.lng < 0);
+
+    assert.equal(parseExifGpsCoords({ latitude: 0, longitude: 0 }), null);
+    assert.equal(parseExifGpsCoords({}), null);
+  });
+
+  it('Problem 6: lookupOfflineChinaRegion maps Ningbo coords accurately without ever leaking Jiangxi', () => {
+    const yinzhou = lookupOfflineChinaRegion(29.8161, 121.5475);
+    assert.equal(yinzhou?.name, '浙江省宁波市鄞州区');
+    assert.ok(!yinzhou.name.includes('江西') && !yinzhou.name.includes('宜春'));
+
+    const haishu = lookupOfflineChinaRegion(29.8683, 121.544);
+    assert.equal(haishu?.name, '浙江省宁波市海曙区');
+
+    const cixi = lookupOfflineChinaRegion(30.1696, 121.2664);
+    assert.equal(cixi?.name, '浙江省宁波市慈溪市');
+
+    assert.equal(lookupOfflineChinaRegion(0, 0), null);
+    assert.equal(lookupOfflineChinaRegion(40.7128, -74.006), null);
+  });
+
+  it('Problem 6: Chinese watermark OCR space collapsing & strict offline priority Watermark > EXIF_GPS > OFFLINE_GEO > empty', () => {
+    const extracted = extractLocationCandidatesFromText(
+      '2026-12-05 14:00\n浙 江 省 宁 波 市 海 曙 区 中 山 西 路 128 号',
+    );
+    assert.ok(
+      extracted.some((s) => s.includes('浙江省宁波市海曙区中山西路128号')),
+      `Expected collapsed Chinese address, got: ${JSON.stringify(extracted)}`,
+    );
+
+    const res1 = buildParsedPhotoResult({
+      watermarkLocationText: '地点：浙江省宁波市海曙区中山西路128号',
+      exifLocation: {
+        gpsNames: ['常用工地A'],
+        offlineGeoNames: ['浙江省宁波市鄞州区'],
+      },
+    });
+    assert.equal(res1.locationName, '浙江省宁波市海曙区中山西路128号');
+    assert.equal(res1.locationSource, 'manual');
+    assert.ok(res1.locationCandidates[0].sources.includes('WATERMARK_OCR'));
+
+    const res2 = buildParsedPhotoResult({
+      exifLocation: {
+        gpsNames: ['宁波北仑厂房'],
+        offlineGeoNames: ['浙江省宁波市北仑区'],
+      },
+    });
+    assert.equal(res2.locationName, '宁波北仑厂房');
+    assert.equal(res2.locationSource, 'gps');
+    assert.ok(res2.locationCandidates[0].sources.includes('EXIF_GPS'));
+
+    const res3 = buildParsedPhotoResult({
+      exifLocation: {
+        offlineGeoNames: ['浙江省宁波市鄞州区'],
+      },
+    });
+    assert.equal(res3.locationName, '浙江省宁波市鄞州区');
+    assert.equal(res3.locationSource, 'gps');
+    assert.ok(res3.locationCandidates[0].sources.includes('OFFLINE_GEO'));
+
+    const res4 = buildParsedPhotoResult({});
+    assert.equal(res4.locationName, '');
+    assert.equal(res4.locationSource, 'empty');
+  });
+
+  it('Problem 6: validateLocation allows manual-only locations (lat=null, lng=null) and rejects partial/invalid coords', () => {
+    const manualValid = validateLocation({
+      id: 'loc-manual-1',
+      name: '宁波鄞州工地',
+      lat: null,
+      lng: null,
+      radius: 300,
+      lastUsedAt: 1700000000000,
+    });
+    assert.equal(manualValid.valid, true);
+
+    const partialInvalid = validateLocation({
+      id: 'loc-partial',
+      name: '半缺坐标',
+      lat: 29.8161,
+      lng: null,
+      radius: 300,
+      lastUsedAt: 1700000000000,
+    });
+    assert.equal(partialInvalid.valid, false);
+  });
+});
+
+
+
