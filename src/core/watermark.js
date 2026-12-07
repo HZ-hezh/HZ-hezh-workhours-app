@@ -7,15 +7,13 @@
 import { getIsoWeekday, isValidDateString } from './date.js';
 
 export const COMPRESSION_LADDER = Object.freeze([
-  Object.freeze({ maxSide: 1080, quality: 0.72 }),
-  Object.freeze({ maxSide: 1080, quality: 0.55 }),
-  Object.freeze({ maxSide: 1080, quality: 0.40 }),
-  Object.freeze({ maxSide: 800, quality: 0.55 }),
-  Object.freeze({ maxSide: 800, quality: 0.40 }),
-  Object.freeze({ maxSide: 640, quality: 0.35 }),
+  Object.freeze({ maxSide: 1600, quality: 0.85 }),
+  Object.freeze({ maxSide: 1600, quality: 0.78 }),
+  Object.freeze({ maxSide: 1440, quality: 0.75 }),
+  Object.freeze({ maxSide: 1280, quality: 0.72 }),
 ]);
 
-export const TARGET_MAX_BYTES = 150 * 1024;
+export const TARGET_MAX_BYTES = 600 * 1024;
 
 export const PURPOSE_LABELS = Object.freeze({
   clock_in: '上班',
@@ -586,7 +584,8 @@ async function encodeCanvasToJpegBlob(canvas, quality) {
 /**
  * Runs stepped JPEG compression across COMPRESSION_LADDER until blob.size <= TARGET_MAX_BYTES.
  * Never upscales. Always zeroes canvas dimensions in `finally` after every attempt.
- * Even if the final 640px/0.35 step exceeds 150 KB, returns that blob with `exceededTarget: true`.
+ * Stops at high-clarity floor (never hard-degrades into blurry images): if the final step still
+ * exceeds TARGET_MAX_BYTES (600 KB), logs a warning and returns that blob with `exceededTarget: true`.
  */
 export async function compressCanvasStepped(drawFn, srcWidth, srcHeight) {
   if (typeof drawFn !== 'function') {
@@ -644,6 +643,12 @@ export async function compressCanvasStepped(drawFn, srcWidth, srcHeight) {
       canvas.width = 0;
       canvas.height = 0;
     }
+  }
+
+  if (lastResult?.exceededTarget && typeof console?.warn === 'function') {
+    console.warn(
+      `[watermark] Compressed photo (${lastResult.byteSize} bytes) exceeded soft target (${TARGET_MAX_BYTES} bytes); keeping clear image without further quality degradation.`,
+    );
   }
 
   return lastResult;

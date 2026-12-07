@@ -47,17 +47,16 @@ export function hasNativePhotoSharer() {
 }
 
 /**
- * Ensures any shared/saved watermark photo uses a clean `.jpg` filename extension.
+ * Ensures any shared/saved watermark photo uses a pure ASCII alphanumeric `.jpg` filename
+ * (e.g. `work_20260318_0815.jpg`) so WeChat / Android / iOS share sheets never reject it.
  */
-export function ensureJpegFilename(filename = 'workhours-photo.jpg') {
-  const base = String(filename || 'workhours-photo.jpg').trim() || 'workhours-photo.jpg';
-  if (/\.jpe?g$/i.test(base)) {
-    return base.replace(/\.jpeg$/i, '.jpg');
-  }
-  if (/\.[^./\\]+$/.test(base)) {
-    return base.replace(/\.[^./\\]+$/, '.jpg');
-  }
-  return `${base}.jpg`;
+export function ensureJpegFilename(filename = 'work_photo.jpg') {
+  const raw = String(filename || '').trim();
+  const withoutExt = raw.replace(/\.[^./\\]+$/, '');
+  const asciiStem = withoutExt
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `${asciiStem || 'work_photo'}.jpg`;
 }
 
 /**
@@ -77,14 +76,25 @@ export function isIosDevice() {
 }
 
 /**
+ * Detects Android mobile browsers / WebViews.
+ */
+export function isAndroidDevice() {
+  if (typeof navigator === 'undefined') {
+    return false;
+  }
+  const ua = navigator.userAgent || '';
+  return /Android/i.test(ua);
+}
+
+/**
  * Synchronously wraps a JPEG-compatible Blob into a standard `image/jpeg` File with `.jpg` suffix.
  */
-export function createJpegShareFileSync(blob, filename = 'workhours-photo.jpg') {
+export function createJpegShareFileSync(blob, filename = 'work_photo.jpg') {
   if (!blob || typeof File !== 'function') {
     return null;
   }
   const jpgName = ensureJpegFilename(filename);
-  if (blob instanceof File && blob.type === 'image/jpeg' && /\.jpg$/i.test(blob.name)) {
+  if (blob instanceof File && blob.type === 'image/jpeg' && blob.name === jpgName) {
     return blob;
   }
   return new File([blob], jpgName, {
@@ -196,6 +206,41 @@ async function blobToBase64Data(blob) {
 }
 
 /**
+ * Converts any photo Blob into a `data:image/jpeg;base64,...` Data URL
+ * (never returning a `blob:` URL) so WeChat and mobile browsers reliably show
+ * the native long-press "保存图片 / 发送给朋友" menu on <img>.
+ */
+export async function blobToJpegDataUrl(blob) {
+  if (!blob) {
+    return null;
+  }
+  const jpegFileOrBlob =
+    blob.type === 'image/jpeg'
+      ? blob
+      : (await prepareShareableJpegFile(blob, 'work_photo.jpg')) || blob;
+
+  if (typeof FileReader !== 'undefined') {
+    try {
+      const rawDataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
+        reader.readAsDataURL(jpegFileOrBlob);
+      });
+      if (typeof rawDataUrl === 'string' && rawDataUrl.includes(';base64,')) {
+        const base64Part = rawDataUrl.slice(rawDataUrl.indexOf(';base64,') + 8);
+        return `data:image/jpeg;base64,${base64Part}`;
+      }
+    } catch {
+      // Fall through to pure ArrayBuffer -> base64 encoding
+    }
+  }
+
+  const base64 = await blobToBase64Data(jpegFileOrBlob);
+  return `data:image/jpeg;base64,${base64}`;
+}
+
+/**
  * Optional Capacitor Android native cache-file + @capacitor/share path.
  * Returns null if not running in a Capacitor native shell with Share + Filesystem plugins.
  */
@@ -230,7 +275,7 @@ async function tryCapacitorNativeShare({ blob, file, filename }) {
 
   try {
     const jpgName = ensureJpegFilename(filename);
-    const cachePath = `share_${Date.now()}_${jpgName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_')}`;
+    const cachePath = `share_${Date.now()}_${jpgName}`;
     const base64Data = await blobToBase64Data(file || blob);
     const written = await FilesystemPlugin.writeFile({
       path: cachePath,
@@ -257,7 +302,7 @@ async function tryCapacitorNativeShare({ blob, file, filename }) {
       ok: false,
       cancelled: false,
       reason: 'error',
-      message: '直接调起分享失败，请点「下载图片」保存到相册后再从微信发送',
+      message: '直接调起分享失败，请长按上方图片保存或点「下载图片」后再从微信发送',
     };
   }
 }
@@ -287,13 +332,14 @@ export async function savePhotoToNativeAlbum({ blob, filename, workDate, purpose
  * Shares a standard image/jpeg `.jpg` File through the OS share sheet.
  * CRITICAL WeChat / iOS PWA fix:
  * - Uses pre-built `preparedFile` synchronously (zero async work before `navigator.share` to preserve user gesture).
+ * - Uses pure ASCII alphanumeric filename (`work_YYYYMMDD_HHMM.jpg`).
  * - Checks `navigator.canShare({ files: [jpgFile] })` first.
  * - Passes STRICTLY `{ files: [jpgFile] }` ONLY (NO `title`, `text`, or `url`, which causes WeChat "共享失败").
  */
 export async function sharePhotoFile({
   blob,
   preparedFile = null,
-  filename = 'workhours-photo.jpg',
+  filename = 'work_photo.jpg',
 } = {}) {
   const sourceBlob = preparedFile || blob;
   if (!sourceBlob) {
@@ -302,7 +348,9 @@ export async function sharePhotoFile({
 
   const jpgName = ensureJpegFilename(filename);
   const jpgFile =
-    preparedFile instanceof File && preparedFile.type === 'image/jpeg'
+    preparedFile instanceof File &&
+    preparedFile.type === 'image/jpeg' &&
+    /^[a-zA-Z0-9_-]+\.jpg$/.test(preparedFile.name)
       ? preparedFile
       : createJpegShareFileSync(sourceBlob, jpgName);
 
@@ -330,8 +378,8 @@ export async function sharePhotoFile({
       cancelled: false,
       reason: 'unsupported',
       message: isIosDevice()
-        ? '当前浏览器不支持直接分享图片文件，请点「下载图片」或长按上方图片存到相册后再从微信发送'
-        : '当前浏览器不支持直接分享图片文件，请点「下载图片」保存后再从微信发送',
+        ? '当前浏览器不支持直接分享图片文件，请长按上方图片存相册或点「下载图片」后再从微信发送'
+        : '当前浏览器不支持直接分享图片文件，请长按上方图片选【保存图片】或点「下载图片」后再从微信发送',
     };
   }
 
@@ -350,23 +398,45 @@ export async function sharePhotoFile({
       cancelled: false,
       reason: 'error',
       message:
-        '直接调起分享失败（部分微信/系统环境限制网页直传），请点「下载图片」保存到相册后再从微信发送，或长按上方图片保存',
+        '直接调起分享失败（部分微信/系统环境限制网页直传），请长按上方图片保存或点「下载图片」后再从微信发送',
     };
   }
 }
 
+export const ANDROID_DOWNLOAD_HINT =
+  '已下载到浏览器【下载】文件夹，存相册请长按上方图片选【保存图片】';
+export const IOS_DOWNLOAD_HINT =
+  '已保存到【文件】App，存相册请长按上方图片或点分享选【存储图像】';
+export const DESKTOP_DOWNLOAD_HINT =
+  '已开始下载图片，也可长按或右键上方图片保存';
+
+/**
+ * Returns platform-specific guidance after triggering browser file download.
+ */
+export function getPhotoDownloadHint() {
+  if (isIosDevice()) {
+    return IOS_DOWNLOAD_HINT;
+  }
+  if (isAndroidDevice()) {
+    return ANDROID_DOWNLOAD_HINT;
+  }
+  return DESKTOP_DOWNLOAD_HINT;
+}
+
 /**
  * Downloads a photo Blob cleanly and revokes the temporary ObjectURL afterward.
+ * Returns platform-specific guidance for Android vs iOS Web/PWA.
  */
-export function downloadPhotoBlob({ blob, filename = 'workhours-photo.jpg' } = {}) {
+export function downloadPhotoBlob({ blob, filename = 'work_photo.jpg' } = {}) {
   if (!blob || typeof document === 'undefined' || typeof URL?.createObjectURL !== 'function') {
     return { ok: false, message: '当前环境不支持下载图片' };
   }
+  const safeFilename = ensureJpegFilename(filename);
   const url = URL.createObjectURL(blob);
   try {
     const link = document.createElement('a');
     link.href = url;
-    link.download = filename;
+    link.download = safeFilename;
     link.style.display = 'none';
     document.body.appendChild(link);
     link.click();
@@ -380,9 +450,7 @@ export function downloadPhotoBlob({ blob, filename = 'workhours-photo.jpg' } = {
     }, 1500);
     return {
       ok: true,
-      message: isIosDevice()
-        ? '已触发图片下载；如需存入 iPhone 相册，请点「分享/存相册」选存储图像或长按图片保存'
-        : '已开始下载水印照片',
+      message: getPhotoDownloadHint(),
     };
   } catch {
     try {
@@ -390,32 +458,17 @@ export function downloadPhotoBlob({ blob, filename = 'workhours-photo.jpg' } = {
     } catch {
       // ignore
     }
-    return { ok: false, message: '下载图片失败，请长按图片保存' };
+    return { ok: false, message: '下载图片失败，请长按上方图片保存' };
   }
 }
 
-const FILENAME_PURPOSE_MAP = Object.freeze({
-  clock_in: '上班',
-  clock_out: '下班',
-  field: '外勤',
-  midway: '中途',
-  makeup: '补卡',
-  comp_off: '调休',
-  no_work: '调休',
-  attachment: '附件',
-});
-
 /**
- * Generates a readable local filename for exported/shared watermark photos.
+ * Generates a pure ASCII alphanumeric filename (`work_YYYYMMDD_HHMM.jpg`)
+ * for exported/shared watermark photos so mobile OS & WeChat share sheets never reject it.
  */
-export function buildWatermarkPhotoFilename({ workDate = '', timeStr = '', purpose = 'clock' } = {}) {
-  const safeDate = String(workDate || 'photo').replace(/[^0-9-]/g, '') || 'photo';
-  const safeTime = String(timeStr || '').replace(/[^0-9]/g, '');
-  const mappedPurpose =
-    FILENAME_PURPOSE_MAP[purpose] ||
-    String(purpose || '打卡').replace(/[^a-z0-9_\u4e00-\u9fa5-]/gi, '') ||
-    '打卡';
-  return safeTime
-    ? `打卡_${safeDate}_${safeTime}_${mappedPurpose}.jpg`
-    : `打卡_${safeDate}_${mappedPurpose}.jpg`;
+export function buildWatermarkPhotoFilename({ workDate = '', timeStr = '' } = {}) {
+  const dateDigits = String(workDate || '').replace(/[^0-9]/g, '').slice(0, 8);
+  const timeDigits = String(timeStr || '').replace(/[^0-9]/g, '').slice(0, 4);
+  const safeDate = dateDigits || 'photo';
+  return timeDigits ? `work_${safeDate}_${timeDigits}.jpg` : `work_${safeDate}.jpg`;
 }

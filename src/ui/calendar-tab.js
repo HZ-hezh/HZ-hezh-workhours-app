@@ -36,6 +36,7 @@ import {
 } from '../core/watermark.js';
 import { parseSinglePhoto, UNRECOGNIZED_TIME_MESSAGE } from '../core/photo-parse.js';
 import { resolveLiveLocationWithAddress } from '../core/location.js';
+import { buildWatermarkPhotoFilename } from '../core/media-share.js';
 import { openPostCaptureShareSheet } from './clock-flow.js';
 import {
   escapeHtml,
@@ -1267,6 +1268,8 @@ export function openDayDetailDrawer(store, workDate) {
       thumbWrap.addEventListener('click', () => {
         openPhotoViewer({
           url: handle.url,
+          blob: handle.blob || null,
+          filename: buildWatermarkPhotoFilename({ workDate, timeStr: meta.takenTime || '' }),
           title: `${workDate} · ${purposeLabel}`,
           subtitle: [
             meta.takenTime ? `时间 ${meta.takenTime}` : '',

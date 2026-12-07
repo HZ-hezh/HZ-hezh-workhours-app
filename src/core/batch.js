@@ -1393,3 +1393,27 @@ export function updateBatchItemFields(
     autoArchiveDateOnly: true,
   });
 }
+
+/**
+ * Collects active raw `contentHash` values currently present in a batch plan
+ * (across both `pendingItems` and `dayGroups`). Returns an empty Set when plan is null/empty.
+ */
+export function collectPlanPhotoHashes(plan) {
+  const hashes = new Set();
+  if (!plan || typeof plan !== 'object') {
+    return hashes;
+  }
+  for (const item of plan.pendingItems || []) {
+    if (typeof item?.contentHash === 'string' && item.contentHash.trim()) {
+      hashes.add(item.contentHash.trim());
+    }
+  }
+  for (const group of plan.dayGroups || []) {
+    for (const item of group?.items || []) {
+      if (typeof item?.contentHash === 'string' && item.contentHash.trim()) {
+        hashes.add(item.contentHash.trim());
+      }
+    }
+  }
+  return hashes;
+}

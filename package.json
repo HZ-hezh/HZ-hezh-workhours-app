@@ -7,7 +7,7 @@
     "dev": "vite --host 0.0.0.0 --port 4173",
     "build": "vite build && node scripts/verify-precache.mjs",
     "preview": "vite preview --host 0.0.0.0 --port 4173",
-    "test": "node --test tests/core.test.js"
+    "test": "node --test tests/core.test.js tests/step2.test.js"
   },
   "dependencies": {
     "exifr": "7.1.3",

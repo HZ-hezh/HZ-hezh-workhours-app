@@ -9,6 +9,7 @@ import {
 import {
   CONFLICT_POLICIES,
   ITEM_ROLES,
+  collectPlanPhotoHashes,
   extractBatchDaySegments,
   mergeBatchItemsIntoPlan,
   removeBatchItem,
@@ -24,6 +25,7 @@ import {
   parseBatchPhotosSerial,
   UNRECOGNIZED_TIME_MESSAGE,
 } from '../core/photo-parse.js';
+import { buildWatermarkPhotoFilename } from '../core/media-share.js';
 import {
   escapeHtml,
   showToast,
@@ -37,8 +39,8 @@ import {
 } from './components.js';
 
 const PENDING_REASON_TEXT = {
-  conflict: '识别到多个候选日期，请点选或手动选择归档日期',
-  missing_date: '未识别到拍摄日期，请手动选择（选定后自动归档）',
+  conflict: '识别到多个候选日期，请选定归档日期与时间后点击「确认归档」',
+  missing_date: '未识别到拍摄日期，请手动选择日期与时间后点击「确认归档」',
 };
 
 const CONFLICT_POLICY_OPTIONS = [
@@ -63,9 +65,10 @@ function formatLocationSourcesLabel(sources = []) {
  * Opens the local serial batch photo import sheet.
  * Reuses single-photo time/date/location recognition (watermark OCR + offline EXIF GPS),
  * auto-archives photos by date with photo-by-photo display, flags unrecognized photos for
- * instant inline fine-tuning without blocking other photos, preserves incremental re-uploads,
- * intercepts duplicates strictly by active DB contentHash + current pending queue,
- * and provides corner delete icons on every photo.
+ * explicit confirm-archive adjustment without blocking other photos, allows re-assigning
+ * any archived photo's workDate in preview, preserves incremental re-uploads, intercepts
+ * duplicates strictly by active DB contentHash + current pending queue, and provides
+ * corner delete icons on every photo.
  */
 export function openBatchImportFlow(store) {
   store.beginDraft('batch-import');
@@ -78,6 +81,8 @@ export function openBatchImportFlow(store) {
   let ocrWarning = '';
   let dupWarning = '';
   const customLunchOpenDates = new Set();
+  // Holds unconfirmed pending item date/time edits until user clicks 「确认归档」
+  const pendingDrafts = new Map();
 
   // Map itemId -> objectURL for thumbnails; revoked per-item on delete or all on close
   const thumbUrls = new Map();
@@ -139,15 +144,8 @@ export function openBatchImportFlow(store) {
         }
       }
     }
-    if (plan) {
-      for (const item of plan.pendingItems || []) {
-        if (item.contentHash) hashes.add(item.contentHash);
-      }
-      for (const group of plan.dayGroups || []) {
-        for (const item of group.items || []) {
-          if (item.contentHash) hashes.add(item.contentHash);
-        }
-      }
+    for (const h of collectPlanPhotoHashes(plan)) {
+      hashes.add(h);
     }
     return hashes;
   };
@@ -167,7 +165,7 @@ export function openBatchImportFlow(store) {
       <span data-role="batch-file-label">选择多张相册照片（不叠水印）</span>
       <input type="file" accept="image/*" multiple style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" data-testid="batch-file-input" />
     </label>
-    <div class="settings-hint">逐张识别拍摄日期、时间与定位地址并自动按日期归档，原图不叠水印，支持多次追加照片与单张微调。</div>
+    <div class="settings-hint">逐张识别拍摄日期、时间与定位地址并按日期归档，原图不叠水印，支持多次追加照片、单张微调与修改归档日期。</div>
     <div data-role="progress-box" hidden style="display:none;flex-direction:column;gap:8px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;">
         <span data-role="progress-text">准备解析…</span>
@@ -211,6 +209,7 @@ export function openBatchImportFlow(store) {
       dupWarning = '';
       ocrWarning = '';
       customLunchOpenDates.clear();
+      pendingDrafts.clear();
       revokeAllThumbs();
       store.endDraft('batch-import');
     },
@@ -229,6 +228,7 @@ export function openBatchImportFlow(store) {
     if (!plan) return;
     try {
       plan = removeBatchItem(plan, itemId);
+      pendingDrafts.delete(itemId);
       dupWarning = '';
       revokeThumb(itemId);
       renderPlan();
@@ -241,6 +241,7 @@ export function openBatchImportFlow(store) {
     if (!plan) return;
     try {
       plan = updateBatchItemFields(plan, itemId, patch);
+      pendingDrafts.delete(itemId);
       renderPlan();
     } catch (err) {
       showToast(err?.message || '更新照片信息失败', 'error');
@@ -306,7 +307,7 @@ export function openBatchImportFlow(store) {
       return;
     }
 
-    // 1. Lightweight inline adjustment area ONLY for photos missing a shooting date
+    // 1. Lightweight adjustment area ONLY for photos missing a shooting date (manual confirm archive)
     if (plan.pendingItems.length > 0) {
       const pendingSection = document.createElement('section');
       pendingSection.className = 'batch-section';
@@ -320,7 +321,8 @@ export function openBatchImportFlow(store) {
 
       const subHint = document.createElement('div');
       subHint.className = 'settings-hint';
-      subHint.textContent = '选择日期后会自动归档到对应日期，不影响下方其他已识别照片入库。';
+      subHint.textContent =
+        '选择归档日期并核对时间后，点击「确认归档」归入对应日期，不影响下方其他已识别照片入库。';
       pendingSection.appendChild(subHint);
 
       for (const item of plan.pendingItems) {
@@ -330,9 +332,27 @@ export function openBatchImportFlow(store) {
         card.dataset.testid = 'batch-pending-item';
 
         const thumbUrl = getThumbUrl(item);
+        const itemBlob = item.photoData?.blob || item.blob || null;
         const reasonText =
-          PENDING_REASON_TEXT[item.pendingReason] || '未识别到拍摄日期，请手动选择';
+          PENDING_REASON_TEXT[item.pendingReason] ||
+          '未识别到拍摄日期，请手动选择日期与时间后点击「确认归档」';
         const hasValidTime = parseTimeToMinutes(item.time) !== null;
+        const preferredCandidateTime =
+          Array.isArray(item.timeCandidates) &&
+          item.timeCandidates.length > 0 &&
+          parseTimeToMinutes(item.timeCandidates[0]?.value) !== null
+            ? item.timeCandidates[0].value
+            : null;
+        const defaultTimeVal = hasValidTime ? item.time : preferredCandidateTime || '';
+        const draft = pendingDrafts.get(item.id) || {};
+        const currentDateVal =
+          draft.workDate !== undefined
+            ? draft.workDate
+            : isValidDateString(item.workDate)
+              ? item.workDate
+              : '';
+        const currentTimeVal = draft.time !== undefined ? draft.time : defaultTimeVal;
+        const displayHasValidTime = parseTimeToMinutes(defaultTimeVal) !== null;
 
         const header = document.createElement('div');
         header.className = 'batch-item-row';
@@ -350,8 +370,8 @@ export function openBatchImportFlow(store) {
           <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;">
             <strong style="font-size:14px;word-break:break-all;">${escapeHtml(item.fileName || '未命名照片')}</strong>
             <div class="batch-adjust-warn">${escapeHtml(reasonText)}</div>
-            <div style="font-size:12.5px;color:${hasValidTime ? 'var(--ink-muted)' : 'var(--amber)'};">
-              ${hasValidTime ? `识别时间：${escapeHtml(item.time)}` : escapeHtml(UNRECOGNIZED_TIME_MESSAGE)}
+            <div style="font-size:12.5px;color:${displayHasValidTime ? 'var(--ink-muted)' : 'var(--amber)'};">
+              ${displayHasValidTime ? `识别时间：${escapeHtml(defaultTimeVal)}` : escapeHtml(UNRECOGNIZED_TIME_MESSAGE)}
             </div>
             ${
               item.locationName
@@ -364,9 +384,17 @@ export function openBatchImportFlow(store) {
         `;
 
         const thumbEl = header.querySelector('[data-action="view-thumb"]');
-        if (thumbEl && thumbUrl) {
+        if (thumbEl && (itemBlob || thumbUrl)) {
           thumbEl.addEventListener('click', () => {
-            openPhotoViewer({ url: thumbUrl, title: item.fileName || '照片预览' });
+            openPhotoViewer({
+              url: thumbUrl,
+              blob: itemBlob,
+              filename: buildWatermarkPhotoFilename({
+                workDate: currentDateVal || item.workDate || '',
+                timeStr: currentTimeVal || defaultTimeVal || '',
+              }),
+              title: item.fileName || '照片预览',
+            });
           });
         }
 
@@ -377,12 +405,13 @@ export function openBatchImportFlow(store) {
 
         card.appendChild(header);
 
-        // Candidate date chips -> instant auto-archive on click
+        // Candidate date chips -> populate dateInp only (no auto-archive until clicking 「确认归档」)
+        const dateChipButtons = [];
         if (Array.isArray(item.dateCandidates) && item.dateCandidates.length > 0) {
           const candLabel = document.createElement('div');
           candLabel.style.fontSize = '12px';
           candLabel.style.fontWeight = '600';
-          candLabel.textContent = '候选日期（点击即自动归档）：';
+          candLabel.textContent = '候选日期（点击填入）：';
           card.appendChild(candLabel);
 
           const chips = document.createElement('div');
@@ -390,70 +419,83 @@ export function openBatchImportFlow(store) {
           for (const c of item.dateCandidates) {
             const chip = document.createElement('button');
             chip.type = 'button';
-            chip.className = 'pill';
+            chip.className = `pill${currentDateVal === c.value ? ' active' : ''}`;
+            chip.dataset.candDate = c.value;
             chip.textContent = `${c.value} · ${formatCandidateSourcesLabel(c.sources, { isSecondary: Boolean(c.isSecondary) })}`;
-            chip.addEventListener('click', () => {
-              handleInlineFieldUpdate(item.id, { workDate: c.value });
-            });
+            dateChipButtons.push(chip);
             chips.appendChild(chip);
           }
           card.appendChild(chips);
         }
 
-        // Candidate time chips -> instant update on click
-        if (Array.isArray(item.timeCandidates) && item.timeCandidates.length > 0) {
-          const candLabel = document.createElement('div');
-          candLabel.style.fontSize = '12px';
-          candLabel.style.fontWeight = '600';
-          candLabel.textContent = '候选时间（点击采用）：';
-          card.appendChild(candLabel);
-
-          const chips = document.createElement('div');
-          chips.className = 'candidate-chips';
-          for (const c of item.timeCandidates) {
-            const chip = document.createElement('button');
-            chip.type = 'button';
-            chip.className = `pill${item.time === c.value ? ' active' : ''}`;
-            chip.textContent = `${c.value} · ${formatCandidateSourcesLabel(c.sources, { isSecondary: Boolean(c.isSecondary) })}`;
-            chip.addEventListener('click', () => {
-              handleInlineFieldUpdate(item.id, { time: c.value });
-            });
-            chips.appendChild(chip);
-          }
-          card.appendChild(chips);
-        }
-
-        // Inline date/time inputs -> auto-archive immediately on date change (ZERO confirm buttons!)
+        // Manual date/time inputs (timeInp auto-filled with preferred item.timeCandidates[0].value; no candidate time chips)
         const manualRow = document.createElement('div');
         manualRow.className = 'form-row-inline';
         manualRow.innerHTML = `
           <div class="form-row">
-            <label class="form-label" style="font-size:12px;">选择日期（自动归档）</label>
-            <input type="date" class="input" value="${escapeHtml(isValidDateString(item.workDate) ? item.workDate : '')}" aria-label="归档日期" data-role="pending-date" data-testid="pending-date-input" />
+            <label class="form-label" style="font-size:12px;">归档日期</label>
+            <input type="date" class="input" value="${escapeHtml(currentDateVal)}" aria-label="归档日期" data-role="pending-date" data-testid="pending-date-input" />
           </div>
           <div class="form-row">
             <label class="form-label" style="font-size:12px;">拍摄时间（可选）</label>
-            <input type="time" class="input" value="${escapeHtml(hasValidTime ? item.time : '')}" aria-label="拍摄时间" data-role="pending-time" data-testid="pending-time-input" />
+            <input type="time" class="input" value="${escapeHtml(currentTimeVal)}" aria-label="拍摄时间" data-role="pending-time" data-testid="pending-time-input" />
           </div>
         `;
         const dateInp = manualRow.querySelector('[data-role="pending-date"]');
         const timeInp = manualRow.querySelector('[data-role="pending-time"]');
-        dateInp.addEventListener('change', () => {
-          if (isValidDateString(dateInp.value)) {
-            handleInlineFieldUpdate(item.id, {
-              workDate: dateInp.value,
-              time: parseTimeToMinutes(timeInp.value) !== null ? timeInp.value : item.time ?? null,
-            });
-          }
-        });
-        timeInp.addEventListener('change', () => {
-          const val = timeInp.value;
-          if (val === '' || parseTimeToMinutes(val) !== null) {
-            handleInlineFieldUpdate(item.id, { time: val || null });
-          }
-        });
+        if (currentTimeVal) {
+          timeInp.value = currentTimeVal;
+        }
         card.appendChild(manualRow);
 
+        const confirmArchiveBtn = document.createElement('button');
+        confirmArchiveBtn.type = 'button';
+        confirmArchiveBtn.className = 'btn btn-primary btn-sm btn-block';
+        confirmArchiveBtn.dataset.action = 'confirm-pending-archive';
+        confirmArchiveBtn.dataset.testid = 'btn-confirm-pending-archive';
+        confirmArchiveBtn.textContent = '确认归档';
+        confirmArchiveBtn.disabled = !isValidDateString(dateInp.value);
+
+        const syncPendingDraftUi = () => {
+          const dVal = dateInp.value;
+          const tVal = timeInp.value;
+          pendingDrafts.set(item.id, { workDate: dVal, time: tVal });
+          confirmArchiveBtn.disabled = !isValidDateString(dVal);
+          for (const btn of dateChipButtons) {
+            btn.classList.toggle('active', btn.dataset.candDate === dVal);
+          }
+        };
+
+        for (const chip of dateChipButtons) {
+          chip.addEventListener('click', () => {
+            dateInp.value = chip.dataset.candDate || '';
+            syncPendingDraftUi();
+          });
+        }
+
+        dateInp.addEventListener('input', syncPendingDraftUi);
+        dateInp.addEventListener('change', syncPendingDraftUi);
+        timeInp.addEventListener('input', syncPendingDraftUi);
+        timeInp.addEventListener('change', syncPendingDraftUi);
+
+        confirmArchiveBtn.addEventListener('click', () => {
+          const pickedDate = dateInp.value;
+          const pickedTime = timeInp.value;
+          if (!isValidDateString(pickedDate)) {
+            showToast('请先选择有效的归档日期', 'warning');
+            return;
+          }
+          if (pickedTime && parseTimeToMinutes(pickedTime) === null) {
+            showToast('请输入有效的拍摄时间', 'warning');
+            return;
+          }
+          handleInlineFieldUpdate(item.id, {
+            workDate: pickedDate,
+            time: pickedTime || null,
+          });
+        });
+
+        card.appendChild(confirmArchiveBtn);
         pendingSection.appendChild(card);
       }
 
@@ -718,6 +760,7 @@ export function openBatchImportFlow(store) {
           row.className = 'batch-item-row';
           row.dataset.itemId = item.id;
           const thumbUrl = getThumbUrl(item);
+          const itemBlob = item.photoData?.blob || item.blob || null;
           const hasValidTime = parseTimeToMinutes(item.time) !== null;
           const hasMultiTimes = Array.isArray(item.timeCandidates) && item.timeCandidates.length > 1;
           const showInlineTimeAdjust = !hasValidTime || hasMultiTimes || Boolean(item.needsTimeAdjust);
@@ -752,6 +795,10 @@ export function openBatchImportFlow(store) {
                 ${item.isOvernightMerged ? '<span class="tag tag-last">次日跨夜</span>' : ''}
                 <span style="font-size:12px;color:var(--ink-muted);word-break:break-all;">${escapeHtml(item.fileName || '相册图片')}</span>
               </div>
+              <div class="batch-item-date-row">
+                <span style="font-size:12px;color:var(--ink-muted);white-space:nowrap;">改归档日期</span>
+                <input type="date" class="input batch-item-date-input" value="${escapeHtml(group.workDate)}" aria-label="修改照片归档日期" data-role="batch-item-date" data-testid="batch-item-date-input" />
+              </div>
               ${
                 item.locationName
                   ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -771,10 +818,32 @@ export function openBatchImportFlow(store) {
             </div>
           `;
 
+          const itemDateInp = row.querySelector('[data-role="batch-item-date"]');
+          if (itemDateInp) {
+            itemDateInp.addEventListener('change', () => {
+              const nextDate = itemDateInp.value;
+              if (!isValidDateString(nextDate)) {
+                itemDateInp.value = group.workDate;
+                return;
+              }
+              if (nextDate === group.workDate) return;
+              handleInlineFieldUpdate(item.id, { workDate: nextDate });
+              showToast(`已改归档至 ${nextDate}，预览工时已更新`, 'success', 2400);
+            });
+          }
+
           const thumbEl = row.querySelector('[data-action="view-thumb"]');
-          if (thumbEl && thumbUrl) {
+          if (thumbEl && (itemBlob || thumbUrl)) {
             thumbEl.addEventListener('click', () => {
-              openPhotoViewer({ url: thumbUrl, title: `${group.workDate} ${item.time || ''}` });
+              openPhotoViewer({
+                url: thumbUrl,
+                blob: itemBlob,
+                filename: buildWatermarkPhotoFilename({
+                  workDate: group.workDate,
+                  timeStr: item.time || '',
+                }),
+                title: `${group.workDate} ${item.time || ''}`,
+              });
             });
           }
 

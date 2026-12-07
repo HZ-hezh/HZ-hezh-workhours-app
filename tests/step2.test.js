@@ -554,17 +554,19 @@ describe('11. photo-parse.js — resolveLocalTesseractPaths', () => {
 });
 
 describe('12. watermark.js — compression ladder, target bytes, HEIC check, and purpose labels', () => {
-  it('locks exact 6-step COMPRESSION_LADDER and TARGET_MAX_BYTES === 153600', () => {
-    assert.equal(TARGET_MAX_BYTES, 153600);
+  it('locks high-clarity COMPRESSION_LADDER starting at 1600/0.85 and TARGET_MAX_BYTES === 614400 (600 KB)', () => {
+    assert.equal(TARGET_MAX_BYTES, 600 * 1024);
     assert.equal(Object.isFrozen(COMPRESSION_LADDER), true);
     assert.deepEqual(COMPRESSION_LADDER, [
-      { maxSide: 1080, quality: 0.72 },
-      { maxSide: 1080, quality: 0.55 },
-      { maxSide: 1080, quality: 0.40 },
-      { maxSide: 800, quality: 0.55 },
-      { maxSide: 800, quality: 0.40 },
-      { maxSide: 640, quality: 0.35 },
+      { maxSide: 1600, quality: 0.85 },
+      { maxSide: 1600, quality: 0.78 },
+      { maxSide: 1440, quality: 0.75 },
+      { maxSide: 1280, quality: 0.72 },
     ]);
+    for (const step of COMPRESSION_LADDER) {
+      assert.ok(step.maxSide >= 1280, 'Must never hard-degrade resolution below 1280px');
+      assert.ok(step.quality >= 0.72, 'Must never hard-degrade quality into blurry range');
+    }
   });
 
   it('detects HEIC/HEIF files by MIME type or filename extension', () => {
@@ -1151,7 +1153,7 @@ describe('20. Bug #3 & Stage 2 — media-share.js native album hook & storage.js
   it('supports Step 3 Capacitor native photo saver registration cleanly and formats filenames', async () => {
     assert.equal(
       buildWatermarkPhotoFilename({ workDate: '2026-03-18', timeStr: '08:15', purpose: 'clock_in' }),
-      '打卡_2026-03-18_0815_上班.jpg',
+      'work_20260318_0815.jpg',
     );
 
     registerNativePhotoSaver(null);
@@ -1776,6 +1778,197 @@ describe('24. Stage 1 Fixes — dedup false-positive, front-camera mirror, WeCha
       lastUsedAt: 1700000000000,
     });
     assert.equal(partialInvalid.valid, false);
+  });
+});
+
+import {
+  collectPlanPhotoHashes,
+  removeBatchItem,
+} from '../src/core/batch.js';
+import {
+  blobToJpegDataUrl,
+  getPhotoDownloadHint,
+  ANDROID_DOWNLOAD_HINT,
+  IOS_DOWNLOAD_HINT,
+} from '../src/core/media-share.js';
+
+describe('25. Stage 2 Fixes — dedup delete/re-import, preview workDate regrouping, data URL viewer & platform download hints', () => {
+  it('Item 0: 导入→删除→再导入同图放行 across batch preview delete, sheet close, and DB delete/cleanup', async () => {
+    const rawBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0xaa, 0xbb, 0xcc, 0xdd, 0xff, 0xd9]);
+    const photoFile = new File([rawBytes], 'site_punch_01.jpg', { type: 'image/jpeg' });
+    const expectedHash = await computeBlobHash(photoFile);
+
+    // Step 1: Import photo into batch preview plan
+    const parsed1 = await parseBatchPhotosSerial([photoFile], { existingHashes: new Set() });
+    assert.equal(parsed1.duplicates.length, 0);
+    assert.equal(parsed1.items.length, 1);
+    assert.equal(parsed1.items[0].contentHash, expectedHash);
+
+    let plan = buildBatchImportPlan(
+      [{ ...parsed1.items[0], workDate: '2026-06-01', time: '08:00' }],
+      { autoArchiveDateOnly: true },
+    );
+    const activeInPlan = collectPlanPhotoHashes(plan);
+    assert.equal(activeInPlan.has(expectedHash), true);
+
+    // Step 2: Re-importing same photo while still in plan MUST be intercepted
+    const dupRun = await parseBatchPhotosSerial([photoFile], { existingHashes: activeInPlan });
+    assert.equal(dupRun.duplicates.length, 1);
+    assert.equal(dupRun.items.length, 0);
+
+    // Step 3: Delete photo from batch preview -> hash completely removed -> re-import passes
+    plan = removeBatchItem(plan, parsed1.items[0].id);
+    const afterDeleteInPlan = collectPlanPhotoHashes(plan);
+    assert.equal(afterDeleteInPlan.has(expectedHash), false);
+    assert.equal(afterDeleteInPlan.size, 0);
+
+    const reimportAfterDelete = await parseBatchPhotosSerial([photoFile], {
+      existingHashes: afterDeleteInPlan,
+    });
+    assert.equal(reimportAfterDelete.duplicates.length, 0);
+    assert.equal(reimportAfterDelete.items.length, 1);
+
+    // Step 4: Closing batch sheet sets plan = null -> collectPlanPhotoHashes(null) is empty
+    assert.equal(collectPlanPhotoHashes(null).size, 0);
+
+    // Step 5: DB committed -> deleted / cleaned -> findDuplicatePhoto returns null -> re-import passes
+    const dbPhotosBeforeDelete = [
+      { id: 'db_p1', workDate: '2026-06-01', cleaned: false, contentHash: expectedHash, blobHash: 'b_x' },
+    ];
+    assert.equal(
+      findDuplicatePhoto(dbPhotosBeforeDelete, {
+        contentHash: expectedHash,
+        activeBlobIds: new Set(['db_p1']),
+      })?.id,
+      'db_p1',
+    );
+    // After deleting photo / deleting day record (empty DB photos & blobs)
+    assert.equal(
+      findDuplicatePhoto([], { contentHash: expectedHash, activeBlobIds: new Set() }),
+      null,
+    );
+    // After monthly cleanup (cleaned: true + cleared hashes)
+    const dbPhotosAfterCleanup = [
+      { id: 'db_p1', workDate: '2026-06-01', cleaned: true, contentHash: null, blobHash: null },
+    ];
+    assert.equal(
+      findDuplicatePhoto(dbPhotosAfterCleanup, {
+        contentHash: expectedHash,
+        activeBlobIds: new Set(),
+      }),
+      null,
+    );
+  });
+
+  it('Item 2: Batch preview re-assigning archived photo workDate regroups cleanly and refreshes calc.js preview hours', () => {
+    const stdRule = createRuleSnapshot(undefined, {
+      dayMode: 'normal',
+      lunchEnabled: true,
+      lunchStart: '12:00',
+      lunchEnd: '13:00',
+      regularLimitMinutes: 480,
+      overtimeOutsideStandard: true,
+      standardWorkStart: '08:00',
+      standardWorkEnd: '17:00',
+    });
+
+    let plan = buildBatchImportPlan(
+      [
+        { id: 'p1', fileName: 'd1_in.jpg', workDate: '2026-05-11', time: '08:00' },
+        { id: 'p2', fileName: 'd1_out.jpg', workDate: '2026-05-11', time: '17:00' },
+        { id: 'p3', fileName: 'd2_in.jpg', workDate: '2026-05-12', time: '08:00' },
+      ],
+      { defaultRuleSnapshot: stdRule, autoArchiveDateOnly: true },
+    );
+
+    assert.equal(plan.dayGroups.find((g) => g.workDate === '2026-05-11').previewCalc.totalMinutes, 480);
+    assert.equal(plan.dayGroups.find((g) => g.workDate === '2026-05-12').previewCalc, null);
+
+    // Move p2 (17:00) from 2026-05-11 -> 2026-05-12
+    plan = updateBatchItemFields(plan, 'p2', { workDate: '2026-05-12' });
+    const g11 = plan.dayGroups.find((g) => g.workDate === '2026-05-11');
+    const g12 = plan.dayGroups.find((g) => g.workDate === '2026-05-12');
+    assert.equal(g11.items.length, 1);
+    assert.equal(g11.previewCalc, null);
+    assert.equal(g12.items.length, 2);
+    assert.equal(g12.previewCalc.totalMinutes, 480);
+    assert.equal(g12.previewCalc.lunchDeductedMinutes, 60);
+
+    // Move sole remaining photo p1 from 2026-05-11 -> brand new date 2026-05-13 (drops empty 2026-05-11)
+    plan = updateBatchItemFields(plan, 'p1', { workDate: '2026-05-13' });
+    assert.equal(plan.dayGroups.find((g) => g.workDate === '2026-05-11'), undefined);
+    const g13 = plan.dayGroups.find((g) => g.workDate === '2026-05-13');
+    assert.ok(g13);
+    assert.equal(g13.items.length, 1);
+    assert.equal(g13.items[0].id, 'p1');
+  });
+
+  it('Item 4: ASCII share filenames (work_YYYYMMDD_HHMM.jpg) & blobToJpegDataUrl produces data:image/jpeg;base64 (never blob:)', async () => {
+    const f1 = buildWatermarkPhotoFilename({ workDate: '2026-12-07', timeStr: '08:30', purpose: 'clock_in' });
+    const f2 = buildWatermarkPhotoFilename({ workDate: '2026-12-07', timeStr: '' });
+    const f3 = buildWatermarkPhotoFilename({});
+    assert.equal(f1, 'work_20261207_0830.jpg');
+    assert.equal(f2, 'work_20261207.jpg');
+    assert.equal(f3, 'work_photo.jpg');
+    for (const name of [f1, f2, f3]) {
+      assert.match(name, /^[a-zA-Z0-9_]+\.jpg$/);
+    }
+
+    assert.equal(ensureJpegFilename('打卡_2026-03-18_0815_上班.png'), '2026-03-18_0815.jpg');
+    assert.equal(ensureJpegFilename('纯中文照片.jpg'), 'work_photo.jpg');
+
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9]);
+    const jpegBlob = new Blob([jpegBytes], { type: 'image/jpeg' });
+    const dataUrl = await blobToJpegDataUrl(jpegBlob);
+    assert.ok(typeof dataUrl === 'string');
+    assert.ok(dataUrl.startsWith('data:image/jpeg;base64,'), `Expected JPEG data URL, got: ${dataUrl}`);
+    assert.equal(dataUrl.startsWith('blob:'), false);
+    const decoded = Uint8Array.from(atob(dataUrl.slice('data:image/jpeg;base64,'.length)), (c) =>
+      c.charCodeAt(0),
+    );
+    assert.deepEqual(decoded, jpegBytes);
+  });
+
+  it('Item 5: getPhotoDownloadHint returns exact Android and iOS Web/PWA download guidance', () => {
+    const origNav = globalThis.navigator;
+    try {
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          userAgent:
+            'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36',
+          maxTouchPoints: 5,
+        },
+      });
+      assert.equal(
+        getPhotoDownloadHint(),
+        '已下载到浏览器【下载】文件夹，存相册请长按上方图片选【保存图片】',
+      );
+      assert.equal(getPhotoDownloadHint(), ANDROID_DOWNLOAD_HINT);
+
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          userAgent:
+            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+          maxTouchPoints: 5,
+        },
+      });
+      assert.equal(
+        getPhotoDownloadHint(),
+        '已保存到【文件】App，存相册请长按上方图片或点分享选【存储图像】',
+      );
+      assert.equal(getPhotoDownloadHint(), IOS_DOWNLOAD_HINT);
+    } finally {
+      if (origNav === undefined) {
+        delete globalThis.navigator;
+      } else {
+        Object.defineProperty(globalThis, 'navigator', {
+          configurable: true,
+          value: origNav,
+        });
+      }
+    }
   });
 });
 

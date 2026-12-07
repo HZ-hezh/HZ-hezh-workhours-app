@@ -42,6 +42,7 @@ import {
   sharePhotoFile,
   prepareShareableJpegFile,
   createJpegShareFileSync,
+  blobToJpegDataUrl,
   downloadPhotoBlob,
   buildWatermarkPhotoFilename,
 } from '../core/media-share.js';
@@ -94,8 +95,8 @@ function formatSaveError(err) {
 
 /**
  * Opens a post-capture confirmation sheet after a watermark camera photo is recorded,
- * letting the user share or download the image (honest iOS PWA flow, zero fake auto-save,
- * pre-converted standard JPEG File for WeChat-safe Web Share, and reserved Step 3 Capacitor hook).
+ * letting the user long-press the unobstructed data:image/jpeg;base64 image, share via
+ * pre-converted ASCII JPEG File, or download with platform-specific guidance.
  */
 export function openPostCaptureShareSheet({
   blob,
@@ -107,19 +108,19 @@ export function openPostCaptureShareSheet({
 } = {}) {
   if (!blob) return null;
 
+  let closed = false;
   const filename = buildWatermarkPhotoFilename({ workDate, timeStr, purpose });
-  const imgUrl = URL.createObjectURL(blob);
   const nativeAvailable = hasNativePhotoSaver();
 
-  // Pre-build standard image/jpeg File immediately on open so clicking Share has zero async delay
+  // Pre-build & cache standard image/jpeg File immediately on open so clicking Share has zero async delay
   let preparedJpegFile = createJpegShareFileSync(blob, filename);
-  if (blob.type !== 'image/jpeg') {
-    prepareShareableJpegFile(blob, filename)
-      .then((file) => {
-        if (file) preparedJpegFile = file;
-      })
-      .catch(() => {});
-  }
+  prepareShareableJpegFile(blob, filename)
+    .then((file) => {
+      if (!closed && file) {
+        preparedJpegFile = file;
+      }
+    })
+    .catch(() => {});
 
   const bodyEl = document.createElement('div');
   bodyEl.dataset.testid = 'post-capture-share-sheet';
@@ -135,17 +136,39 @@ export function openPostCaptureShareSheet({
         ${escapeHtml(workDate || '')}${timeStr ? ` · ${escapeHtml(timeStr)}` : ''}${locationName ? ` · ${escapeHtml(locationName)}` : ''}
       </div>
     </div>
-    <div class="photo-preview-wrap">
-      <img src="${escapeHtml(imgUrl)}" alt="打卡水印成图" class="photo-preview" style="max-height:240px;" />
+    <div class="photo-viewer-stage" data-role="post-capture-img-stage">
+      <div class="photo-placeholder">正在加载高清图片…</div>
     </div>
-    <p class="share-sheet-note" data-testid="post-capture-share-hint">
+    <p class="share-sheet-note photo-viewer-hint" data-testid="post-capture-share-hint">
       ${
         nativeAvailable
-          ? '可直接保存到系统相册，或通过系统分享发送给班组/留档。'
-          : '点「系统分享 / 存相册」可直接分享图片或选存储图像；若微信提示不支持网页直传，请先点「下载图片」再从相册发送，或长按上方图片保存。'
+          ? '长按上方图片可存相册或以图片发给微信，也可直接保存到系统相册或分享。'
+          : '长按上方图片可存相册或以图片发给微信；也可点下方「系统分享 / 存相册」或「下载图片」。'
       }
     </p>
   `;
+
+  const imgStage = bodyEl.querySelector('[data-role="post-capture-img-stage"]');
+  blobToJpegDataUrl(blob)
+    .then((dataUrl) => {
+      if (closed || !imgStage) return;
+      if (dataUrl) {
+        const img = document.createElement('img');
+        img.src = dataUrl;
+        img.alt = '打卡水印成图';
+        img.className = 'photo-preview photo-viewer-img';
+        img.style.maxHeight = '320px';
+        imgStage.innerHTML = '';
+        imgStage.appendChild(img);
+      } else {
+        imgStage.innerHTML = '<div class="photo-placeholder">照片预览不可用</div>';
+      }
+    })
+    .catch(() => {
+      if (!closed && imgStage) {
+        imgStage.innerHTML = '<div class="photo-placeholder">照片预览加载失败</div>';
+      }
+    });
 
   const footerEl = document.createElement('div');
   footerEl.style.display = 'flex';
@@ -204,7 +227,7 @@ export function openPostCaptureShareSheet({
   downloadBtn.textContent = '下载图片';
   downloadBtn.addEventListener('click', () => {
     const res = downloadPhotoBlob({ blob, filename });
-    showToast(res.message, res.ok ? 'success' : 'error', 3400);
+    showToast(res.message, res.ok ? 'success' : 'error', 4200);
   });
 
   actionRow.appendChild(shareBtn);
@@ -223,11 +246,8 @@ export function openPostCaptureShareSheet({
     bodyEl,
     footerEl,
     onClose: () => {
-      try {
-        URL.revokeObjectURL(imgUrl);
-      } catch {
-        // ignore
-      }
+      closed = true;
+      preparedJpegFile = null;
     },
   });
 
@@ -1664,9 +1684,14 @@ function openClockCaptureSheet(store, config) {
 
   if (previewThumbWrapEl) {
     previewThumbWrapEl.addEventListener('click', () => {
-      if (previewUrl) {
+      if (preparedPhoto?.blob || previewUrl) {
         openPhotoViewer({
           url: previewUrl,
+          blob: preparedPhoto?.blob || null,
+          filename: buildWatermarkPhotoFilename({
+            workDate,
+            timeStr: preparedPhoto?.takenTime || getActiveWatermarkTime(),
+          }),
           title: `${workDate} · ${PURPOSE_LABELS[purpose] || '打卡照片'}`,
         });
       }

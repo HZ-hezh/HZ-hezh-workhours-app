@@ -572,7 +572,7 @@ export async function loadAllState() {
  */
 export async function getPhotoBlobUrl(photoId) {
   if (typeof photoId !== 'string' || photoId.trim().length === 0) {
-    return { url: null, missing: true, cleaned: false, revoke: () => {} };
+    return { url: null, blob: null, missing: true, cleaned: false, revoke: () => {} };
   }
 
   const db = await openAppDb();
@@ -589,6 +589,7 @@ export async function getPhotoBlobUrl(photoId) {
   if (meta?.cleaned || meta?.missingFile || !blobEntry?.blob) {
     return {
       url: null,
+      blob: null,
       missing: true,
       cleaned: Boolean(meta?.cleaned),
       revoke: () => {},
@@ -599,6 +600,7 @@ export async function getPhotoBlobUrl(photoId) {
   let revoked = false;
   return {
     url,
+    blob: blobEntry.blob,
     missing: false,
     cleaned: false,
     revoke: () => {
@@ -1285,6 +1287,8 @@ export async function cleanupPhotosOlderThanMonths(nMonths, nowDate = new Date()
           ...photo,
           cleaned: true,
           byteSize: 0,
+          contentHash: null,
+          blobHash: null,
         });
         cleanedCount += 1;
         freedBytes += bytes;
