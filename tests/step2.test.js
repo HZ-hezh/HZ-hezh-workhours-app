@@ -2237,6 +2237,49 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
       assert.equal(andGuide.showShareButton, true);
       assert.equal(andGuide.showDownloadButton, true);
       assert.equal(andGuide.downloadButtonVariant, 'ghost');
+
+      // 3 consecutive clicks in browser/PWA must invoke navigator.share identically 3 times
+      let tripleCalls = 0;
+      const sharedFilenames = [];
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          userAgent:
+            'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
+          maxTouchPoints: 5,
+          canShare: () => true,
+          share: async (payload) => {
+            tripleCalls += 1;
+            sharedFilenames.push(payload?.files?.[0]?.name || '');
+          },
+        },
+      });
+      for (let i = 0; i < 3; i += 1) {
+        const res = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
+        assert.equal(res.ok, true);
+        assert.equal(res.method, 'share');
+      }
+      assert.equal(tripleCalls, 3);
+      assert.deepEqual(sharedFilenames, [
+        'work_20261208_0800.jpg',
+        'work_20261208_0800.jpg',
+        'work_20261208_0800.jpg',
+      ]);
+
+      // 3 consecutive clicks in WeChat (without navigator.share) must consistently set showLightbox: true
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          userAgent:
+            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0.48',
+          maxTouchPoints: 5,
+        },
+      });
+      for (let i = 0; i < 3; i += 1) {
+        const res = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
+        assert.equal(res.showLightbox, true);
+        assert.equal(res.method, 'longpress');
+      }
     } finally {
       registerNativePhotoSharer(null);
       if (origNav === undefined) {
@@ -2245,6 +2288,68 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
         Object.defineProperty(globalThis, 'navigator', {
           configurable: true,
           value: origNav,
+        });
+      }
+    }
+  });
+
+  it('Multi-person profile registry isolates IndexedDB names per user with legacy default preservation', async () => {
+    const {
+      PROFILES_STORAGE_KEY,
+      DB_NAME,
+      getActiveDbName,
+      createUserProfile,
+      switchUserProfile,
+      deleteUserProfile,
+      listProfiles,
+      setActiveDbName,
+    } = await import('../src/core/storage.js');
+
+    const mem = new Map();
+    const origLS = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+        setItem: (k, v) => mem.set(k, String(v)),
+        removeItem: (k) => mem.delete(k),
+      },
+    });
+    try {
+      const p1 = await createUserProfile('张三', { useLegacyDb: true });
+      assert.equal(p1.dbName, DB_NAME);
+      assert.equal(getActiveDbName(), DB_NAME);
+
+      const p2 = await createUserProfile('李四');
+      assert.notEqual(p2.dbName, p1.dbName);
+      assert.ok(p2.dbName.startsWith(`${DB_NAME}__`));
+      assert.equal(listProfiles().length, 2);
+
+      await switchUserProfile(p2.id);
+      assert.equal(getActiveDbName(), p2.dbName);
+
+      await switchUserProfile(p1.id);
+      assert.equal(getActiveDbName(), p1.dbName);
+
+      // Deleting p2 keeps p1 intact; deleting p1 cleanly empties profiles
+      const del2 = await deleteUserProfile(p2.id);
+      assert.equal(del2.deleted.id, p2.id);
+      assert.equal(listProfiles().length, 1);
+      assert.equal(getActiveDbName(), DB_NAME);
+
+      const del1 = await deleteUserProfile(p1.id);
+      assert.equal(del1.deleted.id, p1.id);
+      assert.equal(del1.activeProfile, null);
+      assert.equal(listProfiles().length, 0);
+      assert.ok(mem.get(PROFILES_STORAGE_KEY));
+    } finally {
+      await setActiveDbName(DB_NAME);
+      if (origLS === undefined) {
+        delete globalThis.localStorage;
+      } else {
+        Object.defineProperty(globalThis, 'localStorage', {
+          configurable: true,
+          value: origLS,
         });
       }
     }

@@ -192,6 +192,19 @@ export function openPostCaptureShareSheet({
     }
   };
 
+  const openFullHdLightbox = (noticeText = '') => {
+    openPhotoViewer({
+      blob,
+      width,
+      height,
+      byteSize: blob.size || byteSize,
+      filename,
+      title: `${workDate || ''} ${timeStr || ''}`.trim() || '打卡水印成图',
+      subtitle: locationName || '',
+      highlightNotice: noticeText,
+    });
+  };
+
   blobToJpegDataUrl(blob)
     .then((dataUrl) => {
       if (closed || !imgStage) return;
@@ -200,9 +213,11 @@ export function openPostCaptureShareSheet({
         img.alt = '打卡水印成图';
         img.className = 'photo-preview photo-viewer-img';
         img.style.maxHeight = guidance.imageFirst ? '46dvh' : '320px';
+        img.style.cursor = 'zoom-in';
         img.onload = () => {
           updateSpec(img.naturalWidth || width, img.naturalHeight || height, blob.size || byteSize);
         };
+        img.addEventListener('click', () => openFullHdLightbox(''));
         img.src = dataUrl;
         imgStage.innerHTML = '';
         imgStage.appendChild(img);
@@ -222,7 +237,7 @@ export function openPostCaptureShareSheet({
   footerEl.style.gap = '8px';
   footerEl.style.width = '100%';
 
-  // Repeatable primary CTA: 发送给朋友 / 分享图片 (NEVER permanently disabled)
+  // Repeatable primary CTA: 发送给朋友 / 分享图片 (identical standard effect on every click)
   const shareBtn = document.createElement('button');
   shareBtn.type = 'button';
   shareBtn.className = 'btn btn-primary btn-block';
@@ -238,18 +253,15 @@ export function openPostCaptureShareSheet({
         filename,
       });
       if (closed) return;
+      if (res.showLightbox) {
+        if (hintEl && res.message) {
+          hintEl.textContent = res.message;
+        }
+        openFullHdLightbox(res.message || '');
+      }
       if (res.ok) {
         showToast(res.message, 'success', 3600);
       } else if (!res.cancelled) {
-        if (res.reason === 'fallback_longpress' && imgStage) {
-          imgStage.classList.remove('photo-viewer-stage-highlight');
-          void imgStage.offsetWidth;
-          imgStage.classList.add('photo-viewer-stage-highlight');
-          imgStage.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-          if (hintEl) {
-            hintEl.textContent = res.message;
-          }
-        }
         showToast(res.message, 'info', 4200);
       }
     } finally {
@@ -358,12 +370,13 @@ function openClockCaptureSheet(store, config) {
   let workerName = targetRecord?.workerName || settings.workerName || '';
   let note = targetRecord?.note || '';
 
-  // Realtime clock sync & camera time-lock state (Req 5 & 8)
+  // Realtime clock sync & camera watermark-only time override state
   let userEditedTime = false;
   let userEditedDate = false;
   let timeLockedByPhoto = false;
   let cameraOpen = false;
   let editingTimeAfterCameraClose = false;
+  let watermarkOverrideTime = null; // ONLY affects live camera watermark display & baked photo watermark; NEVER mutates shift record times
   let liveTimerId = null;
 
   const baseLunchStart =
@@ -437,7 +450,7 @@ function openClockCaptureSheet(store, config) {
         <div class="camera-wm-content">
           <div class="camera-wm-top">
             <span class="camera-wm-badge" data-role="live-wm-badge"></span>
-            <span class="camera-wm-time" data-role="live-wm-time"></span>
+            <span class="camera-wm-time" data-role="live-wm-time" data-testid="live-wm-time"></span>
           </div>
           <div class="camera-wm-line" data-role="live-wm-date"></div>
           <div class="camera-wm-line" data-role="live-wm-worker" hidden style="display:none;"></div>
@@ -449,19 +462,15 @@ function openClockCaptureSheet(store, config) {
       ${
         allowClockTimeEdit
           ? `<div class="camera-fs-calibrate" data-role="camera-calibrate-bar" data-testid="camera-calibrate-bar">
-              <span style="font-size:12.5px;color:#fff;white-space:nowrap;">校准时间</span>
-              <input type="time" class="input" style="min-height:44px;flex:1;color:#111827;" data-role="camera-calibrate-time" data-testid="camera-calibrate-time-input" value="${escapeHtml(isStartMode ? (clockInTime || nowTimeStr) : (clockOutTime || nowTimeStr))}" aria-label="实时相机校准时间" />
+              <span style="font-size:12.5px;color:#fff;white-space:nowrap;">水印时间</span>
+              <input type="time" class="input" style="min-height:44px;flex:1;color:#111827;" data-role="camera-calibrate-time" data-testid="camera-watermark-time-input" value="${escapeHtml(nowTimeStr)}" aria-label="实时相机水印时间" />
             </div>`
           : ''
       }
       <div class="camera-fs-controls">
         <button type="button" class="camera-fs-btn" data-role="refresh-live-loc">刷新定位</button>
         <button type="button" class="camera-fs-shutter" data-role="snap-photo" data-testid="btn-snap-photo">拍照</button>
-        ${
-          allowClockTimeEdit
-            ? '<button type="button" class="camera-fs-btn" data-role="close-camera-edit-time" data-testid="btn-close-camera-edit-time">改时间</button>'
-            : '<span></span>'
-        }
+        <span></span>
       </div>
     </div>
   `;
@@ -533,6 +542,9 @@ function openClockCaptureSheet(store, config) {
   bodyEl.style.display = 'flex';
   bodyEl.style.flexDirection = 'column';
   bodyEl.style.gap = '14px';
+  bodyEl.style.minWidth = '0';
+  bodyEl.style.maxWidth = '100%';
+  bodyEl.style.boxSizing = 'border-box';
 
   // 1. Shift banner for clock_out / add_segment
   const shiftInfoBox = document.createElement('div');
@@ -545,10 +557,13 @@ function openClockCaptureSheet(store, config) {
   photoSection.style.display = 'flex';
   photoSection.style.flexDirection = 'column';
   photoSection.style.gap = '10px';
+  photoSection.style.minWidth = '0';
+  photoSection.style.maxWidth = '100%';
+  photoSection.style.boxSizing = 'border-box';
   photoSection.innerHTML = `
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-      <button type="button" class="btn btn-primary btn-sm" data-role="open-camera" data-testid="btn-open-camera">实时相机</button>
-      <label class="btn btn-secondary btn-sm" style="position:relative;overflow:hidden;">
+    <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;width:100%;max-width:100%;box-sizing:border-box;">
+      <button type="button" class="btn btn-primary btn-sm" style="min-width:0;" data-role="open-camera" data-testid="btn-open-camera">实时相机</button>
+      <label class="btn btn-secondary btn-sm" style="position:relative;overflow:hidden;min-width:0;">
         <span>从相册导入</span>
         <input type="file" accept="image/*" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" data-testid="gallery-import-input" />
       </label>
@@ -576,6 +591,9 @@ function openClockCaptureSheet(store, config) {
   fieldsBox.style.display = 'flex';
   fieldsBox.style.flexDirection = 'column';
   fieldsBox.style.gap = '12px';
+  fieldsBox.style.minWidth = '0';
+  fieldsBox.style.maxWidth = '100%';
+  fieldsBox.style.boxSizing = 'border-box';
 
   // WorkDate row
   const dateRow = document.createElement('div');
@@ -795,9 +813,14 @@ function openClockCaptureSheet(store, config) {
 
   function getActiveWatermarkTime() {
     const fallbackNow = formatLocalTime(new Date(getEffectiveCameraNowMs()));
-    if (!allowClockTimeEdit && photoMode !== 'gallery') return fallbackNow;
-    if (isStartMode) return clockInTime || fallbackNow;
-    if (mode === 'clock_out') return clockOutTime || fallbackNow;
+    if (photoMode === 'gallery') {
+      if (isStartMode) return clockInTime || fallbackNow;
+      if (mode === 'clock_out') return clockOutTime || fallbackNow;
+      return fallbackNow;
+    }
+    if (allowClockTimeEdit && watermarkOverrideTime && parseTimeToMinutes(watermarkOverrideTime) !== null) {
+      return watermarkOverrideTime;
+    }
     return fallbackNow;
   }
 
@@ -815,11 +838,11 @@ function openClockCaptureSheet(store, config) {
   }
 
   /**
-   * Enforces Req 5 time-lock contract:
+   * Enforces time-lock contract:
    * - Gallery import NEVER restricts time editing.
-   * - While live camera is open, form time & date inputs stay locked (when calibration is ON,
-   *   user can edit directly via the camera calibration bar or via「关闭相机改时间」->「重开相机拍水印」).
-   * - When allowClockTimeEdit is OFF, live punch & camera time stay strictly locked to system real time.
+   * - For live camera / live punch, shift punch time inputs remain locked to real time;
+   *   when allowClockTimeEdit is ON, user can ONLY edit the watermark display time inside live camera
+   *   (without altering shift record clockIn/clockOut or workhour calculation).
    */
   function syncTimeInputLockState() {
     const activeTimeInput = isStartMode ? clockInInput : clockOutInput;
@@ -838,41 +861,26 @@ function openClockCaptureSheet(store, config) {
       if (activeTimeInput) activeTimeInput.disabled = true;
       workDateInput.disabled = true;
       setVisible(reopenCameraBtn, false);
-      if (cameraCalibrateTimeInput) {
+      if (cameraCalibrateTimeInput && document.activeElement !== cameraCalibrateTimeInput) {
         cameraCalibrateTimeInput.value = getActiveWatermarkTime();
       }
       if (timeLockHintEl) {
         timeLockHintEl.textContent = allowClockTimeEdit
-          ? '可在相机上方修改「校准时间」，或点「关闭相机改时间」修改日期与时间'
-          : '应用时间校准已关闭，实时相机水印严格锁定系统实时时间';
+          ? '可在实时相机底部修改「水印时间」（仅影响本次拍照水印，不改变工时记录）'
+          : '实时相机水印严格锁定系统实时时间';
         setVisible(timeLockHintEl, true);
       }
       return;
     }
 
-    if (allowClockTimeEdit) {
-      if (activeTimeInput) activeTimeInput.disabled = false;
-      workDateInput.disabled = !allowEditWorkDate;
-      const showReopen = editingTimeAfterCameraClose || userEditedTime;
-      setVisible(reopenCameraBtn, showReopen);
-      if (timeLockHintEl) {
-        if (showReopen) {
-          timeLockHintEl.textContent = '修改完成后点「重开相机拍水印」，水印将严格按修改后的时间渲染';
-          setVisible(timeLockHintEl, true);
-        } else {
-          timeLockHintEl.textContent = '';
-          setVisible(timeLockHintEl, false);
-        }
-      }
-      return;
-    }
-
-    // allowClockTimeEdit === false and not gallery import
+    // Live punch form inputs always reflect real punch time (never modified by camera watermark override)
     if (activeTimeInput) activeTimeInput.disabled = true;
     workDateInput.disabled = !allowEditWorkDate;
     setVisible(reopenCameraBtn, false);
     if (timeLockHintEl) {
-      timeLockHintEl.textContent = '当前严格锁定系统实时时间（可在「设置」开启应用时间校准）';
+      timeLockHintEl.textContent = allowClockTimeEdit
+        ? '打卡工时按真实时间记录；可在「实时相机」中单独调整本次拍照水印时间'
+        : '当前锁定系统实时时间';
       setVisible(timeLockHintEl, true);
     }
   }
@@ -881,18 +889,22 @@ function openClockCaptureSheet(store, config) {
     const liveNow = new Date(getEffectiveCameraNowMs());
     const liveTimeSec = formatLocalTimeWithSeconds(liveNow);
     const liveDateStr = formatLocalDate(liveNow);
-    const useLockedCustomTime = allowClockTimeEdit && userEditedTime && photoMode !== 'gallery';
+    const useCustomWatermarkTime =
+      allowClockTimeEdit &&
+      Boolean(watermarkOverrideTime) &&
+      parseTimeToMinutes(watermarkOverrideTime) !== null &&
+      photoMode !== 'gallery';
 
     const badgeLabel = PURPOSE_LABELS?.[purpose] || (mode === 'clock_out' ? '下班' : '上班');
     const badgeColor = PURPOSE_BADGE_COLORS?.[purpose] || '#17644e';
     liveWmBadgeEl.textContent = badgeLabel;
     liveWmBadgeEl.style.background = badgeColor;
-    liveWmTimeEl.textContent = useLockedCustomTime
-      ? `${getActiveWatermarkTime()}:00`
+    liveWmTimeEl.textContent = useCustomWatermarkTime
+      ? `${watermarkOverrideTime}:00`
       : liveTimeSec;
 
     const wmDate =
-      allowClockTimeEdit && (userEditedDate || useLockedCustomTime) && isValidDateString(workDate)
+      userEditedDate && isValidDateString(workDate)
         ? getActiveWatermarkDate()
         : liveDateStr;
     const formattedDateLine =
@@ -930,7 +942,7 @@ function openClockCaptureSheet(store, config) {
     }
 
     if (cameraLocStatusEl) {
-      const customPrefix = useLockedCustomTime ? `已校准时间 ${getActiveWatermarkTime()} · ` : '';
+      const customPrefix = useCustomWatermarkTime ? `水印时间 ${watermarkOverrideTime} · ` : '';
       if (isLocating) {
         cameraLocStatusEl.textContent = `${customPrefix}${liveLocationOverlayNote || '正在定位与解析地址…'}`;
       } else if (trimmedLoc && locationSource === 'gps') {
@@ -949,21 +961,19 @@ function openClockCaptureSheet(store, config) {
 
     updateLiveWatermarkOverlay();
 
-    if ((!userEditedTime || !allowClockTimeEdit) && !timeLockedByPhoto) {
+    if (!watermarkOverrideTime && cameraCalibrateTimeInput && document.activeElement !== cameraCalibrateTimeInput) {
+      cameraCalibrateTimeInput.value = liveHHMM;
+    }
+
+    if (!userEditedTime && !timeLockedByPhoto) {
       let changed = false;
       if (isStartMode && clockInTime !== liveHHMM) {
         clockInTime = liveHHMM;
         if (clockInInput) clockInInput.value = liveHHMM;
-        if (cameraCalibrateTimeInput && document.activeElement !== cameraCalibrateTimeInput) {
-          cameraCalibrateTimeInput.value = liveHHMM;
-        }
         changed = true;
       } else if (mode === 'clock_out' && clockOutTime !== liveHHMM) {
         clockOutTime = liveHHMM;
         if (clockOutInput) clockOutInput.value = liveHHMM;
-        if (cameraCalibrateTimeInput && document.activeElement !== cameraCalibrateTimeInput) {
-          cameraCalibrateTimeInput.value = liveHHMM;
-        }
         changed = true;
       }
 
@@ -1340,6 +1350,7 @@ function openClockCaptureSheet(store, config) {
     preparedPhoto = null;
     parsedCandidates = null;
     currentRawPhotoHash = null;
+    watermarkOverrideTime = null;
     timeLockedByPhoto = false;
     photoRecognizedLocation = false;
     previewImgEl.removeAttribute('src');
@@ -1656,19 +1667,6 @@ function openClockCaptureSheet(store, config) {
     });
   }
 
-  if (closeCameraEditTimeBtn) {
-    closeCameraEditTimeBtn.addEventListener('click', () => {
-      stopCameraStream();
-      editingTimeAfterCameraClose = true;
-      syncTimeInputLockState();
-      const activeTimeInput = isStartMode ? clockInInput : clockOutInput;
-      if (activeTimeInput) {
-        activeTimeInput.focus();
-      }
-      showToast('已关闭相机，请修改时间后点「重开相机拍水印」', 'info', 2800);
-    });
-  }
-
   if (refreshLiveLocBtn) {
     refreshLiveLocBtn.addEventListener('click', () => {
       userEditedLocation = false;
@@ -1678,27 +1676,19 @@ function openClockCaptureSheet(store, config) {
   }
 
   if (cameraCalibrateTimeInput && allowClockTimeEdit) {
-    const onCameraCalibrateTimeChange = () => {
+    const onCameraWatermarkTimeChange = () => {
       const val = cameraCalibrateTimeInput.value;
       if (parseTimeToMinutes(val) === null) return;
-      userEditedTime = true;
-      if (syncLiveTimeBtn) setVisible(syncLiveTimeBtn, true);
-      if (isStartMode) {
-        clockInTime = val;
-        if (clockInInput) clockInInput.value = val;
-      } else if (mode === 'clock_out') {
-        clockOutTime = val;
-        if (clockOutInput) clockOutInput.value = val;
-      }
-      if (preparedPhoto) {
+      // ONLY changes live camera watermark & baked photo watermark; NEVER modifies clockInTime/clockOutTime or workhour calc
+      watermarkOverrideTime = val;
+      if (preparedPhoto && photoMode === 'direct') {
         preparedPhoto.takenTime = val;
       }
-      updateLivePreview();
       updateLiveWatermarkOverlay();
       triggerWatermarkRedraw();
     };
-    cameraCalibrateTimeInput.addEventListener('input', onCameraCalibrateTimeChange);
-    cameraCalibrateTimeInput.addEventListener('change', onCameraCalibrateTimeChange);
+    cameraCalibrateTimeInput.addEventListener('input', onCameraWatermarkTimeChange);
+    cameraCalibrateTimeInput.addEventListener('change', onCameraWatermarkTimeChange);
   }
 
   snapPhotoBtn.addEventListener('click', async () => {
@@ -1713,8 +1703,8 @@ function openClockCaptureSheet(store, config) {
         return;
       }
 
-      // Refresh exact live minute right before baking when user hasn't manually edited time (or calibration OFF)
-      if (!userEditedTime || !allowClockTimeEdit) {
+      // Shift punch time always reflects live real time (watermarkOverrideTime ONLY changes the photo watermark)
+      if (!userEditedTime) {
         const snapNow = new Date(getEffectiveCameraNowMs());
         const liveHHMM = formatLocalTime(snapNow);
         if (isStartMode) {
@@ -1834,12 +1824,11 @@ function openClockCaptureSheet(store, config) {
 
   if (clockInInput) {
     const onClockInChange = () => {
-      if (isStartMode && !allowClockTimeEdit && photoMode !== 'gallery') return;
+      if (isStartMode && photoMode !== 'gallery') return;
       if (parseTimeToMinutes(clockInInput.value) !== null && clockInInput.value !== clockInTime) {
         if (isStartMode) {
           userEditedTime = true;
           if (syncLiveTimeBtn) setVisible(syncLiveTimeBtn, true);
-          if (cameraCalibrateTimeInput) cameraCalibrateTimeInput.value = clockInInput.value;
         }
         clockInTime = clockInInput.value;
         if (preparedPhoto && isStartMode) {
@@ -1858,11 +1847,10 @@ function openClockCaptureSheet(store, config) {
 
   if (clockOutInput) {
     const onClockOutChange = () => {
-      if (!allowClockTimeEdit && photoMode !== 'gallery') return;
+      if (photoMode !== 'gallery') return;
       if (parseTimeToMinutes(clockOutInput.value) !== null && clockOutInput.value !== clockOutTime) {
         userEditedTime = true;
         if (syncLiveTimeBtn) setVisible(syncLiveTimeBtn, true);
-        if (cameraCalibrateTimeInput) cameraCalibrateTimeInput.value = clockOutInput.value;
         clockOutTime = clockOutInput.value;
         if (preparedPhoto) {
           preparedPhoto.takenTime = clockOutTime;

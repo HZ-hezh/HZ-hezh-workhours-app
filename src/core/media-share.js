@@ -639,9 +639,16 @@ export async function sendPhotoToFriend({
   preparedFile = null,
   filename = 'work_photo.jpg',
 } = {}) {
-  const sourceBlob = preparedFile || blob;
+  const sourceBlob = blob || preparedFile;
   if (!sourceBlob) {
-    return { ok: false, cancelled: false, method: 'none', reason: 'missing_blob', message: '没有可分享的照片' };
+    return {
+      ok: false,
+      cancelled: false,
+      method: 'none',
+      reason: 'missing_blob',
+      showLightbox: false,
+      message: '没有可分享的照片',
+    };
   }
 
   const jpgName = ensureJpegFilename(filename);
@@ -660,7 +667,7 @@ export async function sendPhotoToFriend({
       filename: jpgName,
     });
     if (nativeRes) {
-      return { ...nativeRes, method: 'native' };
+      return { ...nativeRes, method: 'native', showLightbox: false };
     }
   }
 
@@ -680,6 +687,7 @@ export async function sendPhotoToFriend({
         cancelled: false,
         method: 'share',
         reason: 'shared',
+        showLightbox: false,
         message: '已调起系统分享',
       };
     } catch (err) {
@@ -689,14 +697,15 @@ export async function sendPhotoToFriend({
           cancelled: true,
           method: 'share',
           reason: 'cancelled',
+          showLightbox: false,
           message: '',
         };
       }
-      // Non-cancel failure falls through to clipboard / long-press fallback
+      // Non-cancel failure falls through to standard clipboard + full-size lightbox
     }
   }
 
-  // Layer 3: Clipboard image copy (ideal for WeChat WebView / desktop without Web Share files)
+  // Layer 3: WeChat / non-WebShare standard flow — fresh ClipboardItem copy + top HD lightbox
   const clipRes = await copyPhotoBlobToClipboard(sourceBlob);
   if (clipRes.ok) {
     return {
@@ -704,19 +713,21 @@ export async function sendPhotoToFriend({
       cancelled: false,
       method: 'clipboard',
       reason: 'copied',
-      message: clipRes.message,
+      showLightbox: true,
+      message: '已复制高清图片，去微信粘贴即可发图片气泡（也可长按上方大图发送）',
     };
   }
 
-  // Layer 4: Unobstructed full-image long-press guidance
+  // Layer 4: Unobstructed full-image lightbox long-press guidance (consistent every click)
   return {
     ok: false,
     cancelled: false,
     method: 'longpress',
     reason: 'fallback_longpress',
+    showLightbox: true,
     message: isWeChatBrowser()
-      ? '长按上方高清图片 → 点【发送给朋友】即可发大图'
-      : '请长按上方高清图片 → 点【保存图片】或【发送给朋友】',
+      ? '已置顶高清大图，长按上方图片 → 点【发送给朋友】即可发图片气泡'
+      : '已置顶高清大图，请长按上方图片 → 点【发送给朋友】或【保存图片】',
   };
 }
 

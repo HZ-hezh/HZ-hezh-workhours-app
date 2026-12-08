@@ -1,11 +1,22 @@
 import './styles/app.css';
 import { formatLocalDate } from './core/date.js';
-import { purgeOrphanPhotos } from './core/storage.js';
+import {
+  purgeOrphanPhotos,
+  hasInitializedProfiles,
+  listProfiles,
+  getActiveProfile,
+  detectLegacySingleUserData,
+  createUserProfile,
+  switchUserProfile,
+  deleteUserProfile,
+  setActiveDbName,
+} from './core/storage.js';
 import { createAppStore } from './state/app-state.js';
 import {
   escapeHtml,
   showToast,
   setVisible,
+  openSheet,
   openConfirmDialog,
   formatChineseWeekday,
 } from './ui/components.js';
@@ -56,6 +67,59 @@ async function registerPwaUpdateWatcher(store) {
   }
 }
 
+/**
+ * First-run modal prompting user to create their initial person profile by name only.
+ * Only shown on a clean install with zero legacy records; existing users migrate automatically.
+ */
+function openFirstRunProfileModal() {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+    backdrop.dataset.testid = 'first-run-profile-modal';
+
+    const modal = document.createElement('div');
+    modal.className = 'modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.innerHTML = `
+      <h3>选择或新建使用人</h3>
+      <p>多人共用手机时，每人单独保存打卡记录、照片与设置，互不串数据。只需填写名字，无需账号密码。</p>
+      <div class="form-row">
+        <label class="form-label" for="first-profile-name">使用人名字</label>
+        <input id="first-profile-name" type="text" class="input" placeholder="如：张三" maxlength="20" data-testid="first-profile-name-input" />
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary btn-block" data-testid="btn-first-profile-confirm">开始记工时</button>
+      </div>
+    `;
+
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+
+    const inputEl = modal.querySelector('#first-profile-name');
+    const confirmBtn = modal.querySelector('[data-testid="btn-first-profile-confirm"]');
+
+    const submit = async () => {
+      const name = (inputEl.value || '').trim() || '默认人员';
+      confirmBtn.disabled = true;
+      try {
+        const profile = await createUserProfile(name, { activate: true, useLegacyDb: true });
+        backdrop.remove();
+        resolve(profile);
+      } catch (err) {
+        confirmBtn.disabled = false;
+        showToast(err?.message || '新建使用人失败', 'error');
+      }
+    };
+
+    confirmBtn.addEventListener('click', submit);
+    inputEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') submit();
+    });
+    window.setTimeout(() => inputEl?.focus?.(), 40);
+  });
+}
+
 async function bootstrap() {
   const rootEl = document.getElementById('app');
   if (!rootEl) {
@@ -73,11 +137,14 @@ async function bootstrap() {
   rootEl.innerHTML = `
     <div class="app-shell">
       <header class="app-header">
-        <div>
+        <div class="app-header-left">
           <h1 class="app-title" data-role="header-title">打卡记工时</h1>
           <div class="app-subtitle" data-role="header-subtitle"></div>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm header-refresh-btn" data-role="header-refresh" data-testid="btn-header-refresh" aria-label="刷新最新数据">刷新</button>
+        <div class="app-header-actions">
+          <button type="button" class="btn btn-ghost btn-sm header-profile-btn" data-role="profile-switcher" data-testid="btn-profile-switcher" aria-label="切换使用人">人员</button>
+          <button type="button" class="btn btn-ghost btn-sm header-refresh-btn" data-role="header-refresh" data-testid="btn-header-refresh" aria-label="刷新最新数据">刷新</button>
+        </div>
       </header>
       <div class="pwa-banner" data-testid="pwa-update-banner" hidden style="display:none;">
         <span>发现新版本，点击刷新更新</span>
@@ -108,10 +175,158 @@ async function bootstrap() {
 
   const headerTitleEl = rootEl.querySelector('[data-role="header-title"]');
   const headerSubtitleEl = rootEl.querySelector('[data-role="header-subtitle"]');
+  const headerProfileBtn = rootEl.querySelector('[data-role="profile-switcher"]');
   const headerRefreshBtn = rootEl.querySelector('[data-role="header-refresh"]');
   const pwaBannerEl = rootEl.querySelector('[data-testid="pwa-update-banner"]');
   const mainEl = rootEl.querySelector('[data-role="tab-content"]');
   const tabBtns = Array.from(rootEl.querySelectorAll('.tab-btn'));
+
+  async function reloadActiveProfileData({ syncWorkerName = null } = {}) {
+    await purgeOrphanPhotos().catch(() => {});
+    await store.reloadFromDb();
+    if (
+      typeof syncWorkerName === 'string' &&
+      syncWorkerName.trim() &&
+      !(store.getState().settings?.workerName || '').trim()
+    ) {
+      await store.updateSettings({ workerName: syncWorkerName.trim() }).catch(() => {});
+    }
+    lastSettingsSnapshot = null;
+    renderActiveTab(true);
+  }
+
+  function openProfileManagerSheet() {
+    let sheetRef = null;
+    const bodyEl = document.createElement('div');
+    bodyEl.style.display = 'flex';
+    bodyEl.style.flexDirection = 'column';
+    bodyEl.style.gap = '14px';
+
+    const renderList = () => {
+      const profiles = listProfiles();
+      const active = getActiveProfile();
+
+      bodyEl.innerHTML = `
+        <div class="settings-hint">每人使用独立本地数据库，切换人员后仅显示该人的打卡记录、照片与设置，互不串数据。</div>
+        <div class="settings-card" data-role="profile-list-card"></div>
+        <div class="settings-card">
+          <div class="form-row">
+            <label class="form-label" for="new-profile-name">新建人员（仅需名字）</label>
+            <div style="display:flex;gap:8px;min-width:0;">
+              <input id="new-profile-name" type="text" class="input" placeholder="如：李四" maxlength="20" data-testid="new-profile-name-input" />
+              <button type="button" class="btn btn-primary btn-sm" style="flex-shrink:0;" data-testid="btn-add-profile">新建并切换</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const listCard = bodyEl.querySelector('[data-role="profile-list-card"]');
+      if (profiles.length === 0) {
+        listCard.innerHTML = `<div class="empty-state" style="padding:12px;">暂无人员，请在下方新建使用人</div>`;
+      } else {
+        for (const prof of profiles) {
+          const isCurrent = active && active.id === prof.id;
+          const row = document.createElement('div');
+          row.className = 'list-row';
+          row.dataset.testid = 'profile-list-row';
+          row.dataset.profileName = prof.name;
+          row.innerHTML = `
+            <div style="min-width:0;display:flex;align-items:center;gap:8px;">
+              <strong style="font-size:15px;">${escapeHtml(prof.name)}</strong>
+              ${isCurrent ? '<span class="tag tag-gps">当前</span>' : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              ${
+                !isCurrent
+                  ? `<button type="button" class="btn btn-primary btn-sm" data-action="switch-profile" data-testid="btn-switch-profile">切换</button>`
+                  : ''
+              }
+              <button type="button" class="btn btn-danger btn-sm" data-action="delete-profile" data-testid="btn-delete-profile">删除</button>
+            </div>
+          `;
+
+          const switchBtn = row.querySelector('[data-action="switch-profile"]');
+          if (switchBtn) {
+            switchBtn.addEventListener('click', async () => {
+              if (store.getState().saving) return;
+              try {
+                switchBtn.disabled = true;
+                await switchUserProfile(prof.id);
+                await reloadActiveProfileData();
+                showToast(`已切换为「${prof.name}」`, 'success', 2400);
+                sheetRef?.close();
+              } catch (err) {
+                switchBtn.disabled = false;
+                showToast(err?.message || '切换人员失败', 'error');
+              }
+            });
+          }
+
+          row.querySelector('[data-action="delete-profile"]').addEventListener('click', async () => {
+            const ok = await openConfirmDialog({
+              title: `删除人员「${prof.name}」`,
+              message: `确定永久删除「${prof.name}」的全部本地打卡记录、照片和设置吗？此操作不可撤销，不会影响其他人的数据。`,
+              confirmText: '确认删除',
+              cancelText: '取消',
+              danger: true,
+            });
+            if (!ok) return;
+            try {
+              const res = await deleteUserProfile(prof.id);
+              showToast(`已删除「${prof.name}」的数据`, 'success', 2600);
+              if (res.needsSetup) {
+                sheetRef?.close();
+                const created = await openFirstRunProfileModal();
+                await reloadActiveProfileData({ syncWorkerName: created.name });
+                return;
+              }
+              await reloadActiveProfileData();
+              renderList();
+            } catch (err) {
+              showToast(err?.message || '删除人员失败', 'error');
+            }
+          });
+
+          listCard.appendChild(row);
+        }
+      }
+
+      const nameInp = bodyEl.querySelector('#new-profile-name');
+      const addBtn = bodyEl.querySelector('[data-testid="btn-add-profile"]');
+      const handleCreate = async () => {
+        const name = (nameInp.value || '').trim();
+        if (!name) {
+          showToast('请先输入使用人名字', 'warning');
+          return;
+        }
+        addBtn.disabled = true;
+        try {
+          const created = await createUserProfile(name, { activate: true });
+          await reloadActiveProfileData({ syncWorkerName: created.name });
+          showToast(`已新建并切换为「${created.name}」`, 'success', 2400);
+          sheetRef?.close();
+        } catch (err) {
+          addBtn.disabled = false;
+          showToast(err?.message || '新建人员失败', 'error');
+        }
+      };
+
+      addBtn.addEventListener('click', handleCreate);
+      nameInp.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') handleCreate();
+      });
+    };
+
+    renderList();
+    sheetRef = openSheet({
+      title: '切换 / 管理使用人',
+      bodyEl,
+    });
+    return sheetRef;
+  }
+
+  window.__openProfileSwitcher = openProfileManagerSheet;
+  headerProfileBtn.addEventListener('click', openProfileManagerSheet);
 
   headerRefreshBtn.addEventListener('click', async () => {
     if (refreshing || store.getState().saving) return;
@@ -151,8 +366,10 @@ async function bootstrap() {
 
   function updateShellHeaderAndBanner(state) {
     const todayDate = state.todayDate || formatLocalDate(new Date(state.nowMs || Date.now()));
+    const activeProfile = getActiveProfile();
     headerTitleEl.textContent = TAB_TITLES[activeTab] || '打卡记工时';
     headerSubtitleEl.textContent = `${todayDate} ${formatChineseWeekday(todayDate, true)}`;
+    headerProfileBtn.textContent = activeProfile ? `${activeProfile.name} ▾` : '选择人员 ▾';
     setVisible(headerRefreshBtn, activeTab === 'home' || activeTab === 'calendar');
     setVisible(pwaBannerEl, Boolean(state.showPwaUpdateBanner));
 
@@ -215,9 +432,38 @@ async function bootstrap() {
     renderActiveTab(false);
   });
 
+  // Multi-person profile boot & zero-loss legacy migration
+  let createdInitialProfile = null;
+  try {
+    if (!hasInitializedProfiles()) {
+      const legacy = await detectLegacySingleUserData();
+      if (legacy.hasData) {
+        await createUserProfile(legacy.workerName || '默认人员', {
+          activate: true,
+          useLegacyDb: true,
+        });
+      } else {
+        createdInitialProfile = await openFirstRunProfileModal();
+      }
+    } else {
+      const active = getActiveProfile();
+      if (active?.dbName) {
+        await setActiveDbName(active.dbName);
+      }
+    }
+  } catch (err) {
+    console.error('Failed to initialize user profiles:', err);
+  }
+
   try {
     await purgeOrphanPhotos().catch(() => {});
     await store.init();
+    if (
+      createdInitialProfile?.name &&
+      !(store.getState().settings?.workerName || '').trim()
+    ) {
+      await store.updateSettings({ workerName: createdInitialProfile.name }).catch(() => {});
+    }
   } catch (err) {
     console.error('Failed to initialize app store:', err);
     showToast('本地数据初始化失败，请重试刷新页面', 'error', 4500);

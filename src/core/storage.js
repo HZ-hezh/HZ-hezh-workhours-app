@@ -3,7 +3,7 @@
  * Guarantees atomic writes for shift records, photo metadata, photo blobs, locations, and meta.
  */
 
-import { openDB } from 'idb';
+import { openDB, deleteDB } from 'idb';
 import {
   isValidDateString,
   parseTimeToMinutes,
@@ -618,13 +618,239 @@ export function computeRegisteredPhotoStats(photos = []) {
   return { totalBytes, photoCount };
 }
 
+export const PROFILES_STORAGE_KEY = 'wh_profiles_v1';
+
+let activeDbName = DB_NAME;
+
+function getProfileStorage() {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getActiveDbName() {
+  return activeDbName;
+}
+
+export async function closeAppDb() {
+  const prev = dbPromise;
+  dbPromise = null;
+  if (prev) {
+    try {
+      const db = await prev;
+      db?.close?.();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+export async function setActiveDbName(nextDbName) {
+  const cleanName =
+    typeof nextDbName === 'string' && nextDbName.trim().length > 0
+      ? nextDbName.trim()
+      : DB_NAME;
+  if (cleanName === activeDbName) {
+    return activeDbName;
+  }
+  await closeAppDb();
+  activeDbName = cleanName;
+  return activeDbName;
+}
+
+export function loadProfileRegistry() {
+  const storage = getProfileStorage();
+  if (!storage) {
+    return { activeId: null, profiles: [] };
+  }
+  try {
+    const raw = storage.getItem(PROFILES_STORAGE_KEY);
+    if (!raw) return { activeId: null, profiles: [] };
+    const parsed = JSON.parse(raw);
+    const profiles = Array.isArray(parsed?.profiles)
+      ? parsed.profiles.filter(
+          (p) =>
+            p &&
+            typeof p.id === 'string' &&
+            p.id.trim() &&
+            typeof p.name === 'string' &&
+            p.name.trim() &&
+            typeof p.dbName === 'string' &&
+            p.dbName.trim(),
+        )
+      : [];
+    const activeId =
+      typeof parsed?.activeId === 'string' && profiles.some((p) => p.id === parsed.activeId)
+        ? parsed.activeId
+        : profiles[0]?.id || null;
+    return { activeId, profiles };
+  } catch {
+    return { activeId: null, profiles: [] };
+  }
+}
+
+export function saveProfileRegistry(registry) {
+  const storage = getProfileStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(
+      PROFILES_STORAGE_KEY,
+      JSON.stringify({
+        activeId: registry?.activeId || null,
+        profiles: Array.isArray(registry?.profiles) ? registry.profiles : [],
+      }),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function hasInitializedProfiles() {
+  const reg = loadProfileRegistry();
+  return reg.profiles.length > 0 && Boolean(reg.activeId);
+}
+
+export function listProfiles() {
+  return loadProfileRegistry().profiles;
+}
+
+export function getActiveProfile() {
+  const reg = loadProfileRegistry();
+  if (!reg.activeId) return null;
+  return reg.profiles.find((p) => p.id === reg.activeId) || null;
+}
+
 /**
- * Opens the singleton IndexedDB connection and silently requests persistent storage once.
+ * Checks whether the default legacy single-user DB (`workhours_local_db`) already contains
+ * saved records, photos, or workerName so existing users migrate with ZERO data loss.
+ */
+export async function detectLegacySingleUserData() {
+  try {
+    await setActiveDbName(DB_NAME);
+    const db = await openAppDb();
+    const tx = db.transaction(['records', 'photos', 'meta'], 'readonly');
+    const donePromise = tx.done;
+    donePromise.catch(() => {});
+    const [records, photos, settingsEntry] = await Promise.all([
+      tx.objectStore('records').getAllKeys(),
+      tx.objectStore('photos').getAllKeys(),
+      tx.objectStore('meta').get('settings'),
+    ]);
+    await donePromise;
+    const workerName =
+      typeof settingsEntry?.value?.workerName === 'string'
+        ? settingsEntry.value.workerName.trim()
+        : '';
+    const hasData = (records?.length || 0) > 0 || (photos?.length || 0) > 0 || workerName.length > 0;
+    return { hasData, workerName };
+  } catch {
+    return { hasData: false, workerName: '' };
+  }
+}
+
+/**
+ * Creates a new isolated user profile (name only, no password).
+ * First profile binds to legacy DB_NAME (`workhours_local_db`); subsequent profiles get
+ * dedicated IndexedDB databases (`workhours_local_db__<id>`) with identical Schema v2.
+ */
+export async function createUserProfile(rawName, { activate = true, useLegacyDb = false } = {}) {
+  const name = typeof rawName === 'string' ? rawName.trim() : '';
+  if (!name) {
+    throw new RangeError('请输入使用人姓名');
+  }
+  const reg = loadProfileRegistry();
+  if (reg.profiles.some((p) => p.name === name)) {
+    throw new RangeError(`「${name}」已存在，请换个名字或直接切换`);
+  }
+
+  const hasLegacyHolder = reg.profiles.some((p) => p.dbName === DB_NAME);
+  const id = `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const dbName = useLegacyDb || !hasLegacyHolder ? DB_NAME : `${DB_NAME}__${id}`;
+  const profile = {
+    id,
+    name,
+    dbName,
+    createdAt: Date.now(),
+  };
+
+  const nextReg = {
+    activeId: activate ? profile.id : reg.activeId || profile.id,
+    profiles: [...reg.profiles, profile],
+  };
+  saveProfileRegistry(nextReg);
+
+  if (activate) {
+    await setActiveDbName(profile.dbName);
+  }
+  return profile;
+}
+
+/**
+ * Switches active profile and points IndexedDB storage to that person's isolated database.
+ */
+export async function switchUserProfile(profileId) {
+  const reg = loadProfileRegistry();
+  const target = reg.profiles.find((p) => p.id === profileId);
+  if (!target) {
+    throw new RangeError('未找到目标人员档案');
+  }
+  saveProfileRegistry({ ...reg, activeId: target.id });
+  await setActiveDbName(target.dbName);
+  return target;
+}
+
+/**
+ * Permanently deletes a person's profile and wipes ONLY their dedicated IndexedDB database.
+ */
+export async function deleteUserProfile(profileId) {
+  const reg = loadProfileRegistry();
+  const target = reg.profiles.find((p) => p.id === profileId);
+  if (!target) {
+    throw new RangeError('未找到目标人员档案');
+  }
+
+  const wasActive = reg.activeId === target.id;
+  if (wasActive || activeDbName === target.dbName) {
+    await closeAppDb();
+  }
+
+  try {
+    await deleteDB(target.dbName);
+  } catch {
+    // ignore deleteDB failures in non-browser test environments
+  }
+
+  const remaining = reg.profiles.filter((p) => p.id !== target.id);
+  const nextActive = wasActive ? remaining[0] || null : remaining.find((p) => p.id === reg.activeId) || remaining[0] || null;
+  saveProfileRegistry({
+    activeId: nextActive ? nextActive.id : null,
+    profiles: remaining,
+  });
+
+  if (nextActive) {
+    await setActiveDbName(nextActive.dbName);
+  } else {
+    activeDbName = DB_NAME;
+  }
+
+  return {
+    deleted: target,
+    activeProfile: nextActive,
+    needsSetup: remaining.length === 0,
+  };
+}
+
+/**
+ * Opens the singleton IndexedDB connection for the currently active user profile
+ * and silently requests persistent storage once.
  */
 export function openAppDb() {
   requestStoragePersistOnce();
   if (!dbPromise) {
-    dbPromise = openDB(DB_NAME, DB_VERSION, {
+    const targetDbName = activeDbName || DB_NAME;
+    dbPromise = openDB(targetDbName, DB_VERSION, {
       upgrade(db) {
         if (!db.objectStoreNames.contains('records')) {
           db.createObjectStore('records', { keyPath: 'workDate' });

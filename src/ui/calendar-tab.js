@@ -4,6 +4,7 @@ import {
   formatLocalTime,
   addDays,
   getIsoWeekday,
+  isWeekend,
   isValidDateString,
   isScheduledWorkday,
   parseTimeToMinutes,
@@ -1849,6 +1850,8 @@ export function renderCalendarTab(containerEl, store) {
   gridEl.className = 'cal-grid';
   gridEl.dataset.testid = 'calendar-grid';
 
+  const weekendWorkMode =
+    state.settings?.weekendWorkMode === 'normal' ? 'normal' : 'overtime';
   const dates = buildCalendarDates(year, month);
   for (const dateStr of dates) {
     const isCurrentMonth = dateStr.startsWith(monthPrefix);
@@ -1857,8 +1860,20 @@ export function renderCalendarTab(containerEl, store) {
     const dayNum = Number(dateStr.slice(8, 10));
 
     const record = recordsByDate[dateStr] || null;
-    const scheduledWorkday = isScheduledWorkday(dateStr, dayOverrides);
-    const display = getCalendarDayDisplay(record, { nowMs, scheduledWorkday });
+    const isWknd = isWeekend(dateStr);
+    const hasExplicitOverride =
+      Object.prototype.hasOwnProperty.call(dayOverrides, dateStr) &&
+      typeof dayOverrides[dateStr] === 'boolean';
+    const weekendNormalWorkday =
+      isWknd &&
+      ((hasExplicitOverride && dayOverrides[dateStr] === true) ||
+        (!hasExplicitOverride && weekendWorkMode === 'normal'));
+    const scheduledWorkday = isScheduledWorkday(dateStr, dayOverrides) || weekendNormalWorkday;
+    const display = getCalendarDayDisplay(record, {
+      nowMs,
+      scheduledWorkday,
+      weekendNormalWorkday,
+    });
     // Req 1: Show badge 「调」 (badge-slate, NOT red) for no_work / comp-off rest days
     const cellBadge = display.status === RECORD_STATUS.NO_WORK ? '调' : display.badge;
     const badgeClass = BADGE_CLASS_BY_COLOR[display.color] || '';

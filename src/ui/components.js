@@ -680,9 +680,74 @@ export function downloadTextFile(content, filename, mime = 'text/plain;charset=u
 }
 
 /**
- * Opens a full-size photo preview modal rendering an unobstructed `<img>` with
- * `data:image/jpeg;base64,...` (never `blob:` URLs), displaying actual W×H · KB specs
- * and platform-tailored WeChat / iOS / Android guidance so photos always send as image bubbles.
+ * Opens a compact modal dialog prompting for a short password / passcode (e.g. hidden settings entry).
+ * Returns entered string (trimmed) or null if cancelled.
+ */
+export function openPasswordPromptDialog({
+  title = '请输入密码',
+  message = '',
+  placeholder = '请输入密码',
+  confirmText = '确认',
+  cancelText = '取消',
+  inputTestId = 'hidden-entry-password-input',
+} = {}) {
+  return new Promise((resolve) => {
+    const backdrop = document.createElement('div');
+    backdrop.className = 'modal-backdrop';
+
+    const modal = document.createElement('div');
+    modal.className = 'modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.innerHTML = `
+      <h3>${escapeHtml(title)}</h3>
+      ${message ? `<p>${escapeHtml(message)}</p>` : ''}
+      <input type="password" inputmode="numeric" autocomplete="off" class="input" placeholder="${escapeHtml(placeholder)}" data-testid="${escapeHtml(inputTestId)}" />
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" data-action="cancel">${escapeHtml(cancelText)}</button>
+        <button type="button" class="btn btn-primary" data-action="confirm" data-testid="btn-password-confirm">${escapeHtml(confirmText)}</button>
+      </div>
+    `;
+
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+
+    const inputEl = modal.querySelector(`[data-testid="${inputTestId}"]`);
+
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKeyDown);
+      backdrop.remove();
+      resolve(val);
+    };
+
+    const submit = () => {
+      finish(String(inputEl?.value ?? '').trim());
+    };
+
+    const onKeyDown = (ev) => {
+      if (ev.key === 'Escape') finish(null);
+      if (ev.key === 'Enter') submit();
+    };
+    document.addEventListener('keydown', onKeyDown);
+
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop) finish(null);
+    });
+    modal.querySelector('[data-action="cancel"]').addEventListener('click', () => finish(null));
+    modal.querySelector('[data-action="confirm"]').addEventListener('click', submit);
+    window.setTimeout(() => inputEl?.focus?.(), 30);
+  });
+}
+
+/**
+ * Opens a full-viewport photo lightbox rendering an unobstructed `<img>` with
+ * `data:image/jpeg;base64,...` (natural aspect ratio, centered fit), supporting:
+ * - Pinch-to-zoom, double-tap / double-click zoom toggle, drag-to-pan, wheel zoom, and +/- buttons
+ * - Min scale = 1 (fit screen), Max scale >= 1:1 original pixel size (min 3x)
+ * - Repeatable 「发送给朋友 / 分享图片」 button with identical standard effect on every click
  */
 export function openPhotoViewer({
   url = null,
@@ -693,6 +758,7 @@ export function openPhotoViewer({
   byteSize = 0,
   title = '照片预览',
   subtitle = '',
+  highlightNotice = '',
   onDelete = null,
 } = {}) {
   let closed = false;
@@ -705,104 +771,292 @@ export function openPhotoViewer({
   const nativeSaverAvailable = hasNativePhotoSaver();
   const guidance = getPhotoShareUiGuidance();
 
-  const backdrop = document.createElement('div');
-  backdrop.className = 'modal-backdrop';
+  // Zoom & pan state (scale=1 fits screen cleanly; maxScale >= original natural pixels)
+  let scale = 1;
+  let tx = 0;
+  let ty = 0;
+  let naturalW = width || 0;
+  let naturalH = height || 0;
+  let imgEl = null;
 
-  const modal = document.createElement('div');
-  modal.className = 'modal';
-  modal.dataset.testid = 'photo-viewer-modal';
-  modal.setAttribute('role', 'dialog');
-  modal.setAttribute('aria-modal', 'true');
+  const backdrop = document.createElement('div');
+  backdrop.className = 'photo-lightbox-backdrop';
+  backdrop.dataset.testid = 'photo-viewer-modal';
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
 
   const initialBytes = byteSize || currentBlob?.size || 0;
   const initialSpecParts = [];
   if (width > 0 && height > 0) initialSpecParts.push(`${width}×${height}`);
   if (initialBytes > 0) initialSpecParts.push(formatBytes(initialBytes));
 
-  const stageHtml = `
-    <div class="photo-viewer-stage" data-role="photo-viewer-stage">
+  const topHintText = highlightNotice || guidance.highlightHint;
+
+  backdrop.innerHTML = `
+    <div class="photo-lightbox-top">
+      <div class="photo-lightbox-title-wrap">
+        <strong class="photo-lightbox-title">${escapeHtml(title)}</strong>
+        ${subtitle ? `<span class="photo-lightbox-subtitle">${escapeHtml(subtitle)}</span>` : ''}
+      </div>
+      <div class="photo-lightbox-zoom-controls">
+        ${
+          hasPhotoSource
+            ? `
+              <button type="button" class="photo-lightbox-tool-btn" data-action="zoom-out" data-testid="photo-viewer-zoom-out" aria-label="缩小">－</button>
+              <button type="button" class="photo-lightbox-tool-btn photo-lightbox-zoom-label" data-action="zoom-reset" data-testid="photo-viewer-zoom-reset" aria-label="重置缩放">100%</button>
+              <button type="button" class="photo-lightbox-tool-btn" data-action="zoom-in" data-testid="photo-viewer-zoom-in" aria-label="放大">＋</button>
+            `
+            : ''
+        }
+        <button type="button" class="photo-lightbox-tool-btn" data-action="close" data-testid="photo-viewer-close-btn" aria-label="关闭">关闭</button>
+      </div>
+    </div>
+    <div class="photo-lightbox-stage" data-role="photo-viewer-stage" data-testid="photo-viewer-stage">
       ${
         hasPhotoSource
-          ? '<div class="photo-placeholder">正在加载高清图片…</div>'
-          : '<div class="photo-placeholder">照片文件已清理或不可用</div>'
+          ? '<div class="photo-placeholder photo-lightbox-placeholder">正在加载高清图片…</div>'
+          : '<div class="photo-placeholder photo-lightbox-placeholder">照片文件已清理或不可用</div>'
       }
     </div>
-    ${
-      hasPhotoSource
-        ? `<div class="photo-spec-meta" data-role="photo-viewer-spec" data-testid="photo-viewer-spec"${initialSpecParts.length ? '' : ' hidden style="display:none;"'}>${escapeHtml(initialSpecParts.join(' · '))}</div>`
-        : ''
-    }
-  `;
-
-  const headerHtml = `
-    <h3>${escapeHtml(title)}</h3>
-    ${subtitle ? `<p>${escapeHtml(subtitle)}</p>` : ''}
-  `;
-
-  const guidanceHtml = hasPhotoSource
-    ? `
-      <div class="photo-share-highlight" data-testid="photo-viewer-longpress-hint">${escapeHtml(guidance.highlightHint)}</div>
+    <div class="photo-lightbox-bottom">
       ${
-        guidance.warningHint
-          ? `<div class="photo-share-warning" data-testid="photo-viewer-share-warning">${escapeHtml(guidance.warningHint)}</div>`
-          : ''
+        hasPhotoSource
+          ? `
+            <div class="photo-lightbox-meta-row">
+              <span class="photo-spec-meta photo-lightbox-spec" data-role="photo-viewer-spec" data-testid="photo-viewer-spec"${initialSpecParts.length ? '' : ' hidden style="display:none;"'}>${escapeHtml(initialSpecParts.join(' · '))}</span>
+              <span class="photo-lightbox-gesture-tip">双击或双指缩放 · 拖动查看</span>
+            </div>
+            <div class="photo-lightbox-hint" data-testid="photo-viewer-longpress-hint">${escapeHtml(topHintText)}</div>
+            <div class="photo-lightbox-actions">
+              <button type="button" class="btn btn-primary btn-sm" data-action="share" data-testid="photo-viewer-share-btn">${escapeHtml(guidance.shareButtonLabel || '发送给朋友 / 分享图片')}</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(nativeSaverAvailable ? '保存到系统相册' : (guidance.downloadButtonLabel || '保存图片'))}</button>
+              ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除</button>' : ''}
+            </div>
+          `
+          : `
+            <div class="photo-lightbox-actions">
+              ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除照片</button>' : ''}
+              <button type="button" class="btn btn-secondary btn-sm" data-action="close-bottom">关闭</button>
+            </div>
+          `
       }
-    `
-    : '';
+    </div>
+  `;
 
-  const mediaButtons = [];
-  if (hasPhotoSource) {
-    mediaButtons.push(
-      `<button type="button" class="btn btn-primary btn-block" data-action="share" data-testid="photo-viewer-share-btn">${escapeHtml(guidance.shareButtonLabel || '发送给朋友 / 分享图片')}</button>`,
-    );
-  }
-  if (hasPhotoSource && (nativeSaverAvailable || guidance.showDownloadButton)) {
-    const dlClass = nativeSaverAvailable
-      ? 'btn-secondary'
-      : guidance.downloadButtonVariant === 'ghost'
-        ? 'btn-ghost'
-        : 'btn-secondary';
-    const dlLabel = nativeSaverAvailable
-      ? '保存到系统相册'
-      : guidance.downloadButtonLabel || '保存图片';
-    mediaButtons.push(
-      `<button type="button" class="btn ${dlClass} btn-block" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(dlLabel)}</button>`,
-    );
-  }
-
-  const mediaActionsHtml =
-    mediaButtons.length > 0
-      ? `<div class="photo-viewer-media-actions" data-role="photo-viewer-media-actions">${mediaButtons.join('')}</div>`
-      : '';
-
-  modal.innerHTML = guidance.imageFirst
-    ? `
-      ${stageHtml}
-      ${guidanceHtml}
-      ${headerHtml}
-      ${mediaActionsHtml}
-      <div class="modal-actions">
-        ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除照片</button>' : ''}
-        <button type="button" class="btn btn-secondary btn-sm" data-action="close">关闭</button>
-      </div>
-    `
-    : `
-      ${headerHtml}
-      ${stageHtml}
-      ${guidanceHtml}
-      ${mediaActionsHtml}
-      <div class="modal-actions">
-        ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除照片</button>' : ''}
-        <button type="button" class="btn btn-secondary btn-sm" data-action="close">关闭</button>
-      </div>
-    `;
-
-  backdrop.appendChild(modal);
   document.body.appendChild(backdrop);
 
-  const stageEl = modal.querySelector('[data-role="photo-viewer-stage"]');
-  const specEl = modal.querySelector('[data-role="photo-viewer-spec"]');
-  const hintEl = modal.querySelector('[data-testid="photo-viewer-longpress-hint"]');
+  const stageEl = backdrop.querySelector('[data-role="photo-viewer-stage"]');
+  const specEl = backdrop.querySelector('[data-role="photo-viewer-spec"]');
+  const hintEl = backdrop.querySelector('[data-testid="photo-viewer-longpress-hint"]');
+  const zoomResetBtn = backdrop.querySelector('[data-action="zoom-reset"]');
+  const zoomInBtn = backdrop.querySelector('[data-action="zoom-in"]');
+  const zoomOutBtn = backdrop.querySelector('[data-action="zoom-out"]');
+
+  const getMaxScale = () => {
+    if (!imgEl || !stageEl) return 4;
+    const baseW = imgEl.offsetWidth || stageEl.clientWidth || 1;
+    const baseH = imgEl.offsetHeight || stageEl.clientHeight || 1;
+    const ratioW = naturalW > 0 ? naturalW / baseW : 1;
+    const ratioH = naturalH > 0 ? naturalH / baseH : 1;
+    return Math.max(3, Math.ceil(Math.max(ratioW, ratioH) * 10) / 10);
+  };
+
+  const clampPan = () => {
+    if (!imgEl || !stageEl || scale <= 1.001) {
+      tx = 0;
+      ty = 0;
+      return;
+    }
+    const baseW = imgEl.offsetWidth || stageEl.clientWidth || 1;
+    const baseH = imgEl.offsetHeight || stageEl.clientHeight || 1;
+    const stageW = stageEl.clientWidth || 1;
+    const stageH = stageEl.clientHeight || 1;
+    const maxTx = Math.max(0, (baseW * scale - stageW) / 2);
+    const maxTy = Math.max(0, (baseH * scale - stageH) / 2);
+    tx = Math.max(-maxTx, Math.min(maxTx, tx));
+    ty = Math.max(-maxTy, Math.min(maxTy, ty));
+  };
+
+  const applyTransform = () => {
+    if (!imgEl) return;
+    const maxS = getMaxScale();
+    scale = Math.max(1, Math.min(maxS, scale));
+    clampPan();
+    imgEl.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
+    imgEl.dataset.zoomScale = scale.toFixed(2);
+    if (stageEl) {
+      stageEl.classList.toggle('photo-lightbox-zoomed', scale > 1.01);
+    }
+    if (zoomResetBtn) {
+      zoomResetBtn.textContent = `${Math.round(scale * 100)}%`;
+    }
+  };
+
+  const setZoomTo = (nextScale, focalClientX = null, focalClientY = null) => {
+    if (!imgEl || !stageEl) return;
+    const prevScale = scale;
+    const maxS = getMaxScale();
+    const clampedNext = Math.max(1, Math.min(maxS, nextScale));
+    if (focalClientX !== null && focalClientY !== null && clampedNext > 1 && prevScale > 0) {
+      const rect = stageEl.getBoundingClientRect();
+      const offsetX = focalClientX - (rect.left + rect.width / 2);
+      const offsetY = focalClientY - (rect.top + rect.height / 2);
+      const ratio = clampedNext / prevScale;
+      tx = offsetX - (offsetX - tx) * ratio;
+      ty = offsetY - (offsetY - ty) * ratio;
+    }
+    scale = clampedNext;
+    if (scale <= 1.01) {
+      scale = 1;
+      tx = 0;
+      ty = 0;
+    }
+    applyTransform();
+  };
+
+  const toggleDoubleZoom = (clientX = null, clientY = null) => {
+    if (scale > 1.05) {
+      setZoomTo(1);
+    } else {
+      const maxS = getMaxScale();
+      const target = Math.min(maxS, Math.max(2, maxS >= 2.5 ? 2.5 : maxS));
+      setZoomTo(target, clientX, clientY);
+    }
+  };
+
+  // Touch pinch-to-zoom, drag-to-pan, and double-tap zoom
+  let pinchStartDist = 0;
+  let pinchStartScale = 1;
+  let dragActive = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragOriginTx = 0;
+  let dragOriginTy = 0;
+  let lastTapAt = 0;
+  let lastTapX = 0;
+  let lastTapY = 0;
+
+  if (stageEl) {
+    stageEl.addEventListener(
+      'touchstart',
+      (ev) => {
+        if (!imgEl) return;
+        if (ev.touches.length === 2) {
+          ev.preventDefault();
+          dragActive = false;
+          const dx = ev.touches[0].clientX - ev.touches[1].clientX;
+          const dy = ev.touches[0].clientY - ev.touches[1].clientY;
+          pinchStartDist = Math.hypot(dx, dy) || 1;
+          pinchStartScale = scale;
+        } else if (ev.touches.length === 1) {
+          const touch = ev.touches[0];
+          const now = Date.now();
+          if (
+            now - lastTapAt < 300 &&
+            Math.hypot(touch.clientX - lastTapX, touch.clientY - lastTapY) < 36
+          ) {
+            ev.preventDefault();
+            lastTapAt = 0;
+            toggleDoubleZoom(touch.clientX, touch.clientY);
+            return;
+          }
+          lastTapAt = now;
+          lastTapX = touch.clientX;
+          lastTapY = touch.clientY;
+
+          if (scale > 1.01) {
+            dragActive = true;
+            dragStartX = touch.clientX;
+            dragStartY = touch.clientY;
+            dragOriginTx = tx;
+            dragOriginTy = ty;
+          }
+        }
+      },
+      { passive: false },
+    );
+
+    stageEl.addEventListener(
+      'touchmove',
+      (ev) => {
+        if (!imgEl) return;
+        if (ev.touches.length === 2 && pinchStartDist > 0) {
+          ev.preventDefault();
+          const dx = ev.touches[0].clientX - ev.touches[1].clientX;
+          const dy = ev.touches[0].clientY - ev.touches[1].clientY;
+          const dist = Math.hypot(dx, dy);
+          const midX = (ev.touches[0].clientX + ev.touches[1].clientX) / 2;
+          const midY = (ev.touches[0].clientY + ev.touches[1].clientY) / 2;
+          setZoomTo(pinchStartScale * (dist / pinchStartDist), midX, midY);
+        } else if (ev.touches.length === 1 && dragActive && scale > 1.01) {
+          ev.preventDefault();
+          tx = dragOriginTx + (ev.touches[0].clientX - dragStartX);
+          ty = dragOriginTy + (ev.touches[0].clientY - dragStartY);
+          applyTransform();
+        }
+      },
+      { passive: false },
+    );
+
+    stageEl.addEventListener('touchend', (ev) => {
+      if (ev.touches.length < 2) {
+        pinchStartDist = 0;
+      }
+      if (ev.touches.length === 0) {
+        dragActive = false;
+      }
+    });
+
+    // Desktop mouse double-click, drag-pan & wheel zoom
+    stageEl.addEventListener('dblclick', (ev) => {
+      if (!imgEl) return;
+      ev.preventDefault();
+      toggleDoubleZoom(ev.clientX, ev.clientY);
+    });
+
+    stageEl.addEventListener('mousedown', (ev) => {
+      if (!imgEl || scale <= 1.01 || ev.button !== 0) return;
+      ev.preventDefault();
+      dragActive = true;
+      dragStartX = ev.clientX;
+      dragStartY = ev.clientY;
+      dragOriginTx = tx;
+      dragOriginTy = ty;
+    });
+
+    stageEl.addEventListener(
+      'wheel',
+      (ev) => {
+        if (!imgEl) return;
+        ev.preventDefault();
+        const factor = ev.deltaY < 0 ? 1.25 : 0.8;
+        setZoomTo(scale * factor, ev.clientX, ev.clientY);
+      },
+      { passive: false },
+    );
+  }
+
+  const onWindowMouseMove = (ev) => {
+    if (!dragActive || !imgEl || scale <= 1.01) return;
+    tx = dragOriginTx + (ev.clientX - dragStartX);
+    ty = dragOriginTy + (ev.clientY - dragStartY);
+    applyTransform();
+  };
+  const onWindowMouseUp = () => {
+    dragActive = false;
+  };
+  window.addEventListener('mousemove', onWindowMouseMove);
+  window.addEventListener('mouseup', onWindowMouseUp);
+
+  if (zoomInBtn) {
+    zoomInBtn.addEventListener('click', () => setZoomTo(scale * 1.5));
+  }
+  if (zoomOutBtn) {
+    zoomOutBtn.addEventListener('click', () => setZoomTo(scale / 1.5));
+  }
+  if (zoomResetBtn) {
+    zoomResetBtn.addEventListener('click', () => setZoomTo(1));
+  }
 
   const updateSpecMeta = (w, h, bytes) => {
     if (closed || !specEl) return;
@@ -818,20 +1072,24 @@ export function openPhotoViewer({
   const renderDataUrlImage = (dataUrl) => {
     if (closed || !stageEl) return;
     if (!dataUrl) {
-      stageEl.innerHTML = '<div class="photo-placeholder">照片文件已清理或不可用</div>';
+      stageEl.innerHTML = '<div class="photo-placeholder photo-lightbox-placeholder">照片文件已清理或不可用</div>';
       return;
     }
     const img = document.createElement('img');
     img.alt = title;
-    img.className = 'photo-preview photo-viewer-img';
+    img.className = 'photo-lightbox-img';
     img.dataset.testid = 'photo-viewer-img';
+    img.dataset.zoomScale = '1.00';
+    img.draggable = false;
     img.onload = () => {
-      const natW = img.naturalWidth || width;
-      const natH = img.naturalHeight || height;
+      naturalW = img.naturalWidth || width;
+      naturalH = img.naturalHeight || height;
       const sz = currentBlob?.size || byteSize || 0;
-      updateSpecMeta(natW, natH, sz);
+      updateSpecMeta(naturalW, naturalH, sz);
+      applyTransform();
     };
     img.src = dataUrl;
+    imgEl = img;
     stageEl.innerHTML = '';
     stageEl.appendChild(img);
   };
@@ -862,7 +1120,7 @@ export function openPhotoViewer({
           .then((fetchedBlob) => {
             if (!closed && fetchedBlob) {
               cacheShareFile(fetchedBlob);
-              updateSpecMeta(width, height, fetchedBlob.size);
+              updateSpecMeta(naturalW, naturalH, fetchedBlob.size);
             }
           })
           .catch(() => {});
@@ -888,6 +1146,13 @@ export function openPhotoViewer({
   const close = () => {
     if (closed) return;
     closed = true;
+    window.removeEventListener('mousemove', onWindowMouseMove);
+    window.removeEventListener('mouseup', onWindowMouseUp);
+    document.removeEventListener('keydown', onKeyDown);
+    if (imgEl) {
+      imgEl.src = '';
+      imgEl = null;
+    }
     if (stageEl) {
       stageEl.querySelectorAll('img').forEach((img) => {
         img.src = '';
@@ -895,7 +1160,6 @@ export function openPhotoViewer({
     }
     preparedJpegFile = null;
     currentBlob = null;
-    document.removeEventListener('keydown', onKeyDown);
     backdrop.remove();
   };
 
@@ -906,14 +1170,10 @@ export function openPhotoViewer({
   };
   document.addEventListener('keydown', onKeyDown);
 
-  backdrop.addEventListener('click', (ev) => {
-    if (ev.target === backdrop) {
-      close();
-    }
-  });
-  modal.querySelector('[data-action="close"]').addEventListener('click', close);
+  backdrop.querySelector('[data-action="close"]')?.addEventListener('click', close);
+  backdrop.querySelector('[data-action="close-bottom"]')?.addEventListener('click', close);
 
-  const shareBtn = modal.querySelector('[data-action="share"]');
+  const shareBtn = backdrop.querySelector('[data-action="share"]');
   if (shareBtn) {
     shareBtn.addEventListener('click', async () => {
       if (sending || closed) return;
@@ -925,18 +1185,18 @@ export function openPhotoViewer({
           filename: shareFilename,
         });
         if (closed) return;
+        if (res.showLightbox && stageEl) {
+          setZoomTo(1);
+          stageEl.classList.remove('photo-viewer-stage-highlight');
+          void stageEl.offsetWidth;
+          stageEl.classList.add('photo-viewer-stage-highlight');
+          if (hintEl && res.message) {
+            hintEl.textContent = res.message;
+          }
+        }
         if (res.ok) {
           showToast(res.message, 'success', 3600);
         } else if (!res.cancelled) {
-          if (res.reason === 'fallback_longpress' && stageEl) {
-            stageEl.classList.remove('photo-viewer-stage-highlight');
-            void stageEl.offsetWidth;
-            stageEl.classList.add('photo-viewer-stage-highlight');
-            stageEl.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
-            if (hintEl) {
-              hintEl.textContent = res.message;
-            }
-          }
           showToast(res.message, 'info', 4200);
         }
       } finally {
@@ -945,7 +1205,7 @@ export function openPhotoViewer({
     });
   }
 
-  const downloadBtn = modal.querySelector('[data-action="download"]');
+  const downloadBtn = backdrop.querySelector('[data-action="download"]');
   if (downloadBtn) {
     downloadBtn.addEventListener('click', async () => {
       if (saving || closed) return;
@@ -961,7 +1221,7 @@ export function openPhotoViewer({
     });
   }
 
-  const delBtn = modal.querySelector('[data-action="delete"]');
+  const delBtn = backdrop.querySelector('[data-action="delete"]');
   if (delBtn && typeof onDelete === 'function') {
     delBtn.addEventListener('click', async () => {
       const ok = await openConfirmDialog({

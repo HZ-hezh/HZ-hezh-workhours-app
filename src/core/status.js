@@ -734,9 +734,21 @@ export function summarizeWorkRecords(records, nowMs = Date.now()) {
  * according to priority: missing (red/缺) > complete (yellow/加 or green/班) > no_work (slate/空) > active (green/班, 0 min).
  */
 export function getCalendarDayDisplay(record, options = {}) {
-  const { nowMs = Date.now(), scheduledWorkday = true } = options ?? {};
+  const {
+    nowMs = Date.now(),
+    scheduledWorkday = true,
+    weekendNormalWorkday = false,
+  } = options ?? {};
 
   if (record === null || record === undefined) {
+    if (weekendNormalWorkday) {
+      return {
+        status: null,
+        badge: '班',
+        color: 'green',
+        minutes: 0,
+      };
+    }
     return {
       status: null,
       badge: scheduledWorkday ? '' : '休',

@@ -2449,5 +2449,40 @@ describe('25. Chinese duration formatting and batch custom lunch deduction', () 
   });
 });
 
+describe('26. Calendar weekend normal workday badge (班 vs 休) without affecting 缺/加/调', () => {
+  it('shows 班 for empty weekend when weekendNormalWorkday is true, keeps 休 for rest weekends, and preserves 缺/加/调', () => {
+    const nowMs = buildLocalMinuteTimestamp('2026-05-16', '10:00');
+    assert.deepEqual(
+      getCalendarDayDisplay(null, { nowMs, scheduledWorkday: true, weekendNormalWorkday: true }),
+      { status: null, badge: '班', color: 'green', minutes: 0 },
+    );
+    assert.deepEqual(
+      getCalendarDayDisplay(null, { nowMs, scheduledWorkday: false, weekendNormalWorkday: false }),
+      { status: null, badge: '休', color: 'rest', minutes: 0 },
+    );
+    assert.deepEqual(
+      getCalendarDayDisplay(null, { nowMs, scheduledWorkday: true, weekendNormalWorkday: false }),
+      { status: null, badge: '', color: 'none', minutes: 0 },
+    );
+    // Existing records keep 缺 / 加 unchanged even when weekendNormalWorkday is true
+    const otRec = makeRecord({ workDate: '2026-05-16', clockIn: '08:00', clockOut: '19:00' });
+    assert.equal(
+      getCalendarDayDisplay(otRec, { nowMs, scheduledWorkday: true, weekendNormalWorkday: true }).badge,
+      '加',
+    );
+    const missingRec = makeRecord({
+      workDate: '2026-05-16',
+      clockIn: '08:00',
+      clockOut: null,
+      clockOutAt: null,
+      manualMissing: true,
+    });
+    assert.equal(
+      getCalendarDayDisplay(missingRec, { nowMs, scheduledWorkday: true, weekendNormalWorkday: true }).badge,
+      '缺',
+    );
+  });
+});
+
 
 

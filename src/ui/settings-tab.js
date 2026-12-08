@@ -10,7 +10,10 @@ import {
   createRuleSnapshot,
 } from '../core/calc.js';
 import { CSV_PRECISION_NOTE } from '../core/export.js';
-import { getStorageQuotaEstimate } from '../core/storage.js';
+import {
+  getStorageQuotaEstimate,
+  getActiveProfile,
+} from '../core/storage.js';
 import { requestBrowserPosition, DEFAULT_GEOFENCE_RADIUS } from '../core/location.js';
 import {
   escapeHtml,
@@ -18,6 +21,7 @@ import {
   setVisible,
   openConfirmDialog,
   openChoiceDialog,
+  openPasswordPromptDialog,
   renderLunchPresetBar,
   downloadTextFile,
   formatBytes,
@@ -113,9 +117,12 @@ const settingsUiState = {
   lastTodayMonth: '',
   cleanupMonths: 3,
   lastRestoreError: '',
+  watermarkTimeSwitchUnlocked: false,
 };
 
 let settingsClockTimerId = null;
+let versionTapCount = 0;
+let versionLastTapMs = 0;
 
 function getLiveNowMs(store) {
   return typeof store?.getNowMs === 'function' ? store.getNowMs() : Date.now();
@@ -163,9 +170,9 @@ export function formatRestoreErrorsChinese(errors) {
 }
 
 /**
- * Renders the Settings Tab (设置): app clock calibration, global defaults,
- * day overrides, locations, ICS reminders, CSV export, JSON backup/restore,
- * monthly photo cleanup, storage quota check, and privacy notice.
+ * Renders the Settings Tab (设置): active user profile switcher, global defaults,
+ * day overrides, locations, CSV export, JSON backup/restore, monthly photo cleanup,
+ * storage quota check, privacy notice, and build version (3-tap hidden entry).
  */
 export function renderSettingsTab(containerEl, store) {
   if (settingsClockTimerId !== null) {
@@ -195,8 +202,31 @@ export function renderSettingsTab(containerEl, store) {
 
   containerEl.innerHTML = '';
 
-  // Note: App Clock Calibration frontend UI is intentionally hidden while keeping
-  // underlying store/storage clockOffsetMs & allowClockTimeEdit logic intact.
+  // =========================================================================
+  // 0. Active Person Profile Card (多人使用数据隔离)
+  // =========================================================================
+  const activeProfile = getActiveProfile();
+  if (activeProfile) {
+    const profileSec = document.createElement('section');
+    profileSec.className = 'settings-section';
+    profileSec.innerHTML = `<h2>当前使用人</h2>`;
+    const profileCard = document.createElement('div');
+    profileCard.className = 'settings-card';
+    profileCard.innerHTML = `
+      <div class="settings-row">
+        <div>
+          <strong style="font-size:15px;" data-testid="settings-active-profile-name">${escapeHtml(activeProfile.name)}</strong>
+          <div class="settings-hint">每人独立保存打卡记录、照片与设置，切换后互不干扰。</div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-testid="btn-settings-switch-profile">切换 / 管理</button>
+      </div>
+    `;
+    profileCard.querySelector('[data-testid="btn-settings-switch-profile"]').addEventListener('click', () => {
+      window.__openProfileSwitcher?.();
+    });
+    profileSec.appendChild(profileCard);
+    containerEl.appendChild(profileSec);
+  }
 
   // =========================================================================
   // 1. Global Defaults (全局默认设置 & 上下班工时取整规则)
@@ -942,7 +972,51 @@ export function renderSettingsTab(containerEl, store) {
   containerEl.appendChild(privacySec);
 
   // =========================================================================
-  // 8. Build Version Indicator (helps verify PWA Service Worker cache freshness)
+  // 7. Hidden Camera Watermark Time Switch (unlocked by 3-tap version + password 000)
+  // =========================================================================
+  if (settingsUiState.watermarkTimeSwitchUnlocked) {
+    const hiddenSec = document.createElement('section');
+    hiddenSec.className = 'settings-section';
+    hiddenSec.dataset.testid = 'hidden-watermark-time-section';
+    hiddenSec.innerHTML = `<h2>高级设置</h2>`;
+
+    const hiddenCard = document.createElement('div');
+    hiddenCard.className = 'settings-card';
+    const allowWmEdit = Boolean(settings.allowClockTimeEdit);
+    hiddenCard.innerHTML = `
+      <div class="settings-row">
+        <label for="set-allow-camera-wm-time" style="font-size:14px;font-weight:600;">允许在相机里修改水印时间</label>
+        <input id="set-allow-camera-wm-time" type="checkbox" style="width:20px;height:20px;" data-testid="toggle-allow-camera-watermark-time"${allowWmEdit ? ' checked' : ''} />
+      </div>
+      <div class="settings-hint">打开后，在实时相机页可直接修改本次拍照的水印时间，水印立即同步更新；不影响工时计算和已保存打卡记录的时间。</div>
+    `;
+    const wmToggle = hiddenCard.querySelector('#set-allow-camera-wm-time');
+    wmToggle.addEventListener('change', async () => {
+      if (store.getState().saving) {
+        wmToggle.checked = !wmToggle.checked;
+        return;
+      }
+      const nextVal = wmToggle.checked;
+      try {
+        await store.updateSettings({ allowClockTimeEdit: nextVal });
+        showToast(
+          nextVal
+            ? '已开启：可在实时相机里修改水印时间'
+            : '已关闭：实时相机水印锁定实时时间',
+          'success',
+        );
+      } catch {
+        wmToggle.checked = !nextVal;
+        showToast('保存开关失败，请稍后重试', 'error');
+      }
+    });
+
+    hiddenSec.appendChild(hiddenCard);
+    containerEl.appendChild(hiddenSec);
+  }
+
+  // =========================================================================
+  // 8. Build Version Indicator (3-tap -> password 000 unlocks hidden switch)
   // =========================================================================
   const buildVersion =
     typeof __APP_BUILD_VERSION__ === 'string' && __APP_BUILD_VERSION__.trim()
@@ -952,5 +1026,40 @@ export function renderSettingsTab(containerEl, store) {
   versionFooter.className = 'app-version-footer';
   versionFooter.dataset.testid = 'app-build-version';
   versionFooter.textContent = `当前版本：${buildVersion}`;
+  versionFooter.style.cursor = 'pointer';
+  versionFooter.addEventListener('click', async () => {
+    const now = Date.now();
+    if (now - versionLastTapMs > 2500) {
+      versionTapCount = 0;
+    }
+    versionLastTapMs = now;
+    versionTapCount += 1;
+    if (versionTapCount < 3) {
+      return;
+    }
+    versionTapCount = 0;
+    if (settingsUiState.watermarkTimeSwitchUnlocked) {
+      return;
+    }
+    const pwd = await openPasswordPromptDialog({
+      title: '隐藏入口验证',
+      message: '请输入密码以显示相机水印时间开关',
+      placeholder: '请输入密码',
+      confirmText: '确认',
+      inputTestId: 'hidden-entry-password-input',
+    });
+    if (pwd === null) {
+      return;
+    }
+    if (pwd === '000') {
+      settingsUiState.watermarkTimeSwitchUnlocked = true;
+      renderSettingsTab(containerEl, store);
+      const unlockedEl = containerEl.querySelector('[data-testid="hidden-watermark-time-section"]');
+      unlockedEl?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+      showToast('已显示「允许在相机里修改水印时间」开关', 'success', 2800);
+    } else {
+      showToast('密码不对', 'error', 2600);
+    }
+  });
   containerEl.appendChild(versionFooter);
 }
