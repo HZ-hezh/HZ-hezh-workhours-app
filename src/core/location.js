@@ -767,3 +767,30 @@ export async function resolveLiveLocationWithAddress({
   };
 }
 
+/**
+ * Formats valid WGS-84 coordinates into a compact user-facing GPS label.
+ */
+export function formatCoordsLabel(coords) {
+  if (!isValidCoords(coords)) return '';
+  return `GPS ${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}`;
+}
+
+/**
+ * Maps reverse-geocode failure reasons to plain Chinese status text.
+ */
+export function describeGeocodeFailure(reason) {
+  switch (reason) {
+    case 'offline':
+      return '当前离线，已记录坐标，联网后可解析地址';
+    case 'timeout':
+      return '网络较慢，地址解析超时，已记录坐标';
+    case 'http':
+    case 'empty':
+      return '地址服务暂不可用，已记录坐标，可手动填写';
+    case 'aborted':
+      return '已取消地址解析';
+    default:
+      return '地址解析失败，已记录坐标，可手动填写';
+  }
+}
+

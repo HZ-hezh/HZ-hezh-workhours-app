@@ -29,12 +29,11 @@ import {
 } from '../core/status.js';
 import {
   exportRecordsToCsv,
-  computeScheduledReminders,
-  exportRemindersToIcs,
 } from '../core/export.js';
 import {
   DEFAULT_SETTINGS,
   loadAllState,
+  recordLastBackupAt,
   getPhotoBlobUrl,
   saveShiftTransaction,
   attachPhotoToSegmentSlotTransaction,
@@ -163,6 +162,7 @@ export function createAppStore() {
     },
     dayOverrides: {},
     dayNotes: {},
+    lastBackupAt: null,
     ...initialDerived,
     hasPendingDraft: false,
     activeDraftKeys: [],
@@ -233,6 +233,7 @@ export function createAppStore() {
       settings: loaded.settings,
       dayOverrides: loaded.dayOverrides,
       dayNotes: loaded.dayNotes || {},
+      lastBackupAt: loaded.lastBackupAt ?? null,
       ...derived,
     });
   }
@@ -1375,31 +1376,16 @@ export function createAppStore() {
     return { csv, filename, count: filtered.length };
   }
 
-  function exportIcs(options = {}) {
-    const effectiveNow = Number.isSafeInteger(options.nowMs) ? options.nowMs : getNowMs();
-    const days = options.days ?? 14;
-    const reminderOptions = {
-      nowMs: effectiveNow,
-      days,
-      clockInTime: options.clockInTime ?? state.settings.defaultClockIn,
-      clockOutTime: options.clockOutTime ?? state.settings.defaultClockOut,
-      remindBeforeMinutes: options.remindBeforeMinutes ?? state.settings.remindBeforeMinutes,
-      dayOverrides: options.dayOverrides ?? state.dayOverrides,
-    };
-    const scheduled = computeScheduledReminders(reminderOptions);
-    const ics = exportRemindersToIcs(reminderOptions);
-    const filename = `打卡提醒_未来${days}天_${formatLocalDate(new Date(effectiveNow))}.ics`;
-    return {
-      ics,
-      filename,
-      lastScheduledDate: scheduled.lastScheduledDate,
-      count: scheduled.events.length,
-    };
-  }
-
   async function exportBackupJson() {
     const json = await exportBackupJsonString();
-    const filename = `打卡记工时_记录备份_${formatLocalDate(new Date(getNowMs()))}.json`;
+    const nowMs = getNowMs();
+    try {
+      await recordLastBackupAt(nowMs);
+      setState({ lastBackupAt: nowMs });
+    } catch {
+      // Non-fatal: still return the exported JSON string
+    }
+    const filename = `打卡记工时_记录备份_${formatLocalDate(new Date(nowMs))}.json`;
     return { json, filename };
   }
 
@@ -1461,7 +1447,6 @@ export function createAppStore() {
     saveLocations,
     cleanupOldPhotos,
     exportCsv,
-    exportIcs,
     exportBackupJson,
     restoreBackupJson,
     RECORD_STATUS,

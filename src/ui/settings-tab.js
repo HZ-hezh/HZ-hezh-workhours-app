@@ -84,6 +84,12 @@ export function hasGlobalWorkRuleChanged(
   }
   if (prevRule.standardWorkStart !== nextSnap.standardWorkStart) return true;
   if (prevRule.standardWorkEnd !== nextSnap.standardWorkEnd) return true;
+  if (Boolean(prevRule.clampEarlyClockIn) !== Boolean(nextSnap.clampEarlyClockIn)) {
+    return true;
+  }
+  if ((prevRule.clockOutRounding || 'none') !== (nextSnap.clockOutRounding || 'none')) {
+    return true;
+  }
   if (
     JSON.stringify(prevRule.customOvertimeWindows || []) !==
     JSON.stringify(nextSnap.customOvertimeWindows || [])
@@ -187,151 +193,21 @@ export function renderSettingsTab(containerEl, store) {
   }
   settingsUiState.lastTodayMonth = currentAppMonth;
 
-  const isCustomTime =
-    Number.isSafeInteger(settings.clockOffsetMs) && settings.clockOffsetMs !== 0;
-  const isCalibrationEnabled = Boolean(settings.allowClockTimeEdit) || isCustomTime;
-
   containerEl.innerHTML = '';
 
-  // =========================================================================
-  // 1. App Clock Calibration (Req 5: 应用时间校准（修改当前时间）单选开启/关闭并联动实时相机)
-  // =========================================================================
-  const clockSec = document.createElement('section');
-  clockSec.className = 'settings-section';
-  clockSec.innerHTML = `<h2>应用时间校准（修改当前时间）</h2>`;
-
-  const clockCard = document.createElement('div');
-  clockCard.className = 'settings-card';
-  clockCard.innerHTML = `
-    <div class="settings-row">
-      <div class="live-clock-display" data-testid="settings-live-clock">当前应用时间：${escapeHtml(formatLocalDate(initialNowDate))} ${escapeHtml(formatLocalTimeWithSeconds(initialNowDate))}</div>
-      <span class="tag ${isCalibrationEnabled ? (isCustomTime ? 'tag-manual' : 'tag-last') : 'tag-gps'}" data-testid="settings-clock-status">${isCalibrationEnabled ? (isCustomTime ? '已开启 · 手动校准' : '已开启') : '已关闭 · 锁定实时'}</span>
-    </div>
-    <div class="settings-row" role="radiogroup" aria-label="应用时间校准开关" data-testid="time-calibration-radiogroup">
-      <span style="font-size:14px;font-weight:600;">时间校准状态</span>
-      <div style="display:flex;align-items:center;gap:16px;">
-        <label style="display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:600;cursor:pointer;">
-          <input type="radio" name="app-time-calibration" value="on" data-testid="radio-time-calibration-on"${isCalibrationEnabled ? ' checked' : ''} />
-          <span>开启</span>
-        </label>
-        <label style="display:inline-flex;align-items:center;gap:6px;font-size:14px;font-weight:600;cursor:pointer;">
-          <input type="radio" name="app-time-calibration" value="off" data-testid="radio-time-calibration-off"${!isCalibrationEnabled ? ' checked' : ''} />
-          <span>关闭</span>
-        </label>
-      </div>
-    </div>
-    <div data-role="time-calibration-controls"${isCalibrationEnabled ? '' : ' hidden style="display:none;"'}>
-      <div class="form-row-inline">
-        <div class="form-row">
-          <label class="form-label" for="set-custom-date">目标日期</label>
-          <input id="set-custom-date" type="date" class="input" data-testid="settings-custom-date" value="${escapeHtml(formatLocalDate(initialNowDate))}"${!isCalibrationEnabled ? ' disabled' : ''} />
-        </div>
-        <div class="form-row">
-          <label class="form-label" for="set-custom-time">目标时间</label>
-          <input id="set-custom-time" type="time" class="input" data-testid="settings-custom-time" value="${escapeHtml(formatLocalTime(initialNowDate))}"${!isCalibrationEnabled ? ' disabled' : ''} />
-        </div>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px;">
-        <button type="button" class="btn btn-primary btn-sm" data-testid="btn-apply-custom-time"${!isCalibrationEnabled ? ' disabled' : ''}>应用修改时间</button>
-        <button type="button" class="btn btn-secondary btn-sm" data-testid="btn-reset-custom-time"${!isCalibrationEnabled ? ' disabled' : ''}>恢复系统时间</button>
-      </div>
-    </div>
-    <div class="settings-hint">选「开启」时，实时相机拍照页允许修改校准时间且水印同步跟随；选「关闭」（默认）时，禁止修改实时相机时间，水印严格锁定系统实时时间。</div>
-  `;
-
-  const liveClockEl = clockCard.querySelector('[data-testid="settings-live-clock"]');
-  const calRadioOn = clockCard.querySelector('[data-testid="radio-time-calibration-on"]');
-  const calRadioOff = clockCard.querySelector('[data-testid="radio-time-calibration-off"]');
-  const customDateInp = clockCard.querySelector('[data-testid="settings-custom-date"]');
-  const customTimeInp = clockCard.querySelector('[data-testid="settings-custom-time"]');
-  const applyTimeBtn = clockCard.querySelector('[data-testid="btn-apply-custom-time"]');
-  const resetTimeBtn = clockCard.querySelector('[data-testid="btn-reset-custom-time"]');
-
-  const updateSettingsLiveClock = () => {
-    if (!document.body.contains(liveClockEl)) {
-      if (settingsClockTimerId !== null) {
-        window.clearInterval(settingsClockTimerId);
-        settingsClockTimerId = null;
-      }
-      return;
-    }
-    const curSettings = store.getState().settings || {};
-    const nowD = new Date(curSettings.allowClockTimeEdit ? getLiveNowMs(store) : Date.now());
-    liveClockEl.textContent = `当前应用时间：${formatLocalDate(nowD)} ${formatLocalTimeWithSeconds(nowD)}`;
-  };
-  settingsClockTimerId = window.setInterval(updateSettingsLiveClock, 1000);
-
-  calRadioOn.addEventListener('change', async () => {
-    if (!calRadioOn.checked || store.getState().saving) return;
-    try {
-      await store.updateSettings({ allowClockTimeEdit: true });
-      showToast('已开启应用时间校准，实时相机允许修改校准时间', 'success');
-    } catch {
-      showToast('开启时间校准失败，请稍后重试', 'error');
-    }
-  });
-
-  calRadioOff.addEventListener('change', async () => {
-    if (!calRadioOff.checked || store.getState().saving) return;
-    try {
-      await store.updateSettings({ allowClockTimeEdit: false, clockOffsetMs: 0 });
-      showToast('已关闭应用时间校准，实时相机严格锁定系统实时时间', 'success');
-    } catch {
-      showToast('关闭时间校准失败，请稍后重试', 'error');
-    }
-  });
-
-  applyTimeBtn.addEventListener('click', async () => {
-    if (store.getState().saving) return;
-    const dStr = customDateInp.value;
-    const tStr = customTimeInp.value;
-    if (!isValidDateString(dStr)) {
-      showToast('请选择有效的目标日期', 'warning');
-      return;
-    }
-    if (parseTimeToMinutes(tStr) === null) {
-      showToast('请选择有效的目标时间', 'warning');
-      return;
-    }
-    const [year, month, day] = dStr.split('-').map(Number);
-    const [hh, mm] = tStr.split(':').map(Number);
-    const targetMs = new Date(year, month - 1, day, hh, mm, 0, 0).getTime();
-
-    try {
-      applyTimeBtn.disabled = true;
-      await store.setAppTime(targetMs);
-      showToast(`已将应用时间修改为 ${dStr} ${tStr}`, 'success');
-    } catch {
-      showToast('修改应用时间失败，请稍后重试', 'error');
-    } finally {
-      applyTimeBtn.disabled = false;
-    }
-  });
-
-  resetTimeBtn.addEventListener('click', async () => {
-    if (store.getState().saving) return;
-    try {
-      resetTimeBtn.disabled = true;
-      await store.resetAppTime();
-      showToast('已恢复为系统实时时间', 'success');
-    } catch {
-      showToast('恢复系统时间失败，请稍后重试', 'error');
-    } finally {
-      resetTimeBtn.disabled = false;
-    }
-  });
-
-  clockSec.appendChild(clockCard);
-  containerEl.appendChild(clockSec);
+  // Note: App Clock Calibration frontend UI is intentionally hidden while keeping
+  // underlying store/storage clockOffsetMs & allowClockTimeEdit logic intact.
 
   // =========================================================================
-  // 2. Global Defaults
+  // 1. Global Defaults (全局默认设置 & 上下班工时取整规则)
   // =========================================================================
   const globalSec = document.createElement('section');
   globalSec.className = 'settings-section';
   globalSec.innerHTML = `<h2>全局默认设置</h2>`;
 
   const overtimeOutsideEnabled = draftRuleSnapshot.overtimeOutsideStandard !== false;
+  const clampEarlyEnabled = draftRuleSnapshot.clampEarlyClockIn === true;
+  const clockOutRoundingVal = draftRuleSnapshot.clockOutRounding || 'none';
   const weekendWorkMode = settings.weekendWorkMode === 'normal' ? 'normal' : 'overtime';
 
   const globalCard = document.createElement('div');
@@ -353,6 +229,19 @@ export function renderSettingsTab(containerEl, store) {
       </div>
     </div>
     <div class="settings-row">
+      <label for="set-clamp-early-in" style="font-size:14px;font-weight:600;">早到按设置上班时间起算</label>
+      <input id="set-clamp-early-in" type="checkbox" style="width:20px;height:20px;" data-testid="toggle-clamp-early-clock-in"${clampEarlyEnabled ? ' checked' : ''} />
+    </div>
+    <div class="settings-hint" style="margin-top:-8px;">开启后，早于默认上班时间打卡（如设 08:00、实打 07:42）保留原始打卡时间显示，计工从默认上班时间起算。</div>
+    <div class="form-row">
+      <label class="form-label" for="set-clock-out-rounding">下班时间四舍五入</label>
+      <select id="set-clock-out-rounding" class="select" data-testid="select-clock-out-rounding" aria-label="下班时间四舍五入">
+        <option value="none"${clockOutRoundingVal === 'none' ? ' selected' : ''}>关闭（按实际分钟精确算，默认）</option>
+        <option value="half_hour"${clockOutRoundingVal === 'half_hour' ? ' selected' : ''}>半小时四舍五入（满 15 分进半小时）</option>
+        <option value="one_hour"${clockOutRoundingVal === 'one_hour' ? ' selected' : ''}>1 小时四舍五入（满 30 分进 1 小时）</option>
+      </select>
+    </div>
+    <div class="settings-row">
       <label for="set-ot-outside-std" style="font-size:14px;font-weight:600;">超过默认下班时间自动算加班</label>
       <input id="set-ot-outside-std" type="checkbox" style="width:20px;height:20px;" data-testid="toggle-overtime-outside-standard"${overtimeOutsideEnabled ? ' checked' : ''} />
     </div>
@@ -364,15 +253,9 @@ export function renderSettingsTab(containerEl, store) {
       </select>
       <div style="font-size:12px;color:var(--ink-muted);">保存时可选择仅影响以后新记录，或同步重算全部历史日期（不影响已单独设置的休假/补班日）。</div>
     </div>
-    <div class="form-row-inline">
-      <div class="form-row">
-        <label class="form-label" for="set-std-hours">每日标准工时（小时）</label>
-        <input id="set-std-hours" type="number" class="input" min="0" max="24" step="0.5" value="${escapeHtml(String((draftRuleSnapshot.regularLimitMinutes || 480) / 60))}" />
-      </div>
-      <div class="form-row">
-        <label class="form-label" for="set-remind-min">提前提醒（分钟）</label>
-        <input id="set-remind-min" type="number" class="input" min="0" max="1440" step="1" value="${escapeHtml(String(settings.remindBeforeMinutes ?? 10))}" />
-      </div>
+    <div class="form-row">
+      <label class="form-label" for="set-std-hours">每日标准工时（小时）</label>
+      <input id="set-std-hours" type="number" class="input" min="0" max="24" step="0.5" value="${escapeHtml(String((draftRuleSnapshot.regularLimitMinutes || 480) / 60))}" />
     </div>
     <div class="form-row">
       <label class="form-label" for="set-lunch-start">默认午休开始时间</label>
@@ -389,14 +272,28 @@ export function renderSettingsTab(containerEl, store) {
   const workerInput = globalCard.querySelector('#set-worker');
   const clockInInput = globalCard.querySelector('#set-clock-in');
   const clockOutInput = globalCard.querySelector('#set-clock-out');
+  const clampEarlyCheckbox = globalCard.querySelector('#set-clamp-early-in');
+  const clockOutRoundingSelect = globalCard.querySelector('#set-clock-out-rounding');
   const otOutsideStdCheckbox = globalCard.querySelector('#set-ot-outside-std');
   const weekendModeSelect = globalCard.querySelector('#set-weekend-mode');
   const stdHoursInput = globalCard.querySelector('#set-std-hours');
-  const remindMinInput = globalCard.querySelector('#set-remind-min');
   const lunchStartInput = globalCard.querySelector('#set-lunch-start');
   const globalLunchWrap = globalCard.querySelector('[data-role="global-lunch-wrap"]');
   const globalModePills = globalCard.querySelector('[data-role="global-mode-pills"]');
   const saveGlobalBtn = globalCard.querySelector('[data-testid="save-global-settings"]');
+
+  clampEarlyCheckbox.addEventListener('change', () => {
+    draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
+      clampEarlyClockIn: clampEarlyCheckbox.checked,
+      standardWorkStart: clockInInput.value || '08:00',
+    });
+  });
+
+  clockOutRoundingSelect.addEventListener('change', () => {
+    draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
+      clockOutRounding: clockOutRoundingSelect.value || 'none',
+    });
+  });
 
   otOutsideStdCheckbox.addEventListener('change', () => {
     draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
@@ -480,18 +377,14 @@ export function renderSettingsTab(containerEl, store) {
     }
     const regularLimitMinutes = Math.round(stdHours * 60);
 
-    const remindMin = Number.parseInt(remindMinInput.value, 10);
-    if (!Number.isSafeInteger(remindMin) || remindMin < 0 || remindMin > 1440) {
-      showToast('提前提醒分钟需为 0 至 1440 的整数', 'error');
-      return;
-    }
-
     const nextWeekendMode = weekendModeSelect.value === 'normal' ? 'normal' : 'overtime';
     const nextRule = createRuleSnapshot(draftRuleSnapshot, {
       regularLimitMinutes,
       overtimeOutsideStandard: otOutsideStdCheckbox.checked,
       standardWorkStart: cIn,
       standardWorkEnd: cOut,
+      clampEarlyClockIn: clampEarlyCheckbox.checked,
+      clockOutRounding: clockOutRoundingSelect.value || 'none',
     });
 
     const latestState = store.getState();
@@ -533,7 +426,7 @@ export function renderSettingsTab(containerEl, store) {
         workerName: workerInput.value.trim(),
         defaultClockIn: cIn,
         defaultClockOut: cOut,
-        remindBeforeMinutes: remindMin,
+        remindBeforeMinutes: settings.remindBeforeMinutes ?? 10,
         weekendWorkMode: nextWeekendMode,
         defaultRuleSnapshot: nextRule,
       };
@@ -784,21 +677,16 @@ export function renderSettingsTab(containerEl, store) {
   containerEl.appendChild(locSec);
 
   // =========================================================================
-  // 5. Data Export & Reminders (日历提醒 / CSV / JSON 备份恢复)
+  // 4. Data Export & Backup (CSV / JSON 备份恢复)
   // =========================================================================
   const exportSec = document.createElement('section');
   exportSec.className = 'settings-section';
-  exportSec.innerHTML = `<h2>提醒与数据导出</h2>`;
+  exportSec.innerHTML = `<h2>数据导出与备份</h2>`;
 
   const exportCard = document.createElement('div');
   exportCard.className = 'settings-card';
   exportCard.innerHTML = `
     <div class="form-row">
-      <button type="button" class="btn btn-primary btn-block" data-testid="btn-export-ics">一键导出未来 14 天系统日历提醒（.ics）</button>
-      <div class="settings-hint">网页版与 iOS 桌面应用后台通知不可靠，建议导出未来 14 天系统日历提醒</div>
-    </div>
-
-    <div class="form-row" style="padding-top:8px;border-top:1px solid var(--border);">
       <span class="form-label">导出工时表格（CSV）</span>
       <div class="form-row-inline">
         <select class="select" data-role="csv-scope" aria-label="CSV 导出范围">
@@ -826,22 +714,6 @@ export function renderSettingsTab(containerEl, store) {
       </div>
     </div>
   `;
-
-  exportCard.querySelector('[data-testid="btn-export-ics"]').addEventListener('click', () => {
-    try {
-      const { ics, filename, lastScheduledDate, count } = store.exportIcs();
-      downloadTextFile(ics, filename, 'text/calendar;charset=utf-8');
-      showToast(
-        count > 0
-          ? `已导出未来 14 天提醒（共 ${count} 条，至 ${lastScheduledDate}）`
-          : '未来 14 天暂无可安排的提醒事件',
-        'success',
-        3400,
-      );
-    } catch {
-      showToast('导出日历提醒失败，请稍后重试', 'error');
-    }
-  });
 
   const csvScopeSel = exportCard.querySelector('[data-role="csv-scope"]');
   const csvMonthInp = exportCard.querySelector('[data-role="csv-month"]');
@@ -925,7 +797,7 @@ export function renderSettingsTab(containerEl, store) {
   containerEl.appendChild(exportSec);
 
   // =========================================================================
-  // 6. Storage & Monthly Photo Cleanup (存储与按月清理旧照片)
+  // 5. Storage & Monthly Photo Cleanup (存储与按月清理旧照片)
   // =========================================================================
   const storageSec = document.createElement('section');
   storageSec.className = 'settings-section';
@@ -1059,13 +931,13 @@ export function renderSettingsTab(containerEl, store) {
   containerEl.appendChild(storageSec);
 
   // =========================================================================
-  // 7. Privacy & Offline Statement (Honest & Accurate)
+  // 6. Privacy & Offline Statement (Honest & Accurate)
   // =========================================================================
   const privacySec = document.createElement('section');
   privacySec.className = 'settings-section';
   privacySec.innerHTML = `
     <h2>隐私与离线说明</h2>
-    <div class="privacy-box" data-testid="privacy-notice">安装后核心打卡、工时结算与照片识图不依赖网络；仅在联网解析实时定位或照片坐标的中文地址时查询公开地图地址服务，其余记录与照片均仅保存在本机，仅在用户主动导出（CSV/JSON/ICS）或调用系统分享时离开本机。</div>
+    <div class="privacy-box" data-testid="privacy-notice">安装后核心打卡、工时结算与照片识图不依赖网络；仅在联网解析实时定位或照片坐标的中文地址时查询公开地图地址服务，其余记录与照片均仅保存在本机，仅在用户主动导出（CSV/JSON）或调用系统分享时离开本机。</div>
   `;
   containerEl.appendChild(privacySec);
 

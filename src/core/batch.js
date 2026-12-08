@@ -1399,21 +1399,43 @@ export function updateBatchItemFields(
  * (across both `pendingItems` and `dayGroups`). Returns an empty Set when plan is null/empty.
  */
 export function collectPlanPhotoHashes(plan) {
-  const hashes = new Set();
+  return new Set(collectPlanPhotoHashSources(plan).keys());
+}
+
+/**
+ * Collects a Map of `contentHash -> { source: 'plan', fileName, workDate }` for all items
+ * currently present in a batch plan so duplicate banners can identify exact conflict sources.
+ */
+export function collectPlanPhotoHashSources(plan) {
+  const sources = new Map();
   if (!plan || typeof plan !== 'object') {
-    return hashes;
+    return sources;
   }
   for (const item of plan.pendingItems || []) {
     if (typeof item?.contentHash === 'string' && item.contentHash.trim()) {
-      hashes.add(item.contentHash.trim());
+      const h = item.contentHash.trim();
+      if (!sources.has(h)) {
+        sources.set(h, {
+          source: 'plan',
+          fileName: item.fileName || '未命名照片',
+          workDate: null,
+        });
+      }
     }
   }
   for (const group of plan.dayGroups || []) {
     for (const item of group?.items || []) {
       if (typeof item?.contentHash === 'string' && item.contentHash.trim()) {
-        hashes.add(item.contentHash.trim());
+        const h = item.contentHash.trim();
+        if (!sources.has(h)) {
+          sources.set(h, {
+            source: 'plan',
+            fileName: item.fileName || '未命名照片',
+            workDate: group?.workDate || null,
+          });
+        }
       }
     }
   }
-  return hashes;
+  return sources;
 }

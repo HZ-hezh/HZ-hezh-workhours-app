@@ -1,5 +1,6 @@
-import { formatLocalDate } from '../core/date.js';
+import { formatLocalDate, MS_PER_DAY } from '../core/date.js';
 import { formatMinutesToChineseDuration } from '../core/calc.js';
+import { isIosDevice } from '../core/media-share.js';
 import {
   RECORD_STATUS,
   deriveRecordStatus,
@@ -21,6 +22,19 @@ import {
   openCompOffFlow,
 } from './clock-flow.js';
 import { openBatchImportFlow } from './batch-flow.js';
+
+const BACKUP_REMINDER_DAYS = 30;
+let iosA2hsDismissed = false;
+
+function isStandalonePwaMode() {
+  if (typeof window === 'undefined') return false;
+  if (window.navigator?.standalone === true) return true;
+  try {
+    return Boolean(window.matchMedia?.('(display-mode: standalone)')?.matches);
+  } catch {
+    return false;
+  }
+}
 
 function getLiveNowMs(store, state) {
   if (typeof store?.getNowMs === 'function') {
@@ -151,6 +165,51 @@ export function renderHomeTab(containerEl, store) {
   const hasConflict = Boolean(activeScan.hasConflict);
 
   containerEl.innerHTML = '';
+
+  // 0a. Non-standalone iOS prompt to add to Home Screen (prevents iOS 7-day Safari storage eviction)
+  if (!iosA2hsDismissed && isIosDevice() && !isStandalonePwaMode()) {
+    const iosBanner = document.createElement('section');
+    iosBanner.className = 'home-tip-banner';
+    iosBanner.dataset.testid = 'ios-a2hs-banner';
+    iosBanner.innerHTML = `
+      <span class="home-tip-text">iPhone 网页模式可能被系统清理缓存，建议点底部分享 →「添加到主屏幕」持久保存工时数据。</span>
+      <button type="button" class="btn btn-ghost btn-sm home-tip-close" data-action="dismiss-a2hs" aria-label="忽略提示">知道了</button>
+    `;
+    iosBanner.querySelector('[data-action="dismiss-a2hs"]').addEventListener('click', () => {
+      iosA2hsDismissed = true;
+      iosBanner.remove();
+    });
+    containerEl.appendChild(iosBanner);
+  }
+
+  // 0b. Over-30-day backup reminder when user has saved records
+  const allRecords = Array.isArray(state.records) ? state.records : [];
+  const lastBackupAt = typeof state.lastBackupAt === 'number' ? state.lastBackupAt : null;
+  let backupOverdue = false;
+  if (allRecords.length > 0) {
+    if (lastBackupAt !== null) {
+      backupOverdue = nowMs - lastBackupAt > BACKUP_REMINDER_DAYS * MS_PER_DAY;
+    } else {
+      const oldestCreated = allRecords.reduce((min, r) => {
+        const ts = typeof r?.createdAt === 'number' ? r.createdAt : Infinity;
+        return ts < min ? ts : min;
+      }, Infinity);
+      backupOverdue = Number.isFinite(oldestCreated) && nowMs - oldestCreated > BACKUP_REMINDER_DAYS * MS_PER_DAY;
+    }
+  }
+  if (backupOverdue) {
+    const backupBanner = document.createElement('section');
+    backupBanner.className = 'home-tip-banner home-tip-banner-warn';
+    backupBanner.dataset.testid = 'backup-overdue-banner';
+    backupBanner.innerHTML = `
+      <span class="home-tip-text">已超过 30 天未导出 JSON 备份，建议前往「设置」导出一次备份以防数据丢失。</span>
+      <button type="button" class="btn btn-secondary btn-sm" data-action="goto-backup">去备份</button>
+    `;
+    backupBanner.querySelector('[data-action="goto-backup"]').addEventListener('click', () => {
+      document.querySelector('[data-tab="settings"]')?.click();
+    });
+    containerEl.appendChild(backupBanner);
+  }
 
   // 1. Compact 1-line live stats bar (ONLY formal complete hours!)
   const statsBar = document.createElement('section');

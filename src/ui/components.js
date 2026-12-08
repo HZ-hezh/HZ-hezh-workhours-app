@@ -10,8 +10,9 @@ import {
   blobToJpegDataUrl,
   createJpegShareFileSync,
   prepareShareableJpegFile,
-  sharePhotoFile,
-  downloadPhotoBlob,
+  sendPhotoToFriend,
+  savePhotoToDevice,
+  hasNativePhotoSaver,
   ensureJpegFilename,
   getPhotoShareUiGuidance,
 } from '../core/media-share.js';
@@ -306,7 +307,7 @@ export function openChoiceDialog({
  * Opens a bottom/full-height sheet drawer.
  * Returns { backdropEl, sheetEl, bodyEl, footerEl, close() }.
  */
-export function openSheet({ title = '', bodyEl = null, footerEl = null, onClose = null } = {}) {
+export function openSheet({ title = '', bodyEl = null, footerEl = null, onClose = null, beforeClose = null } = {}) {
   const backdropEl = document.createElement('div');
   backdropEl.className = 'sheet-backdrop';
 
@@ -351,6 +352,7 @@ export function openSheet({ title = '', bodyEl = null, footerEl = null, onClose 
   document.body.appendChild(backdropEl);
 
   let closed = false;
+  let confirmingClose = false;
   const close = () => {
     if (closed) return;
     closed = true;
@@ -365,17 +367,33 @@ export function openSheet({ title = '', bodyEl = null, footerEl = null, onClose 
     }
   };
 
+  const requestUserClose = async () => {
+    if (closed || confirmingClose) return;
+    if (typeof beforeClose === 'function') {
+      confirmingClose = true;
+      try {
+        const allow = await beforeClose();
+        if (allow === false) {
+          return;
+        }
+      } finally {
+        confirmingClose = false;
+      }
+    }
+    close();
+  };
+
   const onKeyDown = (ev) => {
     if (ev.key === 'Escape') {
-      close();
+      requestUserClose();
     }
   };
   document.addEventListener('keydown', onKeyDown);
 
-  closeBtn.addEventListener('click', close);
+  closeBtn.addEventListener('click', requestUserClose);
   backdropEl.addEventListener('click', (ev) => {
     if (ev.target === backdropEl) {
-      close();
+      requestUserClose();
     }
   });
 
@@ -678,10 +696,13 @@ export function openPhotoViewer({
   onDelete = null,
 } = {}) {
   let closed = false;
+  let sending = false;
+  let saving = false;
   const shareFilename = ensureJpegFilename(filename || 'work_photo.jpg');
   let currentBlob = blob || null;
   let preparedJpegFile = currentBlob ? createJpegShareFileSync(currentBlob, shareFilename) : null;
   const hasPhotoSource = Boolean(currentBlob || url);
+  const nativeSaverAvailable = hasNativePhotoSaver();
   const guidance = getPhotoShareUiGuidance();
 
   const backdrop = document.createElement('div');
@@ -730,21 +751,28 @@ export function openPhotoViewer({
     : '';
 
   const mediaButtons = [];
-  if (hasPhotoSource && guidance.showShareButton) {
+  if (hasPhotoSource) {
     mediaButtons.push(
-      `<button type="button" class="btn btn-primary btn-sm" data-action="share" data-testid="photo-viewer-share-btn">${escapeHtml(guidance.shareButtonLabel)}</button>`,
+      `<button type="button" class="btn btn-primary btn-block" data-action="share" data-testid="photo-viewer-share-btn">${escapeHtml(guidance.shareButtonLabel || '发送给朋友 / 分享图片')}</button>`,
     );
   }
-  if (hasPhotoSource && guidance.showDownloadButton) {
-    const dlClass = guidance.downloadButtonVariant === 'ghost' ? 'btn-ghost' : 'btn-secondary';
+  if (hasPhotoSource && (nativeSaverAvailable || guidance.showDownloadButton)) {
+    const dlClass = nativeSaverAvailable
+      ? 'btn-secondary'
+      : guidance.downloadButtonVariant === 'ghost'
+        ? 'btn-ghost'
+        : 'btn-secondary';
+    const dlLabel = nativeSaverAvailable
+      ? '保存到系统相册'
+      : guidance.downloadButtonLabel || '保存图片';
     mediaButtons.push(
-      `<button type="button" class="btn ${dlClass} btn-sm" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(guidance.downloadButtonLabel)}</button>`,
+      `<button type="button" class="btn ${dlClass} btn-block" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(dlLabel)}</button>`,
     );
   }
 
   const mediaActionsHtml =
     mediaButtons.length > 0
-      ? `<div class="modal-actions" data-role="photo-viewer-media-actions">${mediaButtons.join('')}</div>`
+      ? `<div class="photo-viewer-media-actions" data-role="photo-viewer-media-actions">${mediaButtons.join('')}</div>`
       : '';
 
   modal.innerHTML = guidance.imageFirst
@@ -774,6 +802,7 @@ export function openPhotoViewer({
 
   const stageEl = modal.querySelector('[data-role="photo-viewer-stage"]');
   const specEl = modal.querySelector('[data-role="photo-viewer-spec"]');
+  const hintEl = modal.querySelector('[data-testid="photo-viewer-longpress-hint"]');
 
   const updateSpecMeta = (w, h, bytes) => {
     if (closed || !specEl) return;
@@ -859,6 +888,11 @@ export function openPhotoViewer({
   const close = () => {
     if (closed) return;
     closed = true;
+    if (stageEl) {
+      stageEl.querySelectorAll('img').forEach((img) => {
+        img.src = '';
+      });
+    }
     preparedJpegFile = null;
     currentBlob = null;
     document.removeEventListener('keydown', onKeyDown);
@@ -882,24 +916,48 @@ export function openPhotoViewer({
   const shareBtn = modal.querySelector('[data-action="share"]');
   if (shareBtn) {
     shareBtn.addEventListener('click', async () => {
-      const res = await sharePhotoFile({
-        blob: currentBlob,
-        preparedFile: preparedJpegFile,
-        filename: shareFilename,
-      });
-      if (res.ok) {
-        showToast(res.message, 'success');
-      } else if (!res.cancelled) {
-        showToast(res.message, 'info', 4200);
+      if (sending || closed) return;
+      sending = true;
+      try {
+        const res = await sendPhotoToFriend({
+          blob: currentBlob,
+          preparedFile: preparedJpegFile,
+          filename: shareFilename,
+        });
+        if (closed) return;
+        if (res.ok) {
+          showToast(res.message, 'success', 3600);
+        } else if (!res.cancelled) {
+          if (res.reason === 'fallback_longpress' && stageEl) {
+            stageEl.classList.remove('photo-viewer-stage-highlight');
+            void stageEl.offsetWidth;
+            stageEl.classList.add('photo-viewer-stage-highlight');
+            stageEl.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+            if (hintEl) {
+              hintEl.textContent = res.message;
+            }
+          }
+          showToast(res.message, 'info', 4200);
+        }
+      } finally {
+        sending = false;
       }
     });
   }
 
   const downloadBtn = modal.querySelector('[data-action="download"]');
   if (downloadBtn) {
-    downloadBtn.addEventListener('click', () => {
-      const res = downloadPhotoBlob({ blob: currentBlob, filename: shareFilename });
-      showToast(res.message, res.ok ? 'success' : 'error', 4200);
+    downloadBtn.addEventListener('click', async () => {
+      if (saving || closed) return;
+      saving = true;
+      try {
+        const res = await savePhotoToDevice(currentBlob, { filename: shareFilename });
+        if (!closed) {
+          showToast(res.message, res.ok ? 'success' : 'error', 4200);
+        }
+      } finally {
+        saving = false;
+      }
     });
   }
 

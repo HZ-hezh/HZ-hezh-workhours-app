@@ -46,11 +46,26 @@ export default defineConfig({
         ],
       },
       workbox: {
-        maximumFileSizeToCacheInBytes: 20 * 1024 * 1024,
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,webp,wasm,gz}'],
-        globIgnores: ['**/node_modules/**/*', 'icons/**'],
+        globPatterns: ['**/*.{js,css,html,ico,png,svg,webp}'],
+        globIgnores: ['**/node_modules/**/*', 'icons/**', 'tesseract/**'],
         navigateFallback: 'index.html',
         cleanupOutdatedCaches: true,
+        runtimeCaching: [
+          {
+            urlPattern: /\/tesseract\/.*/i,
+            handler: 'CacheFirst',
+            options: {
+              cacheName: 'ocr-assets-v1',
+              expiration: {
+                maxEntries: 32,
+                maxAgeSeconds: 60 * 60 * 24 * 365,
+              },
+              cacheableResponse: {
+                statuses: [0, 200],
+              },
+            },
+          },
+        ],
       },
     }),
   ],

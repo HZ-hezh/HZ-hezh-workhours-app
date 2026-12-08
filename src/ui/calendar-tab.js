@@ -1865,7 +1865,6 @@ export function renderCalendarTab(containerEl, store) {
     const photoSummary = record ? getRecordPhotoSummary(record, photosById) : null;
     const hasMissingPhoto = Boolean(photoSummary?.hasMissingPhoto);
     const rawCellNote = (record ? (record.note || '') : (dayNotes[dateStr] || '')).trim();
-    const cellNotePreview = rawCellNote.slice(0, 4);
 
     const cell = document.createElement('button');
     cell.type = 'button';
@@ -1891,7 +1890,7 @@ export function renderCalendarTab(containerEl, store) {
       ${cellBadge ? `<span class="cal-badge ${badgeClass}">${escapeHtml(cellBadge)}</span>` : ''}
       ${hoursHtml}
       ${hasMissingPhoto ? '<span class="cal-missing-photo" data-testid="cal-missing-photo">缺照</span>' : ''}
-      ${cellNotePreview ? `<span class="cal-note" data-testid="cal-note" title="${escapeHtml(rawCellNote)}">${escapeHtml(cellNotePreview)}</span>` : ''}
+      ${rawCellNote ? `<span class="cal-note-dot" data-testid="cal-note-dot" title="${escapeHtml(rawCellNote)}" aria-label="有备注"></span>` : ''}
     `;
 
     cell.addEventListener('click', () => {

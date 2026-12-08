@@ -114,20 +114,21 @@ export function detectSharePlatform() {
 }
 
 /**
- * Returns platform-tailored photo save/share UI copy and button visibility
- * so users always send WeChat image bubbles (never `.jpg` file cards).
+ * Returns platform-tailored photo save/share UI copy and button visibility.
+ * Every platform exposes a repeatable primary 「发送给朋友 / 分享图片」 button
+ * backed by layered execution (Native bridge -> Web Share files -> Clipboard copy -> Long-press).
  */
 export function getPhotoShareUiGuidance(platform = detectSharePlatform()) {
   if (platform === 'wechat') {
     return {
       platform: 'wechat',
       imageFirst: true,
-      showShareButton: false,
+      showShareButton: true,
       showDownloadButton: false,
-      shareButtonLabel: '',
-      downloadButtonLabel: '',
+      shareButtonLabel: '发送给朋友 / 分享图片',
+      downloadButtonLabel: '保存图片',
       downloadButtonVariant: 'ghost',
-      highlightHint: '长按上方照片 → 点【发送给朋友】或【保存图片】',
+      highlightHint: '点下方「发送给朋友 / 分享图片」或长按上方高清图 → 点【发送给朋友】/【保存图片】',
       warningHint: '',
     };
   }
@@ -136,25 +137,25 @@ export function getPhotoShareUiGuidance(platform = detectSharePlatform()) {
       platform: 'ios',
       imageFirst: false,
       showShareButton: true,
-      showDownloadButton: false,
-      shareButtonLabel: '存到手机相册（选“存储图像”）',
-      downloadButtonLabel: '',
-      downloadButtonVariant: 'ghost',
-      highlightHint: '长按上方图片可存相册，或点下方按钮存到手机相册后再去微信发图',
-      warningHint: '不要在分享面板直接点微信（会变文件），请先选“存储图像”再去微信相册发',
+      showDownloadButton: true,
+      shareButtonLabel: '发送给朋友 / 分享图片',
+      downloadButtonLabel: '下载 / 保存图片',
+      downloadButtonVariant: 'secondary',
+      highlightHint: '可反复点击「发送给朋友 / 分享图片」（选“存储图像”存相册），或长按上方图片保存',
+      warningHint: '微信发原图提示：若分享面板直接点微信变成文件，请先选“存储图像”存相册再去微信发图',
     };
   }
   if (platform === 'android') {
     return {
       platform: 'android',
       imageFirst: false,
-      showShareButton: false,
+      showShareButton: true,
       showDownloadButton: true,
-      shareButtonLabel: '',
-      downloadButtonLabel: '下载到浏览器目录（直接转发微信会变文件）',
+      shareButtonLabel: '发送给朋友 / 分享图片',
+      downloadButtonLabel: '保存图片到下载目录',
       downloadButtonVariant: 'ghost',
-      highlightHint: '长按上方图片 → 选【保存图片】存到相册，再去微信从相册发送图片',
-      warningHint: '提示：直接下载或系统分享转发微信会变成 .jpg 文件，请优先长按存相册再发微信',
+      highlightHint: '点「发送给朋友 / 分享图片」或长按上方图片选【保存图片】到相册，再去微信相册发送',
+      warningHint: '提示：部分安卓浏览器直接转发微信会变成 .jpg 文件，请优先存相册或复制图片后去微信发送',
     };
   }
   return {
@@ -162,10 +163,10 @@ export function getPhotoShareUiGuidance(platform = detectSharePlatform()) {
     imageFirst: false,
     showShareButton: true,
     showDownloadButton: true,
-    shareButtonLabel: '系统分享 / 存相册',
+    shareButtonLabel: '发送给朋友 / 分享图片',
     downloadButtonLabel: '下载图片',
     downloadButtonVariant: 'secondary',
-    highlightHint: '长按或右键上方图片可保存，也可点下方按钮分享或下载',
+    highlightHint: '可点下方按钮分享/复制/下载，或长按/右键上方图片保存',
     warningHint: '',
   };
 }
@@ -553,4 +554,211 @@ export function buildWatermarkPhotoFilename({ workDate = '', timeStr = '' } = {}
   const timeDigits = String(timeStr || '').replace(/[^0-9]/g, '').slice(0, 4);
   const safeDate = dateDigits || 'photo';
   return timeDigits ? `work_${safeDate}_${timeDigits}.jpg` : `work_${safeDate}.jpg`;
+}
+
+export const buildPhotoFileName = buildWatermarkPhotoFilename;
+
+/**
+ * Copies a photo Blob onto the system clipboard via ClipboardItem (converting to PNG on demand
+ * when needed by browser Clipboard APIs, without modifying the original JPEG blob).
+ */
+export async function copyPhotoBlobToClipboard(blob) {
+  if (
+    !blob ||
+    typeof navigator === 'undefined' ||
+    typeof navigator.clipboard?.write !== 'function' ||
+    typeof ClipboardItem !== 'function'
+  ) {
+    return { ok: false, reason: 'unsupported', message: '当前环境不支持复制图片到剪贴板' };
+  }
+
+  let clipBlob = blob;
+  if (blob.type !== 'image/png' && typeof document !== 'undefined' && typeof URL?.createObjectURL === 'function') {
+    const tmpUrl = URL.createObjectURL(blob);
+    const canvas = document.createElement('canvas');
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = tmpUrl;
+      });
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (w > 0 && h > 0) {
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, w, h);
+          const pngBlob = await new Promise((resolve) => canvas.toBlob((b) => resolve(b || null), 'image/png'));
+          if (pngBlob) clipBlob = pngBlob;
+        }
+      }
+    } catch {
+      // Fallback to original blob type
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+      try {
+        URL.revokeObjectURL(tmpUrl);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  try {
+    const mime = clipBlob.type || 'image/png';
+    await navigator.clipboard.write([new ClipboardItem({ [mime]: clipBlob })]);
+    return {
+      ok: true,
+      method: 'clipboard',
+      reason: 'copied',
+      message: '已复制图片，切回微信粘贴即可发大图',
+    };
+  } catch {
+    return {
+      ok: false,
+      method: 'clipboard',
+      reason: 'error',
+      message: '剪贴板复制受限，请长按上方高清图片发送或保存',
+    };
+  }
+}
+
+/**
+ * Layered repeatable "Send to Friend / Share Photo" pipeline:
+ * 1. Registered Capacitor native sharer hook (`registerNativePhotoSharer`) / native Capacitor plugins
+ * 2. Web Share API (`navigator.canShare({ files: [jpgFile] })`) with strictly `{ files: [jpgFile] }`
+ * 3. Clipboard image copy (`ClipboardItem`) for WeChat WebView or desktop browsers lacking file share
+ * 4. Unobstructed full-image long-press fallback (never permanently disables the button; AbortError silent)
+ */
+export async function sendPhotoToFriend({
+  blob,
+  preparedFile = null,
+  filename = 'work_photo.jpg',
+} = {}) {
+  const sourceBlob = preparedFile || blob;
+  if (!sourceBlob) {
+    return { ok: false, cancelled: false, method: 'none', reason: 'missing_blob', message: '没有可分享的照片' };
+  }
+
+  const jpgName = ensureJpegFilename(filename);
+  const jpgFile =
+    preparedFile instanceof File &&
+    preparedFile.type === 'image/jpeg' &&
+    /^[a-zA-Z0-9_-]+\.jpg$/.test(preparedFile.name)
+      ? preparedFile
+      : createJpegShareFileSync(sourceBlob, jpgName);
+
+  // Layer 1: Native Capacitor bridge (registered sharer or Capacitor native shell)
+  if (hasNativePhotoSharer() || globalThis?.Capacitor?.isNativePlatform?.()) {
+    const nativeRes = await tryCapacitorNativeShare({
+      blob: sourceBlob,
+      file: jpgFile,
+      filename: jpgName,
+    });
+    if (nativeRes) {
+      return { ...nativeRes, method: 'native' };
+    }
+  }
+
+  // Layer 2: Web Share API with file attachment (strictly { files: [jpgFile] } ONLY)
+  if (
+    !isWeChatBrowser() &&
+    jpgFile &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof navigator.canShare === 'function' &&
+    navigator.canShare({ files: [jpgFile] })
+  ) {
+    try {
+      await navigator.share({ files: [jpgFile] });
+      return {
+        ok: true,
+        cancelled: false,
+        method: 'share',
+        reason: 'shared',
+        message: '已调起系统分享',
+      };
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        return {
+          ok: false,
+          cancelled: true,
+          method: 'share',
+          reason: 'cancelled',
+          message: '',
+        };
+      }
+      // Non-cancel failure falls through to clipboard / long-press fallback
+    }
+  }
+
+  // Layer 3: Clipboard image copy (ideal for WeChat WebView / desktop without Web Share files)
+  const clipRes = await copyPhotoBlobToClipboard(sourceBlob);
+  if (clipRes.ok) {
+    return {
+      ok: true,
+      cancelled: false,
+      method: 'clipboard',
+      reason: 'copied',
+      message: clipRes.message,
+    };
+  }
+
+  // Layer 4: Unobstructed full-image long-press guidance
+  return {
+    ok: false,
+    cancelled: false,
+    method: 'longpress',
+    reason: 'fallback_longpress',
+    message: isWeChatBrowser()
+      ? '长按上方高清图片 → 点【发送给朋友】即可发大图'
+      : '请长按上方高清图片 → 点【保存图片】或【发送给朋友】',
+  };
+}
+
+/**
+ * Unified device save helper (merged from legacy photo-save.js):
+ * 1. Registered native album saver (`registerNativePhotoSaver`)
+ * 2. Browser download fallback (`downloadPhotoBlob`)
+ */
+export async function savePhotoToDevice(blob, { filename, fileName, workDate, purpose } = {}) {
+  const targetName = ensureJpegFilename(filename || fileName || 'work_photo.jpg');
+  if (!blob || typeof blob.size !== 'number' || blob.size <= 0) {
+    return { ok: false, method: 'none', reason: 'empty', message: '没有可保存的照片' };
+  }
+  if (hasNativePhotoSaver()) {
+    try {
+      const nativeRes = await savePhotoToNativeAlbum({
+        blob,
+        filename: targetName,
+        workDate,
+        purpose,
+      });
+      if (nativeRes.saved) {
+        return { ok: true, method: 'native', message: nativeRes.message || '已保存到系统相册' };
+      }
+    } catch {
+      // Fall back to browser download
+    }
+  }
+  const dl = downloadPhotoBlob({ blob, filename: targetName });
+  return {
+    ok: Boolean(dl.ok),
+    method: dl.ok ? 'download' : 'none',
+    reason: dl.ok ? 'downloaded' : 'error',
+    message: dl.message,
+  };
+}
+
+export function describeSaveResult(result) {
+  if (!result) return '';
+  if (result.message) return result.message;
+  if (result.ok) {
+    return result.method === 'native' ? '已保存到手机相册' : getPhotoDownloadHint();
+  }
+  return '保存未成功，请长按上方图片保存';
 }

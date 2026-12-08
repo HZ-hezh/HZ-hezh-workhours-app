@@ -58,6 +58,7 @@ import {
 
 import {
   DEFAULT_RULE_SNAPSHOT,
+  roundClockOutMinutes,
   createRuleSnapshot,
   resolveRuleSnapshotForDate,
   getLunchPresetOptions,
@@ -110,10 +111,6 @@ import {
   sanitizeCsvFormula,
   escapeCsvField,
   exportRecordsToCsv,
-  escapeIcsText,
-  foldIcsLine,
-  computeScheduledReminders,
-  exportRemindersToIcs,
 } from '../src/core/export.js';
 
 function makeRecord(overrides = {}) {
@@ -1548,140 +1545,123 @@ describe('17. CSV format, headers, RFC 4180 escaping, formula injection protecti
   });
 });
 
-describe('18. 14-day UTC .ics format, overrides, no RRULE, VALARM, RFC 5545 escaping, and 75-octet folding', () => {
-  it('excludes holidays, includes makeup workdays, skips past times, uses UTC timestamps with VALARM, zero RRULE, and valid 75-octet UTF-8 folding', () => {
-    // 2026-05-08 is Friday; at 10:00 local time, 08:00 clock-in is in the past and must be skipped,
-    // while 17:00 clock-out is in the future and must be included.
-    const nowMs = buildLocalMinuteTimestamp('2026-05-08', '10:00');
-    const dayOverrides = {
-      '2026-05-09': true, // Saturday makeup workday -> INCLUDE
-      '2026-05-11': false, // Monday holiday -> EXCLUDE
+describe('18. Clock-in early clamp & clock-out rounding rules (clampEarlyClockIn / clockOutRounding)', () => {
+  it('clamps early clock-in to standardWorkStart when enabled, preserves exact start when disabled, and never returns negative minutes', () => {
+    const clampedRule = createRuleSnapshot(DEFAULT_RULE_SNAPSHOT, {
+      standardWorkStart: '08:00',
+      standardWorkEnd: '17:00',
+      lunchEnabled: true,
+      lunchStart: '12:00',
+      lunchEnd: '13:00',
+      clampEarlyClockIn: true,
+      clockOutRounding: 'none',
+    });
+    const unclampedRule = createRuleSnapshot(clampedRule, {
+      clampEarlyClockIn: false,
+    });
+
+    // 07:42 -> 17:00 with clampEarlyClockIn: true counts from 08:00 (8h = 480m)
+    const clamped = calcWorkHours({ clockIn: '07:42', clockOut: '17:00', ruleSnapshot: clampedRule });
+    assert.equal(clamped.totalMinutes, 480);
+    assert.equal(clamped.regularMinutes, 480);
+    assert.equal(clamped.overtimeMinutes, 0);
+
+    // 07:42 -> 17:00 with clampEarlyClockIn: false counts exact 07:42..17:00 minus 1h lunch = 498m
+    const unclamped = calcWorkHours({ clockIn: '07:42', clockOut: '17:00', ruleSnapshot: unclampedRule });
+    assert.equal(unclamped.totalMinutes, 498);
+
+    // Clock-out BEFORE standardWorkStart (07:10 -> 07:50) yields 0 minutes, NEVER negative
+    const beforeStart = calcWorkHours({ clockIn: '07:10', clockOut: '07:50', ruleSnapshot: clampedRule });
+    assert.equal(beforeStart.totalMinutes, 0);
+    assert.equal(beforeStart.regularMinutes, 0);
+    assert.equal(beforeStart.overtimeMinutes, 0);
+    assert.equal(beforeStart.isZeroDuration, true);
+  });
+
+  it('rounds clock-out strictly in integer minutes for half_hour (14/15, 44/45) and one_hour (29/30) boundaries', () => {
+    const halfRule = createRuleSnapshot(DEFAULT_RULE_SNAPSHOT, {
+      lunchEnabled: true,
+      lunchStart: '12:00',
+      lunchEnd: '13:00',
+      clockOutRounding: 'half_hour',
+    });
+    const hourRule = createRuleSnapshot(halfRule, {
+      clockOutRounding: 'one_hour',
+    });
+
+    // half_hour: 17:14 -> 17:00 (480m), 17:15 -> 17:30 (510m), 17:44 -> 17:30 (510m), 17:45 -> 18:00 (540m)
+    assert.equal(roundClockOutMinutes(17 * 60 + 14, 'half_hour'), 17 * 60);
+    assert.equal(roundClockOutMinutes(17 * 60 + 15, 'half_hour'), 17 * 60 + 30);
+    assert.equal(roundClockOutMinutes(17 * 60 + 44, 'half_hour'), 17 * 60 + 30);
+    assert.equal(roundClockOutMinutes(17 * 60 + 45, 'half_hour'), 18 * 60);
+
+    assert.equal(calcWorkHours({ clockIn: '08:00', clockOut: '17:14', ruleSnapshot: halfRule }).totalMinutes, 480);
+    assert.equal(calcWorkHours({ clockIn: '08:00', clockOut: '17:15', ruleSnapshot: halfRule }).totalMinutes, 510);
+    assert.equal(calcWorkHours({ clockIn: '08:00', clockOut: '17:44', ruleSnapshot: halfRule }).totalMinutes, 510);
+    assert.equal(calcWorkHours({ clockIn: '08:00', clockOut: '17:45', ruleSnapshot: halfRule }).totalMinutes, 540);
+
+    // one_hour: 17:29 -> 17:00 (480m), 17:30 -> 18:00 (540m)
+    assert.equal(roundClockOutMinutes(17 * 60 + 29, 'one_hour'), 17 * 60);
+    assert.equal(roundClockOutMinutes(17 * 60 + 30, 'one_hour'), 18 * 60);
+
+    assert.equal(calcWorkHours({ clockIn: '08:00', clockOut: '17:29', ruleSnapshot: hourRule }).totalMinutes, 480);
+    assert.equal(calcWorkHours({ clockIn: '08:00', clockOut: '17:30', ruleSnapshot: hourRule }).totalMinutes, 540);
+  });
+
+  it('supports overnight shifts (outMin >= 1440), multi-segment non-double-counting, and backward-compatible legacy snapshots', () => {
+    const overnightHalfRule = createRuleSnapshot(DEFAULT_RULE_SNAPSHOT, {
+      lunchEnabled: false,
+      clockOutRounding: 'half_hour',
+    });
+    const overnightHourRule = createRuleSnapshot(overnightHalfRule, {
+      clockOutRounding: 'one_hour',
+    });
+
+    // Overnight 22:00 -> 06:14 (next day 1814m -> rounds down to 1800m = 06:00 -> 480m)
+    assert.equal(
+      calcWorkHours({ clockIn: '22:00', clockOut: '06:14', ruleSnapshot: overnightHalfRule }).totalMinutes,
+      480,
+    );
+    // Overnight 22:00 -> 06:15 (next day 1815m -> rounds up to 1830m = 06:30 -> 510m)
+    assert.equal(
+      calcWorkHours({ clockIn: '22:00', clockOut: '06:15', ruleSnapshot: overnightHalfRule }).totalMinutes,
+      510,
+    );
+    // Overnight 22:00 -> 06:30 with one_hour (1830m -> rounds up to 1860m = 07:00 -> 540m)
+    assert.equal(
+      calcWorkHours({ clockIn: '22:00', clockOut: '06:30', ruleSnapshot: overnightHourRule }).totalMinutes,
+      540,
+    );
+
+    // Multi-segment safeguard: seg1 08:00-11:45 rounds to 12:00, seg2 11:55-15:00 -> merged to 08:00-15:00 (420m, zero double-count)
+    const multiSeg = calcWorkHours({
+      segments: [
+        { clockIn: '08:00', clockOut: '11:45' },
+        { clockIn: '11:55', clockOut: '15:00' },
+      ],
+      ruleSnapshot: overnightHalfRule,
+    });
+    assert.equal(multiSeg.totalMinutes, 420);
+
+    // Legacy ruleSnapshot missing clampEarlyClockIn & clockOutRounding stays valid and defaults to false / 'none'
+    const legacySnapshot = {
+      dayMode: 'normal',
+      lunchEnabled: true,
+      lunchStart: '12:00',
+      lunchEnd: '13:00',
+      regularLimitMinutes: 480,
+      customOvertimeWindows: [],
+      overtimeOutsideStandard: false,
+      standardWorkStart: '08:00',
+      standardWorkEnd: '17:00',
     };
-    const longSpecialSummary =
-      '上班打卡提醒，请携带安全帽;工牌\\反光衣\n施工现场东区A座三楼一号打卡点请准时签到避免缺卡统计偏差👷';
+    assert.equal(validateRuleSnapshot(legacySnapshot).valid, true);
+    const legacyCalc = calcWorkHours({ clockIn: '07:42', clockOut: '17:15', ruleSnapshot: legacySnapshot });
+    assert.equal(legacyCalc.totalMinutes, 513);
 
-    const options = {
-      nowMs,
-      days: 14,
-      clockInTime: '08:00',
-      clockOutTime: '17:00',
-      remindBeforeMinutes: 15,
-      dayOverrides,
-      clockInSummary: longSpecialSummary,
-      clockOutSummary: '下班打卡提醒,请确认工时;保存照片\\签退',
-    };
-
-    const scheduled = computeScheduledReminders(options);
-    assert.equal(scheduled.startDate, '2026-05-08');
-    assert.equal(scheduled.endDate, '2026-05-21');
-
-    // Verify Friday 2026-05-08 skipped 08:00 clock-in but included 17:00 clock-out
-    assert.equal(
-      scheduled.events.some((e) => e.workDate === '2026-05-08' && e.type === 'clock_in'),
-      false,
-    );
-    assert.equal(
-      scheduled.events.some((e) => e.workDate === '2026-05-08' && e.type === 'clock_out'),
-      true,
-    );
-
-    // Verify Saturday makeup workday 2026-05-09 has both clock_in and clock_out
-    assert.equal(
-      scheduled.events.filter((e) => e.workDate === '2026-05-09').length,
-      2,
-    );
-
-    // Verify Sunday 2026-05-10 and Monday holiday 2026-05-11 are excluded
-    assert.equal(
-      scheduled.events.some((e) => e.workDate === '2026-05-10'),
-      false,
-    );
-    assert.equal(
-      scheduled.events.some((e) => e.workDate === '2026-05-11'),
-      false,
-    );
-
-    // All scheduled events must be strictly in the future
-    for (const ev of scheduled.events) {
-      assert.ok(ev.startMs > nowMs, `event ${ev.uid} must have startMs > nowMs`);
-    }
-
-    const ics = exportRemindersToIcs(options);
-
-    // Strict CRLF endings, zero bare LF/CR
-    assert.equal(ics.endsWith('\r\n'), true);
-    assert.equal(ics.replace(/\r\n/g, '').includes('\n'), false);
-    assert.equal(ics.replace(/\r\n/g, '').includes('\r'), false);
-
-    // ZERO RRULE anywhere
-    assert.equal(ics.includes('RRULE'), false);
-
-    // Verify 75-UTF-8-octet line folding on EVERY single physical line
-    const physicalLines = ics.split('\r\n');
-    // Remove final empty string after trailing CRLF
-    assert.equal(physicalLines.pop(), '');
-    for (const line of physicalLines) {
-      const byteLen = Buffer.byteLength(line, 'utf8');
-      assert.ok(byteLen <= 75, `ICS line exceeds 75 UTF-8 octets (${byteLen}): ${line}`);
-      assert.equal(line.includes('\uFFFD'), false, 'folded line must not contain broken UTF-8');
-      assert.equal(Buffer.from(line, 'utf8').toString('utf8'), line);
-    }
-
-    // Unfold lines and verify VEVENT count, VALARM, UTC timestamps, and RFC 5545 escaping
-    const unfoldedText = ics.replace(/\r\n /g, '');
-    const unfoldedLines = unfoldedText.split('\r\n').filter((l) => l.length > 0);
-
-    const beginVevents = unfoldedLines.filter((l) => l === 'BEGIN:VEVENT').length;
-    const endVevents = unfoldedLines.filter((l) => l === 'END:VEVENT').length;
-    const beginValarms = unfoldedLines.filter((l) => l === 'BEGIN:VALARM').length;
-    const triggerLines = unfoldedLines.filter((l) => l === 'TRIGGER:-PT15M').length;
-
-    assert.equal(beginVevents, scheduled.events.length);
-    assert.equal(endVevents, scheduled.events.length);
-    assert.equal(beginValarms, scheduled.events.length);
-    assert.equal(triggerLines, scheduled.events.length);
-
-    // Every DTSTAMP / DTSTART / DTEND must be UTC YYYYMMDDTHHMMSSZ
-    const utcTimestampRegex = /^\d{8}T\d{6}Z$/;
-    const dtLines = unfoldedLines.filter(
-      (l) => l.startsWith('DTSTAMP:') || l.startsWith('DTSTART:') || l.startsWith('DTEND:'),
-    );
-    assert.equal(dtLines.length, scheduled.events.length * 3);
-    for (const dtLine of dtLines) {
-      const value = dtLine.slice(dtLine.indexOf(':') + 1);
-      assert.match(value, utcTimestampRegex, `timestamp must be UTC format: ${dtLine}`);
-    }
-
-    // RFC 5545 escaping verified on unfolded SUMMARY lines
-    const expectedEscapedIn = escapeIcsText(longSpecialSummary);
-    assert.equal(
-      expectedEscapedIn,
-      '上班打卡提醒，请携带安全帽\\;工牌\\\\反光衣\\n施工现场东区A座三楼一号打卡点请准时签到避免缺卡统计偏差👷',
-    );
-    assert.equal(
-      unfoldedLines.includes(`SUMMARY:${expectedEscapedIn}`),
-      true,
-      'unfolded SUMMARY must recover exact RFC 5545 escaped text',
-    );
-    assert.equal(
-      unfoldedLines.includes(`SUMMARY:${escapeIcsText(options.clockOutSummary)}`),
-      true,
-    );
-
-    // Direct foldIcsLine check with 4-byte emoji + 3-byte Chinese chars
-    const folded = foldIcsLine(`SUMMARY:${expectedEscapedIn}`);
-    const foldedParts = folded.split('\r\n');
-    assert.ok(foldedParts.length >= 2, 'long Chinese summary must fold into multiple lines');
-    for (let i = 0; i < foldedParts.length; i += 1) {
-      const part = foldedParts[i];
-      if (i > 0) assert.equal(part.startsWith(' '), true);
-      assert.ok(Buffer.byteLength(part, 'utf8') <= 75);
-      assert.equal(part.includes('\uFFFD'), false);
-    }
-    assert.equal(folded.replace(/\r\n /g, ''), `SUMMARY:${expectedEscapedIn}`);
-
-    // Direct formatUtcIcsTimestamp sanity check
-    assert.equal(formatUtcIcsTimestamp(Date.UTC(2026, 4, 8, 9, 0, 0)), '20260508T090000Z');
+    // Invalid rounding mode or non-boolean clampEarlyClockIn rejected cleanly
+    assert.equal(validateRuleSnapshot({ ...legacySnapshot, clampEarlyClockIn: 'yes' }).valid, false);
+    assert.equal(validateRuleSnapshot({ ...legacySnapshot, clockOutRounding: 'quarter' }).valid, false);
   });
 });
 

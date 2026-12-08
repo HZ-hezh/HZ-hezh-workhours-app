@@ -9,7 +9,7 @@ import {
 import {
   CONFLICT_POLICIES,
   ITEM_ROLES,
-  collectPlanPhotoHashes,
+  collectPlanPhotoHashSources,
   extractBatchDaySegments,
   mergeBatchItemsIntoPlan,
   removeBatchItem,
@@ -23,6 +23,7 @@ import {
 } from '../core/batch.js';
 import {
   parseBatchPhotosSerial,
+  terminateIdleOcrWorkers,
   UNRECOGNIZED_TIME_MESSAGE,
 } from '../core/photo-parse.js';
 import { purgeOrphanPhotos } from '../core/storage.js';
@@ -68,8 +69,8 @@ function formatLocationSourcesLabel(sources = []) {
  * auto-archives photos by date with photo-by-photo display, flags unrecognized photos for
  * explicit confirm-archive adjustment without blocking other photos, allows re-assigning
  * any archived photo's workDate in preview, preserves incremental re-uploads, intercepts
- * duplicates strictly by active DB contentHash + current pending queue, and provides
- * corner delete icons on every photo.
+ * duplicates strictly by active DB contentHash + current pending queue with explicit conflict
+ * source and one-click force-import override, and provides corner delete icons on every photo.
  */
 export function openBatchImportFlow(store) {
   store.beginDraft('batch-import');
@@ -79,10 +80,11 @@ export function openBatchImportFlow(store) {
   let closed = false;
   let parsing = false;
   let committing = false;
+  let committed = false;
   let abortController = null;
   let plan = null;
   let ocrWarning = '';
-  let dupWarning = '';
+  let lastInterceptedDuplicates = [];
   const customLunchOpenDates = new Set();
   // Holds unconfirmed pending item date/time edits until user clicks 「确认归档」
   const pendingDrafts = new Map();
@@ -125,35 +127,57 @@ export function openBatchImportFlow(store) {
   };
 
   /**
-   * Purges orphan DB photos first, then collects active photo file hashes freshly from IndexedDB
-   * (`records` as single source of truth) plus current pending/grouped batch items' raw `contentHash`.
+   * Purges orphan DB photos first, then collects active photo file hashes AND conflict source
+   * metadata freshly from IndexedDB (`records` as single source of truth) plus current plan items.
    */
-  const collectFreshExistingHashes = async () => {
+  const collectFreshExistingHashState = async () => {
     await initialPurgePromise;
     await purgeOrphanPhotos().catch(() => {});
     const hashes = new Set();
+    const hashSources = new Map();
+
     if (typeof store.getActivePhotoHashes === 'function') {
       const dbActive = await store.getActivePhotoHashes();
       for (const h of dbActive.hashes || []) {
         hashes.add(h);
+      }
+      if (dbActive.hashSources instanceof Map) {
+        for (const [h, meta] of dbActive.hashSources.entries()) {
+          hashes.add(h);
+          if (!hashSources.has(h)) {
+            hashSources.set(h, meta);
+          }
+        }
       }
     } else {
       const state = store.getState();
       if ((state.records || []).length > 0) {
         for (const p of state.photos || []) {
           if (!p || p.cleaned || p.missingFile) continue;
-          if (p.contentHash) {
-            hashes.add(p.contentHash);
-          } else if (p.blobHash) {
-            hashes.add(p.blobHash);
+          const h = p.contentHash || p.blobHash || null;
+          if (h) {
+            hashes.add(h);
+            if (!hashSources.has(h)) {
+              hashSources.set(h, {
+                source: 'db',
+                workDate: p.workDate || '',
+                photoId: p.id,
+              });
+            }
           }
         }
       }
     }
-    for (const h of collectPlanPhotoHashes(plan)) {
+
+    const planSources = collectPlanPhotoHashSources(plan);
+    for (const [h, meta] of planSources.entries()) {
       hashes.add(h);
+      if (!hashSources.has(h)) {
+        hashSources.set(h, meta);
+      }
     }
-    return hashes;
+
+    return { hashes, hashSources };
   };
 
   const bodyEl = document.createElement('div');
@@ -181,7 +205,7 @@ export function openBatchImportFlow(store) {
         <div class="progress-fill" data-role="progress-fill" style="width: 0%"></div>
       </div>
     </div>
-    <div class="photo-dup-warning" data-role="dup-warning" hidden style="display:none;"></div>
+    <div class="photo-dup-warning" data-role="dup-warning" data-testid="batch-dup-warning" hidden style="display:none;"></div>
     <div class="batch-overnight-banner" data-role="ocr-warning" hidden style="display:none;"></div>
   `;
   bodyEl.appendChild(topBox);
@@ -200,27 +224,6 @@ export function openBatchImportFlow(store) {
   commitBtn.textContent = '一键确认入库';
   commitBtn.disabled = true;
 
-  const sheet = openSheet({
-    title: '一键批量导图',
-    bodyEl,
-    footerEl: commitBtn,
-    onClose: () => {
-      if (closed) return;
-      closed = true;
-      if (abortController) {
-        abortController.abort();
-        abortController = null;
-      }
-      plan = null;
-      dupWarning = '';
-      ocrWarning = '';
-      customLunchOpenDates.clear();
-      pendingDrafts.clear();
-      revokeAllThumbs();
-      store.endDraft('batch-import');
-    },
-  });
-
   const fileInput = topBox.querySelector('[data-testid="batch-file-input"]');
   const fileLabelEl = topBox.querySelector('[data-role="batch-file-label"]');
   const progressBox = topBox.querySelector('[data-role="progress-box"]');
@@ -230,6 +233,48 @@ export function openBatchImportFlow(store) {
   const dupWarningEl = topBox.querySelector('[data-role="dup-warning"]');
   const ocrWarningEl = topBox.querySelector('[data-role="ocr-warning"]');
 
+  const sheet = openSheet({
+    title: '一键批量导图',
+    bodyEl,
+    footerEl: commitBtn,
+    beforeClose: async () => {
+      if (committed || committing) return true;
+      const pendingCount = plan?.pendingItems?.length || 0;
+      const groupedCount = (plan?.dayGroups || []).reduce((acc, g) => acc + (g.items?.length || 0), 0);
+      if (parsing || pendingCount + groupedCount > 0) {
+        return openConfirmDialog({
+          title: '放弃未入库的批量导入？',
+          message: parsing
+            ? '照片正在解析中，关闭后将取消本次解析并清空已选照片。确定关闭吗？'
+            : `还有 ${pendingCount + groupedCount} 张照片尚未点击「一键确认入库」，关闭后将清空本次选择。确定关闭吗？`,
+          confirmText: '放弃并关闭',
+          cancelText: '继续编辑',
+          danger: true,
+        });
+      }
+      return true;
+    },
+    onClose: () => {
+      if (closed) return;
+      closed = true;
+      if (abortController) {
+        abortController.abort();
+        abortController = null;
+      }
+      if (fileInput) {
+        fileInput.value = '';
+      }
+      plan = null;
+      lastInterceptedDuplicates = [];
+      ocrWarning = '';
+      customLunchOpenDates.clear();
+      pendingDrafts.clear();
+      revokeAllThumbs();
+      terminateIdleOcrWorkers().catch(() => {});
+      store.endDraft('batch-import');
+    },
+  });
+
   function handleRemoveItem(itemId) {
     if (!plan) return;
     try {
@@ -238,7 +283,10 @@ export function openBatchImportFlow(store) {
         (nextPlan.pendingItems?.length || 0) === 0 && (nextPlan.dayGroups?.length || 0) === 0;
       plan = isEmpty ? null : nextPlan;
       pendingDrafts.delete(itemId);
-      dupWarning = '';
+      lastInterceptedDuplicates = [];
+      if (fileInput) {
+        fileInput.value = '';
+      }
       revokeThumb(itemId);
       renderPlan();
     } catch (err) {
@@ -279,15 +327,54 @@ export function openBatchImportFlow(store) {
         : '一键确认入库';
   }
 
+  function renderDupWarningBanner() {
+    if (!Array.isArray(lastInterceptedDuplicates) || lastInterceptedDuplicates.length === 0) {
+      dupWarningEl.innerHTML = '';
+      setVisible(dupWarningEl, false);
+      return;
+    }
+
+    const linesHtml = lastInterceptedDuplicates
+      .map((d) => {
+        const name = escapeHtml(d.fileName || '未命名照片');
+        const detail = escapeHtml(d.conflictDetail || '与已有照片内容完全相同');
+        return `<div class="photo-dup-item">• <strong>${name}</strong>：${detail}</div>`;
+      })
+      .join('');
+
+    const hasForceFiles = lastInterceptedDuplicates.some((d) => Boolean(d.file));
+    dupWarningEl.innerHTML = `
+      <div class="photo-dup-row">
+        <div class="photo-dup-text">
+          <div class="photo-dup-title">已拦截 ${lastInterceptedDuplicates.length} 张重复照片</div>
+          ${linesHtml}
+        </div>
+        ${
+          hasForceFiles
+            ? `<button type="button" class="btn btn-secondary btn-sm photo-dup-force-btn" data-action="force-import-duplicates" data-testid="btn-force-import-duplicates">忽略重复，仍要导入</button>`
+            : ''
+        }
+      </div>
+    `;
+    const forceBtn = dupWarningEl.querySelector('[data-action="force-import-duplicates"]');
+    if (forceBtn) {
+      forceBtn.addEventListener('click', () => {
+        if (parsing || committing) return;
+        const filesToForce = lastInterceptedDuplicates.map((d) => d.file).filter(Boolean);
+        lastInterceptedDuplicates = [];
+        renderDupWarningBanner();
+        if (filesToForce.length > 0) {
+          parseFilesIntoPlan(filesToForce, { skipDuplicateCheck: true });
+        }
+      });
+    }
+    setVisible(dupWarningEl, true);
+  }
+
   function renderPlan() {
     contentBox.innerHTML = '';
 
-    if (dupWarning) {
-      dupWarningEl.textContent = dupWarning;
-      setVisible(dupWarningEl, true);
-    } else {
-      setVisible(dupWarningEl, false);
-    }
+    renderDupWarningBanner();
 
     if (ocrWarning) {
       ocrWarningEl.textContent = ocrWarning;
@@ -323,8 +410,7 @@ export function openBatchImportFlow(store) {
       pendingSection.dataset.testid = 'batch-pending-section';
 
       const heading = document.createElement('h3');
-      heading.style.fontSize = '14px';
-      heading.style.fontWeight = '700';
+      heading.className = 'batch-section-heading';
       heading.textContent = `待微调（${plan.pendingItems.length} 张 · 未识别拍摄日期）`;
       pendingSection.appendChild(heading);
 
@@ -364,9 +450,7 @@ export function openBatchImportFlow(store) {
         const displayHasValidTime = parseTimeToMinutes(defaultTimeVal) !== null;
 
         const header = document.createElement('div');
-        header.className = 'batch-item-row';
-        header.style.borderTop = 'none';
-        header.style.padding = '0';
+        header.className = 'batch-item-row batch-pending-header';
         header.innerHTML = `
           <div class="photo-thumb" style="cursor:pointer;" data-action="view-thumb">
             ${
@@ -376,8 +460,8 @@ export function openBatchImportFlow(store) {
             }
             <button type="button" class="photo-delete-btn" data-action="delete-batch-photo" data-testid="delete-batch-photo" aria-label="删除照片">×</button>
           </div>
-          <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:4px;">
-            <strong style="font-size:14px;word-break:break-all;">${escapeHtml(item.fileName || '未命名照片')}</strong>
+          <div class="batch-pending-meta">
+            <strong class="batch-pending-filename">${escapeHtml(item.fileName || '未命名照片')}</strong>
             <div class="batch-adjust-warn">${escapeHtml(reasonText)}</div>
             <div style="font-size:12.5px;color:${displayHasValidTime ? 'var(--ink-muted)' : 'var(--amber)'};">
               ${displayHasValidTime ? `识别时间：${escapeHtml(defaultTimeVal)}` : escapeHtml(UNRECOGNIZED_TIME_MESSAGE)}
@@ -437,19 +521,23 @@ export function openBatchImportFlow(store) {
           card.appendChild(chips);
         }
 
-        // Manual date/time inputs (timeInp auto-filled with preferred item.timeCandidates[0].value; no candidate time chips)
+        // Manual date/time inputs: strict 2-col minmax(0,1fr) grid (<360px single col) + clear empty date placeholder
         const manualRow = document.createElement('div');
-        manualRow.className = 'form-row-inline';
+        manualRow.className = 'batch-pending-datetime-grid';
         manualRow.innerHTML = `
           <div class="form-row">
             <label class="form-label" style="font-size:12px;">归档日期</label>
-            <input type="date" class="input" value="${escapeHtml(currentDateVal)}" aria-label="归档日期" data-role="pending-date" data-testid="pending-date-input" />
+            <div class="date-input-wrap" data-empty="${currentDateVal ? 'false' : 'true'}">
+              <input type="date" class="input" value="${escapeHtml(currentDateVal)}" aria-label="归档日期" data-role="pending-date" data-testid="pending-date-input" />
+              <span class="date-placeholder-label" aria-hidden="true">请选择日期</span>
+            </div>
           </div>
           <div class="form-row">
             <label class="form-label" style="font-size:12px;">拍摄时间（可选）</label>
             <input type="time" class="input" value="${escapeHtml(currentTimeVal)}" aria-label="拍摄时间" data-role="pending-time" data-testid="pending-time-input" />
           </div>
         `;
+        const dateWrap = manualRow.querySelector('.date-input-wrap');
         const dateInp = manualRow.querySelector('[data-role="pending-date"]');
         const timeInp = manualRow.querySelector('[data-role="pending-time"]');
         if (currentTimeVal) {
@@ -468,6 +556,9 @@ export function openBatchImportFlow(store) {
         const syncPendingDraftUi = () => {
           const dVal = dateInp.value;
           const tVal = timeInp.value;
+          if (dateWrap) {
+            dateWrap.dataset.empty = dVal ? 'false' : 'true';
+          }
           pendingDrafts.set(item.id, { workDate: dVal, time: tVal });
           confirmArchiveBtn.disabled = !isValidDateString(dVal);
           for (const btn of dateChipButtons) {
@@ -925,20 +1016,20 @@ export function openBatchImportFlow(store) {
     if (abortController) {
       abortController.abort();
     }
+    terminateIdleOcrWorkers().catch(() => {});
   });
 
-  // Incremental merge (preserves existing photos & edits, auto-archives dated photos)
-  fileInput.addEventListener('change', async (ev) => {
-    const files = Array.from(ev.target.files || []);
-    ev.target.value = '';
-    if (files.length === 0) return;
+  async function parseFilesIntoPlan(files, { skipDuplicateCheck = false } = {}) {
+    if (!Array.isArray(files) || files.length === 0) return;
 
     if (abortController) {
       abortController.abort();
     }
 
     ocrWarning = '';
-    dupWarning = '';
+    if (!skipDuplicateCheck) {
+      lastInterceptedDuplicates = [];
+    }
     parsing = true;
     updateCommitButtonState();
 
@@ -950,7 +1041,9 @@ export function openBatchImportFlow(store) {
     renderPlan();
 
     const preState = store.getState();
-    const existingHashes = await collectFreshExistingHashes();
+    const { hashes: existingHashes, hashSources: existingHashSources } = skipDuplicateCheck
+      ? { hashes: new Set(), hashSources: new Map() }
+      : await collectFreshExistingHashState();
     if (closed) return;
 
     try {
@@ -958,6 +1051,9 @@ export function openBatchImportFlow(store) {
         signal: abortController.signal,
         savedLocations: preState.locations || [],
         existingHashes,
+        existingHashSources,
+        skipDuplicateCheck,
+        reuseWorkers: true,
         nowMs: Date.now(),
         onProgress: ({ index, total, fileName }) => {
           if (closed) return;
@@ -977,11 +1073,15 @@ export function openBatchImportFlow(store) {
         ocrWarning = result.errorMessage;
       }
 
-      // Duplicate photo interception warning banner & toast
+      // Duplicate photo interception warning banner with explicit conflict source + one-click override
       if (Array.isArray(result.duplicates) && result.duplicates.length > 0) {
-        const names = result.duplicates.map((d) => d.fileName || '未命名照片').join('、');
-        dupWarning = `已拦截 ${result.duplicates.length} 张重复照片（${names}），不能重复导入相同照片`;
-        showToast(dupWarning, 'warning', 4000);
+        lastInterceptedDuplicates = result.duplicates;
+        const first = result.duplicates[0];
+        const toastSummary =
+          result.duplicates.length === 1
+            ? `已拦截 ${first.fileName || '照片'}（${first.conflictDetail || '重复照片'}），可点「忽略重复，仍要导入」放行`
+            : `已拦截 ${result.duplicates.length} 张重复照片，可查看冲突来源或点「忽略重复，仍要导入」`;
+        showToast(toastSummary, 'warning', 4500);
       }
 
       const state = store.getState();
@@ -1006,6 +1106,8 @@ export function openBatchImportFlow(store) {
             : '已取消本次批量解析',
           'info',
         );
+      } else if (skipDuplicateCheck && result.items?.length > 0) {
+        showToast(`已忽略重复并导入 ${result.items.length} 张照片`, 'success', 3200);
       }
 
       renderPlan();
@@ -1017,6 +1119,14 @@ export function openBatchImportFlow(store) {
       showToast(err?.message || '批量解析失败', 'error');
       renderPlan();
     }
+  }
+
+  // Incremental merge (preserves existing photos & edits, auto-archives dated photos)
+  fileInput.addEventListener('change', async (ev) => {
+    const files = Array.from(ev.target.files || []);
+    ev.target.value = '';
+    if (files.length === 0) return;
+    await parseFilesIntoPlan(files, { skipDuplicateCheck: false });
   });
 
   commitBtn.addEventListener('click', async () => {
@@ -1050,6 +1160,7 @@ export function openBatchImportFlow(store) {
 
     try {
       const summary = await store.commitBatchPlan(plan);
+      committed = true;
       const parts = [];
       if (summary.createdDays > 0) parts.push(`新增 ${summary.createdDays} 天`);
       if (summary.overwrittenDays > 0) parts.push(`覆盖 ${summary.overwrittenDays} 天`);

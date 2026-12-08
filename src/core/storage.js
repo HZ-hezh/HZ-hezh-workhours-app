@@ -47,6 +47,8 @@ const DEFAULT_SETTINGS_RULE_SNAPSHOT = Object.freeze({
   overtimeOutsideStandard: true,
   standardWorkStart: '08:00',
   standardWorkEnd: '17:00',
+  clampEarlyClockIn: true,
+  clockOutRounding: 'none',
 });
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -167,30 +169,32 @@ export function mergeWithDefaultSettings(raw) {
   let defaultRuleSnapshot;
   try {
     if (isPlainObject(src.defaultRuleSnapshot)) {
+      const rulePatch = {};
       if (src.defaultRuleSnapshot.overtimeOutsideStandard === undefined) {
-        defaultRuleSnapshot = createRuleSnapshot(src.defaultRuleSnapshot, {
-          overtimeOutsideStandard: true,
-          standardWorkStart:
-            parseTimeToMinutes(src.defaultRuleSnapshot.standardWorkStart) !== null
-              ? src.defaultRuleSnapshot.standardWorkStart
-              : defaultClockIn,
-          standardWorkEnd:
-            parseTimeToMinutes(src.defaultRuleSnapshot.standardWorkEnd) !== null
-              ? src.defaultRuleSnapshot.standardWorkEnd
-              : defaultClockOut,
-        });
+        rulePatch.overtimeOutsideStandard = true;
+        rulePatch.standardWorkStart =
+          parseTimeToMinutes(src.defaultRuleSnapshot.standardWorkStart) !== null
+            ? src.defaultRuleSnapshot.standardWorkStart
+            : defaultClockIn;
+        rulePatch.standardWorkEnd =
+          parseTimeToMinutes(src.defaultRuleSnapshot.standardWorkEnd) !== null
+            ? src.defaultRuleSnapshot.standardWorkEnd
+            : defaultClockOut;
       } else if (
         src.defaultRuleSnapshot.overtimeOutsideStandard === true &&
         (src.defaultRuleSnapshot.standardWorkStart === undefined ||
           src.defaultRuleSnapshot.standardWorkEnd === undefined)
       ) {
-        defaultRuleSnapshot = createRuleSnapshot(src.defaultRuleSnapshot, {
-          standardWorkStart: src.defaultRuleSnapshot.standardWorkStart ?? defaultClockIn,
-          standardWorkEnd: src.defaultRuleSnapshot.standardWorkEnd ?? defaultClockOut,
-        });
-      } else {
-        defaultRuleSnapshot = createRuleSnapshot(src.defaultRuleSnapshot);
+        rulePatch.standardWorkStart = src.defaultRuleSnapshot.standardWorkStart ?? defaultClockIn;
+        rulePatch.standardWorkEnd = src.defaultRuleSnapshot.standardWorkEnd ?? defaultClockOut;
       }
+      if (src.defaultRuleSnapshot.clampEarlyClockIn === undefined) {
+        rulePatch.clampEarlyClockIn = true;
+      }
+      if (src.defaultRuleSnapshot.clockOutRounding === undefined) {
+        rulePatch.clockOutRounding = 'none';
+      }
+      defaultRuleSnapshot = createRuleSnapshot(src.defaultRuleSnapshot, rulePatch);
     } else {
       defaultRuleSnapshot = createRuleSnapshot(DEFAULT_SETTINGS.defaultRuleSnapshot, {
         standardWorkStart: defaultClockIn,
@@ -466,6 +470,7 @@ export async function getActivePhotoHashes(dbOverride = null) {
       activePhotos: [],
       activeBlobIds: new Set(),
       hashes: new Set(),
+      hashSources: new Map(),
     };
   }
 
@@ -474,6 +479,7 @@ export async function getActivePhotoHashes(dbOverride = null) {
   const activeBlobIds = new Set();
   const activePhotos = [];
   const hashes = new Set();
+  const hashSources = new Map();
 
   for (const p of rawPhotos) {
     if (
@@ -488,12 +494,22 @@ export async function getActivePhotoHashes(dbOverride = null) {
     }
     activeBlobIds.add(p.id);
     activePhotos.push(p);
+    const sourceMeta = {
+      source: 'db',
+      workDate: typeof p.workDate === 'string' ? p.workDate : '',
+      photoId: p.id,
+      purpose: p.purpose || 'attachment',
+    };
     if (typeof p.contentHash === 'string' && p.contentHash.trim()) {
-      hashes.add(p.contentHash.trim());
+      const h = p.contentHash.trim();
+      hashes.add(h);
+      if (!hashSources.has(h)) hashSources.set(h, sourceMeta);
     } else if (typeof p.blobHash === 'string' && p.blobHash.trim()) {
       // Direct camera photos have contentHash === null; track their watermarked JPEG hash
       // so re-importing the exact exported watermark photo is still detected.
-      hashes.add(p.blobHash.trim());
+      const h = p.blobHash.trim();
+      hashes.add(h);
+      if (!hashSources.has(h)) hashSources.set(h, sourceMeta);
     }
   }
 
@@ -501,6 +517,7 @@ export async function getActivePhotoHashes(dbOverride = null) {
     activePhotos,
     activeBlobIds,
     hashes,
+    hashSources,
   };
 }
 
@@ -655,6 +672,7 @@ export async function loadAllState() {
     settingsEntry,
     overridesEntry,
     notesEntry,
+    lastBackupEntry,
   ] = await Promise.all([
     tx.objectStore('records').getAll(),
     tx.objectStore('photos').getAll(),
@@ -663,6 +681,7 @@ export async function loadAllState() {
     tx.objectStore('meta').get('settings'),
     tx.objectStore('meta').get('dayOverrides'),
     tx.objectStore('meta').get('dayNotes'),
+    tx.objectStore('meta').get('lastBackupAt'),
   ]);
   await donePromise;
 
@@ -675,6 +694,10 @@ export async function loadAllState() {
   const rawNotes = notesEntry?.value;
   const dayNotes =
     isPlainObject(rawNotes) && validateDayNotes(rawNotes).valid ? { ...rawNotes } : {};
+  const lastBackupAt =
+    typeof lastBackupEntry?.value === 'number' && Number.isFinite(lastBackupEntry.value)
+      ? lastBackupEntry.value
+      : null;
 
   // Verify actual blob presence so orphaned photo metadata never causes phantom duplicate blocks
   const blobKeySet = new Set(rawBlobKeys);
@@ -706,7 +729,22 @@ export async function loadAllState() {
     settings,
     dayOverrides,
     dayNotes,
+    lastBackupAt,
   };
+}
+
+/**
+ * Records the timestamp of the user's most recent JSON backup in `meta` (`lastBackupAt`).
+ */
+export async function recordLastBackupAt(timestampMs = Date.now()) {
+  const value = isValidInteger(timestampMs) ? timestampMs : Date.now();
+  const db = await openAppDb();
+  const tx = db.transaction(['meta'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+  await tx.objectStore('meta').put({ key: 'lastBackupAt', value });
+  await donePromise;
+  return value;
 }
 
 /**

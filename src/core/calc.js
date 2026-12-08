@@ -28,6 +28,8 @@ export const DEFAULT_RULE_SNAPSHOT = Object.freeze({
   overtimeOutsideStandard: false,
   standardWorkStart: '08:00',
   standardWorkEnd: '17:00',
+  clampEarlyClockIn: false,
+  clockOutRounding: 'none',
 });
 
 function isPlainObjectLike(value) {
@@ -40,6 +42,25 @@ function sumIntervalMinutes(intervals) {
     total += intervals[i][1] - intervals[i][0];
   }
   return total;
+}
+
+/**
+ * Rounds an integer clock-out minute mark (supports overnight outMin >= 1440):
+ * - 'none': exact minute
+ * - 'half_hour': Math.floor((outMin + 15) / 30) * 30
+ * - 'one_hour': Math.floor((outMin + 30) / 60) * 60
+ */
+export function roundClockOutMinutes(outMin, mode = 'none') {
+  if (!isValidInteger(outMin)) {
+    throw new RangeError(`outMin must be a safe integer, got: ${String(outMin)}`);
+  }
+  if (mode === 'half_hour') {
+    return Math.floor((outMin + 15) / 30) * 30;
+  }
+  if (mode === 'one_hour') {
+    return Math.floor((outMin + 30) / 60) * 60;
+  }
+  return outMin;
 }
 
 /**
@@ -87,6 +108,20 @@ export function createRuleSnapshot(baseSettings = DEFAULT_RULE_SNAPSHOT, overrid
         ? baseSettings.standardWorkEnd
         : DEFAULT_RULE_SNAPSHOT.standardWorkEnd;
 
+  const clampEarlyClockIn =
+    overrides.clampEarlyClockIn !== undefined
+      ? overrides.clampEarlyClockIn
+      : baseSettings.clampEarlyClockIn !== undefined
+        ? baseSettings.clampEarlyClockIn
+        : DEFAULT_RULE_SNAPSHOT.clampEarlyClockIn;
+
+  const clockOutRounding =
+    overrides.clockOutRounding !== undefined
+      ? overrides.clockOutRounding
+      : baseSettings.clockOutRounding !== undefined
+        ? baseSettings.clockOutRounding
+        : DEFAULT_RULE_SNAPSHOT.clockOutRounding;
+
   const snapshot = {
     dayMode: merged.dayMode,
     lunchEnabled: merged.lunchEnabled,
@@ -97,6 +132,8 @@ export function createRuleSnapshot(baseSettings = DEFAULT_RULE_SNAPSHOT, overrid
     overtimeOutsideStandard,
     standardWorkStart,
     standardWorkEnd,
+    clampEarlyClockIn,
+    clockOutRounding,
   };
 
   assertValid(validateRuleSnapshot(snapshot), 'Invalid ruleSnapshot');
@@ -541,6 +578,45 @@ export function calcWorkHours(params) {
     isCrossMidnight = rawEndMin < startMin;
     const endMin = isCrossMidnight ? rawEndMin + MINUTES_PER_DAY : rawEndMin;
     rawIntervals = [[startMin, endMin]];
+  }
+
+  // Step 0: Apply optional clock-in early clamp & clock-out rounding in strict integer minutes
+  const clampEarly = ruleSnapshot.clampEarlyClockIn === true;
+  const stdStartForClamp = clampEarly
+    ? parseTimeToMinutes(ruleSnapshot.standardWorkStart)
+    : null;
+  const roundingMode = ruleSnapshot.clockOutRounding || 'none';
+
+  if (clampEarly || roundingMode !== 'none') {
+    const adjustedIntervals = [];
+    for (let i = 0; i < rawIntervals.length; i += 1) {
+      const [segStart, segEnd] = rawIntervals[i];
+      let effectiveIn = segStart;
+      if (clampEarly && stdStartForClamp !== null && effectiveIn < stdStartForClamp) {
+        effectiveIn = stdStartForClamp;
+      }
+      const effectiveOut = roundClockOutMinutes(segEnd, roundingMode);
+      if (effectiveOut > effectiveIn) {
+        adjustedIntervals.push([effectiveIn, effectiveOut]);
+      }
+    }
+    // Merge to prevent double-counting if rounding pushes one segment's end into the next segment's start
+    rawIntervals = mergeIntervals(adjustedIntervals);
+
+    if (rawIntervals.length === 0) {
+      return {
+        totalMinutes: 0,
+        regularMinutes: 0,
+        overtimeMinutes: 0,
+        lunchDeductedMinutes: 0,
+        designatedOvertimeMinutes: 0,
+        isZeroDuration: true,
+        isEarlyLeave: false,
+        isCrossMidnight,
+        effectiveIntervals: [],
+        calcVersion: CALC_VERSION,
+      };
+    }
   }
 
   // Step 1: Lunch deduction ONCE across all non-overlapping daily intervals

@@ -1981,7 +1981,9 @@ import {
   isWeChatBrowser,
   detectSharePlatform,
   getPhotoShareUiGuidance,
+  sendPhotoToFriend,
 } from '../src/core/media-share.js';
+import { collectPlanPhotoHashSources } from '../src/core/batch.js';
 
 function createMockAppDb({ records = [], photos = [], photoBlobs = [] } = {}) {
   const stores = {
@@ -2019,7 +2021,7 @@ function createMockAppDb({ records = [], photos = [], photoBlobs = [] } = {}) {
   };
 }
 
-describe('26. Real-Device Bug Fixes — 0-record orphan dedup purge & WeChat/iOS/Android share guidance', () => {
+describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources, force-import & layered Send-to-Friend', () => {
   it('Bug 1: 0 records with orphan photos + photo_blobs yields empty getActivePhotoHashes and passes re-import after purgeOrphanPhotos', async () => {
     const rawBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x42, 0x43, 0x44, 0x45, 0xff, 0xd9]);
     const photoFile = new File([rawBytes], 'orphan_reimport.jpg', { type: 'image/jpeg' });
@@ -2043,6 +2045,7 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup purge & WeChat/iOS
 
     const activeBeforePurge = await getActivePhotoHashes(orphanDb);
     assert.equal(activeBeforePurge.hashes.size, 0, '0 records MUST produce empty active hashes');
+    assert.equal(activeBeforePurge.hashSources.size, 0);
     assert.equal(activeBeforePurge.activePhotos.length, 0);
     assert.equal(
       await findDuplicatePhotoFresh({ contentHash: orphanHash }, orphanDb),
@@ -2064,7 +2067,7 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup purge & WeChat/iOS
     assert.equal(reimport.duplicates.length, 0);
     assert.equal(reimport.items.length, 1);
 
-    // 4. Live record photo IS kept while unreferenced orphan is purged
+    // 4. Live record photo IS kept with explicit DB workDate conflict source while orphan is purged
     const mixedDb = createMockAppDb({
       records: [
         {
@@ -2097,6 +2100,7 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup purge & WeChat/iOS
     });
     const mixedActive = await getActivePhotoHashes(mixedDb);
     assert.equal(mixedActive.hashes.has(orphanHash), true);
+    assert.equal(mixedActive.hashSources.get(orphanHash)?.workDate, '2026-12-05');
     assert.equal(mixedActive.hashes.has('dead_orphan_hash'), false);
     const mixedPurge = await purgeOrphanPhotos(mixedDb);
     assert.equal(mixedPurge.purgedPhotos, 1);
@@ -2104,10 +2108,60 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup purge & WeChat/iOS
     assert.equal(mixedDb.stores.photos.has('photo_orphan_2'), false);
   });
 
-  it('Bug 3: detectSharePlatform & getPhotoShareUiGuidance branch accurately for WeChat, iOS, and Android', () => {
+  it('Bug 4: reports exact duplicate conflict sources (db / plan / intra-batch) and supports skipDuplicateCheck force-import override', async () => {
+    const bytesA = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33, 0x44, 0xff, 0xd9]);
+    const bytesB = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x55, 0x66, 0x77, 0x88, 0xff, 0xd9]);
+    const file13 = new File([bytesA], '13.jpeg', { type: 'image/jpeg' });
+    const file13Copy = new File([bytesA], '13_copy.jpeg', { type: 'image/jpeg' });
+    const filePlan = new File([bytesB], 'plan_dup.jpeg', { type: 'image/jpeg' });
+    const hashA = await computeBlobHash(file13);
+    const hashB = await computeBlobHash(filePlan);
+
+    // 1. DB collision labels exact workDate
+    const dbRes = await parseBatchPhotosSerial([file13], {
+      existingHashSources: new Map([[hashA, { source: 'db', workDate: '2026-12-05' }]]),
+    });
+    assert.equal(dbRes.duplicates.length, 1);
+    assert.equal(dbRes.duplicates[0].conflictType, 'db');
+    assert.equal(dbRes.duplicates[0].conflictWorkDate, '2026-12-05');
+    assert.ok(dbRes.duplicates[0].conflictDetail.includes('2026-12-05'));
+    assert.equal(dbRes.duplicates[0].file, file13);
+
+    // 2. Plan collision labels current pending/grouped item
+    const plan = buildBatchImportPlan([
+      { id: 'item_b', fileName: 'already_in_plan.jpg', workDate: '2026-12-06', time: '08:00', contentHash: hashB },
+    ]);
+    const planSources = collectPlanPhotoHashSources(plan);
+    const planRes = await parseBatchPhotosSerial([filePlan], {
+      existingHashSources: planSources,
+    });
+    assert.equal(planRes.duplicates.length, 1);
+    assert.equal(planRes.duplicates[0].conflictType, 'plan');
+    assert.ok(planRes.duplicates[0].conflictDetail.includes('2026-12-06'));
+    assert.ok(planRes.duplicates[0].conflictDetail.includes('already_in_plan.jpg'));
+
+    // 3. Intra-batch collision labels sibling file name
+    const batchRes = await parseBatchPhotosSerial([file13, file13Copy], {});
+    assert.equal(batchRes.items.length, 1);
+    assert.equal(batchRes.duplicates.length, 1);
+    assert.equal(batchRes.duplicates[0].conflictType, 'batch');
+    assert.ok(batchRes.duplicates[0].conflictDetail.includes('13.jpeg'));
+
+    // 4. Force-import (skipDuplicateCheck: true) bypasses duplicate check cleanly
+    const forceRes = await parseBatchPhotosSerial([file13], {
+      existingHashSources: new Map([[hashA, { source: 'db', workDate: '2026-12-05' }]]),
+      skipDuplicateCheck: true,
+    });
+    assert.equal(forceRes.duplicates.length, 0);
+    assert.equal(forceRes.items.length, 1);
+    assert.equal(forceRes.items[0].fileName, '13.jpeg');
+  });
+
+  it('Bug 3: repeatable Send-to-Friend guidance and layered execution (native -> Web Share -> clipboard -> longpress)', async () => {
     const origNav = globalThis.navigator;
+    const blob = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' });
     try {
-      // WeChat on iOS must classify as 'wechat' (NOT 'ios')
+      // WeChat on iOS classifies as 'wechat' with repeatable primary Send-to-Friend button & imageFirst
       Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
         value: {
@@ -2120,26 +2174,56 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup purge & WeChat/iOS
       assert.equal(detectSharePlatform(), 'wechat');
       const wxGuide = getPhotoShareUiGuidance();
       assert.equal(wxGuide.imageFirst, true);
-      assert.equal(wxGuide.showShareButton, false);
-      assert.equal(wxGuide.showDownloadButton, false);
-      assert.ok(wxGuide.highlightHint.includes('发送给朋友'));
+      assert.equal(wxGuide.showShareButton, true);
+      assert.ok(wxGuide.shareButtonLabel.includes('发送给朋友'));
 
-      // iOS Safari/PWA
+      // Without native/clipboard in WeChat, sendPhotoToFriend falls back cleanly to unobstructed long-press
+      const wxFallback = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
+      assert.equal(wxFallback.reason, 'fallback_longpress');
+      assert.ok(wxFallback.message.includes('发送给朋友'));
+
+      // Native sharer hook takes priority #1 even inside WeChat / WebView and is repeatable
+      let nativeCalls = 0;
+      registerNativePhotoSharer(async () => {
+        nativeCalls += 1;
+        return { ok: true, message: '原生分享成功' };
+      });
+      const n1 = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
+      const n2 = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
+      assert.equal(n1.ok, true);
+      assert.equal(n1.method, 'native');
+      assert.equal(n2.ok, true);
+      assert.equal(nativeCalls, 2);
+      registerNativePhotoSharer(null);
+
+      // iOS Safari with Web Share API: AbortError recovers silently and allows immediate retry
+      let shareCalls = 0;
       Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
         value: {
           userAgent:
             'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Version/17.4 Mobile/15E148 Safari/604.1',
           maxTouchPoints: 5,
+          canShare: () => true,
+          share: async () => {
+            shareCalls += 1;
+            if (shareCalls === 1) {
+              const err = new Error('User cancelled');
+              err.name = 'AbortError';
+              throw err;
+            }
+          },
         },
       });
       assert.equal(detectSharePlatform(), 'ios');
-      const iosGuide = getPhotoShareUiGuidance();
-      assert.equal(iosGuide.showShareButton, true);
-      assert.equal(iosGuide.shareButtonLabel, '存到手机相册（选“存储图像”）');
-      assert.ok(iosGuide.warningHint.includes('不要在分享面板直接点微信'));
+      const r1 = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
+      assert.equal(r1.cancelled, true);
+      const r2 = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
+      assert.equal(r2.ok, true);
+      assert.equal(r2.method, 'share');
+      assert.equal(shareCalls, 2);
 
-      // Android Chrome
+      // Android Chrome guidance keeps repeatable share + ghost download fallback
       Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
         value: {
@@ -2150,11 +2234,11 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup purge & WeChat/iOS
       });
       assert.equal(detectSharePlatform(), 'android');
       const andGuide = getPhotoShareUiGuidance();
-      assert.equal(andGuide.showShareButton, false);
+      assert.equal(andGuide.showShareButton, true);
       assert.equal(andGuide.showDownloadButton, true);
       assert.equal(andGuide.downloadButtonVariant, 'ghost');
-      assert.ok(andGuide.downloadButtonLabel.includes('变文件'));
     } finally {
+      registerNativePhotoSharer(null);
       if (origNav === undefined) {
         delete globalThis.navigator;
       } else {

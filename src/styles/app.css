@@ -1027,12 +1027,14 @@ input[type="number"] {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .form-row-inline {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: var(--space-3);
+  min-width: 0;
 }
 
 .form-label {
@@ -1049,6 +1051,9 @@ input[type="number"] {
 .select,
 .textarea {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   min-height: 46px;
   padding: 10px var(--space-3);
   border-radius: var(--radius-sm);
@@ -1489,11 +1494,49 @@ input[type="number"] {
   border: 1px solid var(--red-border);
   border-left: 3px solid var(--red);
   border-radius: var(--radius-sm);
-  padding: var(--space-2) var(--space-3);
+  padding: 10px 12px;
   font-size: 13px;
   font-weight: 600;
   color: #991b1b;
   line-height: 1.5;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.photo-dup-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.photo-dup-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.photo-dup-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #991b1b;
+}
+
+.photo-dup-item {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #7f1d1d;
+  word-break: break-word;
+}
+
+.photo-dup-force-btn {
+  flex: 0 0 auto;
+  min-height: 44px;
+  white-space: nowrap;
+  align-self: center;
 }
 
 .batch-adjust-warn {
@@ -1532,6 +1575,18 @@ input[type="number"] {
   border-radius: var(--radius-md);
   overflow: hidden;
   pointer-events: auto;
+  transition: box-shadow 200ms var(--ease-standard);
+}
+
+.photo-viewer-stage-highlight {
+  box-shadow: 0 0 0 3px var(--primary), 0 8px 24px rgba(26, 92, 224, 0.28);
+}
+
+.photo-viewer-media-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
 }
 
 .photo-viewer-img {
@@ -1586,28 +1641,42 @@ input[type="number"] {
   line-height: 1.5;
 }
 
-.camera-fs-hd-row {
-  display: flex;
-  justify-content: center;
-  margin-bottom: 8px;
-}
-
-.camera-fs-hd-btn {
-  position: relative;
-  overflow: hidden;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 13px;
-  padding: 6px 14px;
-}
-
 .app-version-footer {
   text-align: center;
   font-size: 12px;
   color: var(--ink-faint);
-  padding: 6px 0 12px;
+  padding: 6px 0 calc(12px + var(--safe-bottom));
   font-variant-numeric: tabular-nums;
+}
+
+.home-tip-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.home-tip-banner-warn {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: #92400e;
+}
+
+.home-tip-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.home-tip-close {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .batch-item-date-row {
@@ -1619,7 +1688,7 @@ input[type="number"] {
 .batch-item-date-input {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 40px;
+  min-height: 44px;
   padding: 6px 10px;
 }
 
@@ -1686,7 +1755,14 @@ input[type="number"] {
 .batch-section {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: 10px;
+}
+
+.batch-section-heading {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+  margin: 2px 0 0;
 }
 
 .batch-card {
@@ -1698,6 +1774,8 @@ input[type="number"] {
   flex-direction: column;
   gap: var(--space-3);
   box-shadow: var(--shadow-card);
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 .batch-pending-card {
@@ -1705,10 +1783,98 @@ input[type="number"] {
   border: 1px solid var(--amber-border);
   border-left: 3px solid var(--amber);
   border-radius: var(--radius-lg);
-  padding: var(--space-4);
+  padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: 12px;
+  overflow: hidden;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+}
+
+.batch-pending-header {
+  border-top: none;
+  padding: 0;
+  gap: 12px;
+}
+
+.batch-pending-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.batch-pending-filename {
+  font-size: 14px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.batch-pending-datetime-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+@media (max-width: 359px) {
+  .batch-pending-datetime-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.batch-pending-datetime-grid .form-row {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.batch-pending-datetime-grid input[type="date"],
+.batch-pending-datetime-grid input[type="time"] {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  height: 44px;
+  min-height: 44px;
+  font-size: 14px;
+  padding: 8px 10px;
+}
+
+.date-input-wrap {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.date-placeholder-label {
+  display: none;
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 13.5px;
+  color: var(--ink-muted);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.date-input-wrap[data-empty="true"] input[type="date"] {
+  color: transparent;
+}
+
+.date-input-wrap[data-empty="true"] input[type="date"]::-webkit-datetime-edit {
+  color: transparent;
+}
+
+.date-input-wrap[data-empty="true"] .date-placeholder-label {
+  display: block;
 }
 
 .batch-item-row {
@@ -2049,16 +2215,19 @@ input[type="number"] {
   white-space: nowrap;
 }
 
-.cal-note {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--ink-secondary);
-  line-height: 1.2;
-  padding: 0 2px;
+.cal-cell {
+  position: relative;
+}
+
+.cal-note-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+  pointer-events: none;
 }
 
 .segment-card {

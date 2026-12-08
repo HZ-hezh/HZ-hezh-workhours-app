@@ -1346,7 +1346,10 @@ async function renderFullScaledOcrBlob(cleanImg) {
  * to a clean scaled full image only if cropped passes did not extract both.
  * Always closes ImageBitmap and zeroes temporary canvases in finally.
  */
-async function runMultiRegionWatermarkOcr(fileOrBlob, session) {
+async function runMultiRegionWatermarkOcr(fileOrBlob, session, { signal } = {}) {
+  if (signal?.aborted) {
+    return { text: '', error: null };
+  }
   if (!session || session.failed) {
     return {
       text: '',
@@ -1405,11 +1408,14 @@ async function runMultiRegionWatermarkOcr(fileOrBlob, session) {
     ];
 
     for (const pass of passes) {
+      if (signal?.aborted) {
+        break;
+      }
       const variantBlob = await renderPreprocessedRegionBlob(cleanImg, pass.region, {
         invert: pass.invert,
         whiteBoost: pass.whiteBoost,
       });
-      if (!variantBlob) {
+      if (!variantBlob || signal?.aborted) {
         continue;
       }
       const res = await session.recognize(variantBlob);
@@ -1422,10 +1428,12 @@ async function runMultiRegionWatermarkOcr(fileOrBlob, session) {
     }
 
     // Final fallback on full scaled image if watermark regions didn't yield both date and time
-    if (foundDates.size === 0 || foundTimes.size === 0) {
+    if (!signal?.aborted && (foundDates.size === 0 || foundTimes.size === 0)) {
       const fullBlob = await renderFullScaledOcrBlob(cleanImg);
-      const res = await session.recognize(fullBlob || fileOrBlob);
-      absorbResult(res);
+      if (!signal?.aborted) {
+        const res = await session.recognize(fullBlob || fileOrBlob);
+        absorbResult(res);
+      }
     }
 
     return {
@@ -1442,8 +1450,8 @@ async function runMultiRegionWatermarkOcr(fileOrBlob, session) {
  * to extract Chinese watermark location text (e.g. `地点：浙江省宁波市鄞州区...`).
  * Exits early as soon as a valid location candidate is found and releases decoded bitmap in finally.
  */
-async function runWatermarkLocationChiOcr(fileOrBlob, chiSession, savedLocations = []) {
-  if (!chiSession || chiSession.failed) {
+async function runWatermarkLocationChiOcr(fileOrBlob, chiSession, savedLocations = [], { signal } = {}) {
+  if (signal?.aborted || !chiSession || chiSession.failed) {
     return '';
   }
   if (
@@ -1472,11 +1480,14 @@ async function runWatermarkLocationChiOcr(fileOrBlob, chiSession, savedLocations
     ];
 
     for (const pass of passes) {
+      if (signal?.aborted) {
+        break;
+      }
       const variantBlob = await renderPreprocessedRegionBlob(cleanImg, pass.region, {
         invert: pass.invert,
         whiteBoost: pass.whiteBoost,
       });
-      if (!variantBlob) {
+      if (!variantBlob || signal?.aborted) {
         continue;
       }
       const res = await chiSession.recognize(variantBlob);
@@ -1494,6 +1505,62 @@ async function runWatermarkLocationChiOcr(fileOrBlob, chiSession, savedLocations
   }
 }
 
+const OCR_WORKER_IDLE_MS = 30_000;
+let sharedEngSession = null;
+let sharedChiSession = null;
+let idleTerminateTimer = null;
+
+function clearIdleOcrTimer() {
+  if (idleTerminateTimer !== null) {
+    clearTimeout(idleTerminateTimer);
+    idleTerminateTimer = null;
+  }
+}
+
+function scheduleIdleOcrTermination() {
+  clearIdleOcrTimer();
+  if (!sharedEngSession && !sharedChiSession) {
+    return;
+  }
+  idleTerminateTimer = setTimeout(() => {
+    idleTerminateTimer = null;
+    terminateIdleOcrWorkers().catch(() => {});
+  }, OCR_WORKER_IDLE_MS);
+  if (typeof idleTerminateTimer?.unref === 'function') {
+    idleTerminateTimer.unref();
+  }
+}
+
+/**
+ * Explicitly terminates any cached reusable OCR workers (called on batch close/cancel
+ * or automatically after 30 seconds of idle time to reclaim mobile WASM memory).
+ */
+export async function terminateIdleOcrWorkers() {
+  clearIdleOcrTimer();
+  const eng = sharedEngSession;
+  const chi = sharedChiSession;
+  sharedEngSession = null;
+  sharedChiSession = null;
+  await Promise.all([
+    eng?.terminate?.().catch(() => {}),
+    chi?.terminate?.().catch(() => {}),
+  ]);
+}
+
+async function acquireSharedOcrSession(lang, { baseUrl, initTimeoutMs } = {}) {
+  clearIdleOcrTimer();
+  if (lang === 'chi_sim_fast') {
+    if (!sharedChiSession || sharedChiSession.failed) {
+      sharedChiSession = await createLocalChiOcrSession({ baseUrl, initTimeoutMs });
+    }
+    return sharedChiSession;
+  }
+  if (!sharedEngSession || sharedEngSession.failed) {
+    sharedEngSession = await createLocalOcrSession({ baseUrl, initTimeoutMs, lang: 'eng' });
+  }
+  return sharedEngSession;
+}
+
 /**
  * Shared single/batch photo recognition pipeline operating strictly offline on the ORIGINAL file/blob:
  * - Date/Time: Watermark (WHMETA + multi-region `eng` OCR) > EXIF shooting time (NEVER lastModified / new Date()).
@@ -1504,7 +1571,7 @@ async function runWatermarkLocationChiOcr(fileOrBlob, chiSession, savedLocations
 async function parsePhotoWithSession(
   fileOrBlob,
   session,
-  { savedLocations = [], getChiSession = null } = {},
+  { savedLocations = [], getChiSession = null, signal = null } = {},
 ) {
   const embeddedMeta = await extractEmbeddedPhotoMeta(fileOrBlob);
   const exif = await extractExifLocalDateTime(fileOrBlob);
@@ -1521,8 +1588,8 @@ async function parsePhotoWithSession(
       normalizeTimeCandidate(embeddedMeta.time) !== null,
   );
 
-  if (session && !session.failed && !hasExactEmbeddedDateTime) {
-    const ocrRes = await runMultiRegionWatermarkOcr(fileOrBlob, session);
+  if (session && !session.failed && !hasExactEmbeddedDateTime && !signal?.aborted) {
+    const ocrRes = await runMultiRegionWatermarkOcr(fileOrBlob, session, { signal });
     if (ocrRes.error) {
       ocrFailed = true;
       errorMessage = errorMessage || OCR_INIT_FAILED_MESSAGE;
@@ -1539,13 +1606,14 @@ async function parsePhotoWithSession(
       typeof embeddedMeta.locationName === 'string' &&
       embeddedMeta.locationName.trim().length > 0,
   );
-  if (!hasEmbeddedLocation && typeof getChiSession === 'function') {
+  if (!hasEmbeddedLocation && !signal?.aborted && typeof getChiSession === 'function') {
     const chiSession = await getChiSession();
     if (chiSession && !chiSession.failed) {
       watermarkLocationText = await runWatermarkLocationChiOcr(
         fileOrBlob,
         chiSession,
         savedLocations,
+        { signal },
       );
     }
   }
@@ -1574,7 +1642,7 @@ async function parsePhotoWithSession(
  * SHA-256 contentHash. NEVER reads file.lastModified. Always terminates OCR workers in `finally`.
  */
 export async function parseSinglePhoto(fileOrBlob, options = {}) {
-  const { savedLocations = [], baseUrl, initTimeoutMs } = options ?? {};
+  const { savedLocations = [], baseUrl, initTimeoutMs, signal = null } = options ?? {};
   const contentHash = fileOrBlob ? await computeBlobHash(fileOrBlob) : null;
   const session = await createLocalOcrSession({ baseUrl, initTimeoutMs, lang: 'eng' });
   let chiSession = null;
@@ -1590,6 +1658,7 @@ export async function parseSinglePhoto(fileOrBlob, options = {}) {
     const parsed = await parsePhotoWithSession(fileOrBlob, session, {
       savedLocations,
       getChiSession,
+      signal,
     });
     return {
       ...parsed,
@@ -1629,13 +1698,88 @@ function normalizeHashSet(existingHashes) {
   return result;
 }
 
+function normalizeHashSourceMap(existingHashSources) {
+  const map = new Map();
+  if (!existingHashSources) return map;
+  if (existingHashSources instanceof Map) {
+    for (const [k, v] of existingHashSources.entries()) {
+      if (typeof k === 'string' && k.trim()) {
+        map.set(k.trim(), v);
+      }
+    }
+  } else if (typeof existingHashSources === 'object') {
+    for (const [k, v] of Object.entries(existingHashSources)) {
+      if (typeof k === 'string' && k.trim()) {
+        map.set(k.trim(), v);
+      }
+    }
+  }
+  return map;
+}
+
+function buildDuplicateConflictEntry({ file, fileName, contentHash, batchOtherName, knownSource }) {
+  if (batchOtherName) {
+    return {
+      file,
+      fileName,
+      contentHash,
+      reason: 'duplicate',
+      conflictType: 'batch',
+      conflictFileName: batchOtherName,
+      conflictWorkDate: null,
+      conflictDetail: `与本次选中的 ${batchOtherName} 内容完全相同`,
+    };
+  }
+  if (knownSource && typeof knownSource === 'object') {
+    if (knownSource.source === 'db') {
+      const d = knownSource.workDate || '已有日期';
+      return {
+        file,
+        fileName,
+        contentHash,
+        reason: 'duplicate',
+        conflictType: 'db',
+        conflictFileName: null,
+        conflictWorkDate: knownSource.workDate || null,
+        conflictDetail: `与 ${d} 已入库记录重复`,
+      };
+    }
+    if (knownSource.source === 'plan') {
+      const targetName = knownSource.fileName || '已选照片';
+      const detail = knownSource.workDate
+        ? `与当前待入库列表（${knownSource.workDate} · ${targetName}）重复`
+        : `与当前待微调列表（${targetName}）重复`;
+      return {
+        file,
+        fileName,
+        contentHash,
+        reason: 'duplicate',
+        conflictType: 'plan',
+        conflictFileName: targetName,
+        conflictWorkDate: knownSource.workDate || null,
+        conflictDetail: detail,
+      };
+    }
+  }
+  return {
+    file,
+    fileName,
+    contentHash,
+    reason: 'duplicate',
+    conflictType: 'existing',
+    conflictFileName: null,
+    conflictWorkDate: null,
+    conflictDetail: '与已有照片内容完全相同',
+  };
+}
+
 /**
  * Processes multiple photos strictly serially (concurrency = 1), reusing a single
- * local eng OCR worker and lazy chi_sim_fast worker across the entire batch and always
- * terminating both in `finally`.
+ * local eng OCR worker and lazy chi_sim_fast worker (with 30s idle auto-terminate or immediate
+ * termination on cancel / `reuseWorkers: false`).
  * Deduplicates strictly on original file SHA-256 `contentHash` against active IndexedDB
- * `existingHashes` and intra-batch `batchSeenHashes` BEFORE OCR/compression (eliminating
- * any self-collision or post-compression false-positive interception).
+ * `existingHashes` and intra-batch `batchSeenFiles` BEFORE OCR/compression unless
+ * `skipDuplicateCheck: true` is explicitly requested (e.g. "忽略重复，仍要导入").
  */
 export async function parseBatchPhotosSerial(
   files,
@@ -1645,6 +1789,9 @@ export async function parseBatchPhotosSerial(
     baseUrl,
     savedLocations = [],
     existingHashes = new Set(),
+    existingHashSources = null,
+    skipDuplicateCheck = false,
+    reuseWorkers = false,
   } = {},
 ) {
   const fileList = Array.from(files || []);
@@ -1672,7 +1819,11 @@ export async function parseBatchPhotosSerial(
   }
 
   const knownHashes = normalizeHashSet(existingHashes);
-  const batchSeenHashes = new Set();
+  const sourceMap = normalizeHashSourceMap(existingHashSources);
+  for (const h of sourceMap.keys()) {
+    knownHashes.add(h);
+  }
+  const batchSeenFiles = new Map();
   let session = null;
   let chiSession = null;
   let cancelled = false;
@@ -1682,7 +1833,9 @@ export async function parseBatchPhotosSerial(
       return null;
     }
     if (!chiSession) {
-      chiSession = await createLocalChiOcrSession({ baseUrl });
+      chiSession = reuseWorkers
+        ? await acquireSharedOcrSession('chi_sim_fast', { baseUrl })
+        : await createLocalChiOcrSession({ baseUrl });
     }
     return chiSession;
   };
@@ -1711,27 +1864,36 @@ export async function parseBatchPhotosSerial(
         break;
       }
 
-      if (contentHash && (knownHashes.has(contentHash) || batchSeenHashes.has(contentHash))) {
-        duplicates.push({
-          fileName,
-          contentHash,
-          reason: 'duplicate',
-        });
-        onProgress?.({
-          index: i + 1,
-          total: fileList.length,
-          fileName,
-          duplicate: true,
-        });
-        continue;
+      if (!skipDuplicateCheck && contentHash) {
+        const hitBatchOther = batchSeenFiles.get(contentHash) || null;
+        const hitKnown = knownHashes.has(contentHash);
+        if (hitBatchOther || hitKnown) {
+          const dupEntry = buildDuplicateConflictEntry({
+            file,
+            fileName,
+            contentHash,
+            batchOtherName: hitBatchOther,
+            knownSource: sourceMap.get(contentHash) || null,
+          });
+          duplicates.push(dupEntry);
+          onProgress?.({
+            index: i + 1,
+            total: fileList.length,
+            fileName,
+            duplicate: true,
+          });
+          continue;
+        }
       }
 
-      if (contentHash) {
-        batchSeenHashes.add(contentHash);
+      if (contentHash && !batchSeenFiles.has(contentHash)) {
+        batchSeenFiles.set(contentHash, fileName);
       }
 
       if (!session) {
-        session = await createLocalOcrSession({ baseUrl, lang: 'eng' });
+        session = reuseWorkers
+          ? await acquireSharedOcrSession('eng', { baseUrl })
+          : await createLocalOcrSession({ baseUrl, lang: 'eng' });
       }
 
       if (signal?.aborted) {
@@ -1743,6 +1905,7 @@ export async function parseBatchPhotosSerial(
       const parsed = await parsePhotoWithSession(file, session, {
         savedLocations,
         getChiSession,
+        signal,
       });
 
       if (signal?.aborted) {
@@ -1784,11 +1947,19 @@ export async function parseBatchPhotosSerial(
       }
     }
   } finally {
-    if (session) {
-      await session.terminate();
-    }
-    if (chiSession) {
-      await chiSession.terminate();
+    if (cancelled || !reuseWorkers) {
+      if (reuseWorkers) {
+        await terminateIdleOcrWorkers();
+      } else {
+        if (session) {
+          await session.terminate();
+        }
+        if (chiSession) {
+          await chiSession.terminate();
+        }
+      }
+    } else {
+      scheduleIdleOcrTermination();
     }
   }
 

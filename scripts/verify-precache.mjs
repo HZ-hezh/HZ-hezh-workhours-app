@@ -53,67 +53,96 @@ const normalized = sortedUrls.map((u) => u.replace(/^\.?\//, ''));
 const hasExact = (target) => normalized.includes(target);
 const hasMatch = (regex) => normalized.some((u) => regex.test(u));
 
+const distDir = path.join(projectRoot, 'dist');
+const distFileExists = (relPath) => fs.existsSync(path.join(distDir, relPath));
+
+let precacheTotalBytes = 0;
+for (const rel of normalized) {
+  const fullPath = path.join(distDir, rel);
+  if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+    precacheTotalBytes += fs.statSync(fullPath).size;
+  }
+}
+console.log(
+  `[verify-precache] Total initial precache size: ${(precacheTotalBytes / 1024).toFixed(2)} KiB`,
+);
+
+const precachedTesseract = normalized.filter((u) => /^tesseract\//i.test(u));
+
 const checks = [
   {
-    name: 'index.html',
+    name: 'index.html in precache',
     ok: hasExact('index.html'),
     detail: 'Entry HTML shell',
   },
   {
-    name: 'hashed app .js bundle',
+    name: 'hashed app .js bundle in precache',
     ok: hasMatch(/^assets\/.+\.js$/),
     detail: 'Hashed Vite JavaScript bundle in assets/',
   },
   {
-    name: 'hashed app .css bundle',
+    name: 'hashed app .css bundle in precache',
     ok: hasMatch(/^assets\/.+\.css$/),
     detail: 'Hashed Vite CSS stylesheet in assets/',
   },
   {
-    name: 'tesseract/worker.min.js',
-    ok: hasExact('tesseract/worker.min.js'),
-    detail: 'Local Tesseract.js Web Worker script',
+    name: 'tesseract/** excluded from initial precache',
+    ok: precachedTesseract.length === 0,
+    detail:
+      precachedTesseract.length === 0
+        ? 'No tesseract/ files bloat first-load precache'
+        : `Found unexpected tesseract precache entries: ${precachedTesseract.join(', ')}`,
   },
   {
-    name: 'tesseract/eng.traineddata.gz',
-    ok: hasExact('tesseract/eng.traineddata.gz'),
+    name: 'Workbox runtimeCaching ocr-assets-v1 for /tesseract/',
+    ok: swContent.includes('ocr-assets-v1') && /tesseract/.test(swContent),
+    detail: 'CacheFirst runtimeCaching configured for /tesseract/*',
+  },
+  {
+    name: 'dist/tesseract/worker.min.js',
+    ok: distFileExists('tesseract/worker.min.js'),
+    detail: 'Local Tesseract.js Web Worker script in dist/tesseract/',
+  },
+  {
+    name: 'dist/tesseract/eng.traineddata.gz',
+    ok: distFileExists('tesseract/eng.traineddata.gz'),
     detail: 'Local English/digits OCR traineddata (gzipped)',
   },
   {
-    name: 'tesseract/chi_sim_fast.traineddata.gz',
-    ok: hasExact('tesseract/chi_sim_fast.traineddata.gz'),
+    name: 'dist/tesseract/chi_sim_fast.traineddata.gz',
+    ok: distFileExists('tesseract/chi_sim_fast.traineddata.gz'),
     detail: 'Local Simplified Chinese watermark location OCR traineddata (gzipped)',
   },
   {
-    name: 'SIMD WASM/JS core (tesseract-core-simd*.wasm & .wasm.js)',
+    name: 'dist/tesseract SIMD WASM/JS core',
     ok:
-      hasMatch(/^tesseract\/tesseract-core-simd.*\.wasm$/) &&
-      hasMatch(/^tesseract\/tesseract-core-simd.*\.wasm\.js$/) &&
-      hasExact('tesseract/tesseract-core-simd-lstm.wasm') &&
-      hasExact('tesseract/tesseract-core-simd-lstm.wasm.js') &&
-      hasExact('tesseract/tesseract-core-simd.wasm') &&
-      hasExact('tesseract/tesseract-core-simd.wasm.js'),
-    detail: 'SIMD Tesseract WASM + JS loader cores',
+      distFileExists('tesseract/tesseract-core-simd-lstm.wasm') &&
+      distFileExists('tesseract/tesseract-core-simd-lstm.wasm.js') &&
+      distFileExists('tesseract/tesseract-core-simd.wasm') &&
+      distFileExists('tesseract/tesseract-core-simd.wasm.js'),
+    detail: 'SIMD Tesseract WASM + JS loader cores in dist/tesseract/',
   },
   {
-    name: 'non-SIMD WASM/JS core (tesseract-core*.wasm & .wasm.js)',
+    name: 'dist/tesseract non-SIMD WASM/JS core',
     ok:
-      hasExact('tesseract/tesseract-core.wasm') &&
-      hasExact('tesseract/tesseract-core.wasm.js') &&
-      hasExact('tesseract/tesseract-core-lstm.wasm') &&
-      hasExact('tesseract/tesseract-core-lstm.wasm.js'),
-    detail: 'Non-SIMD fallback Tesseract WASM + JS loader cores',
+      distFileExists('tesseract/tesseract-core.wasm') &&
+      distFileExists('tesseract/tesseract-core.wasm.js') &&
+      distFileExists('tesseract/tesseract-core-lstm.wasm') &&
+      distFileExists('tesseract/tesseract-core-lstm.wasm.js'),
+    detail: 'Non-SIMD fallback Tesseract WASM + JS loader cores in dist/tesseract/',
   },
 ];
 
 const failures = checks.filter((c) => !c.ok);
 
 if (failures.length > 0) {
-  console.error('\n[verify-precache] FAILED! Missing required precache asset(s):');
+  console.error('\n[verify-precache] FAILED! Precache/offline asset gate violation(s):');
   for (const f of failures) {
     console.error(`  ✗ ${f.name} (${f.detail})`);
   }
   process.exit(1);
 }
 
-console.log('\n[verify-precache] PASS: All required offline PWA and Tesseract SIMD + non-SIMD assets are precached.');
+console.log(
+  `\n[verify-precache] PASS: Core app precached (${(precacheTotalBytes / 1024).toFixed(2)} KiB, zero tesseract precache bloat), ocr-assets-v1 runtimeCaching active, and all dist/tesseract/ offline assets present.`,
+);

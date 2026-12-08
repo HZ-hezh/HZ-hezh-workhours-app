@@ -21,6 +21,7 @@ export const PHOTO_STATES = Object.freeze([
   'restored_no_photo',
 ]);
 export const WEEKEND_WORK_MODES = Object.freeze(['overtime', 'normal']);
+export const CLOCK_OUT_ROUNDING_MODES = Object.freeze(['none', 'half_hour', 'one_hour']);
 
 const MAX_SHIFT_DURATION_MS = MS_PER_DAY + 3600000;
 const EVENING_WRAP_MIN = 1080; // 18:00
@@ -202,6 +203,19 @@ export function validateRuleSnapshot(snapshot) {
     parseTimeToMinutes(snapshot.standardWorkEnd) === null
   ) {
     errors.push(`Invalid ruleSnapshot.standardWorkEnd: ${String(snapshot.standardWorkEnd)}`);
+  }
+  if (
+    snapshot.clampEarlyClockIn !== undefined &&
+    typeof snapshot.clampEarlyClockIn !== 'boolean'
+  ) {
+    errors.push('ruleSnapshot.clampEarlyClockIn must be a boolean when defined');
+  }
+  if (
+    snapshot.clockOutRounding !== undefined &&
+    (typeof snapshot.clockOutRounding !== 'string' ||
+      !CLOCK_OUT_ROUNDING_MODES.includes(snapshot.clockOutRounding))
+  ) {
+    errors.push(`Invalid ruleSnapshot.clockOutRounding: ${String(snapshot.clockOutRounding)}`);
   }
   return { valid: errors.length === 0, errors };
 }
