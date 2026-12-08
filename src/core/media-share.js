@@ -87,6 +87,90 @@ export function isAndroidDevice() {
 }
 
 /**
+ * Detects WeChat built-in WebView browser (`/MicroMessenger/i`).
+ */
+export function isWeChatBrowser() {
+  if (typeof navigator === 'undefined') {
+    return false;
+  }
+  const ua = navigator.userAgent || '';
+  return /MicroMessenger/i.test(ua);
+}
+
+/**
+ * Classifies current Web/PWA runtime into `'wechat' | 'ios' | 'android' | 'desktop'`.
+ */
+export function detectSharePlatform() {
+  if (isWeChatBrowser()) {
+    return 'wechat';
+  }
+  if (isIosDevice()) {
+    return 'ios';
+  }
+  if (isAndroidDevice()) {
+    return 'android';
+  }
+  return 'desktop';
+}
+
+/**
+ * Returns platform-tailored photo save/share UI copy and button visibility
+ * so users always send WeChat image bubbles (never `.jpg` file cards).
+ */
+export function getPhotoShareUiGuidance(platform = detectSharePlatform()) {
+  if (platform === 'wechat') {
+    return {
+      platform: 'wechat',
+      imageFirst: true,
+      showShareButton: false,
+      showDownloadButton: false,
+      shareButtonLabel: '',
+      downloadButtonLabel: '',
+      downloadButtonVariant: 'ghost',
+      highlightHint: '长按上方照片 → 点【发送给朋友】或【保存图片】',
+      warningHint: '',
+    };
+  }
+  if (platform === 'ios') {
+    return {
+      platform: 'ios',
+      imageFirst: false,
+      showShareButton: true,
+      showDownloadButton: false,
+      shareButtonLabel: '存到手机相册（选“存储图像”）',
+      downloadButtonLabel: '',
+      downloadButtonVariant: 'ghost',
+      highlightHint: '长按上方图片可存相册，或点下方按钮存到手机相册后再去微信发图',
+      warningHint: '不要在分享面板直接点微信（会变文件），请先选“存储图像”再去微信相册发',
+    };
+  }
+  if (platform === 'android') {
+    return {
+      platform: 'android',
+      imageFirst: false,
+      showShareButton: false,
+      showDownloadButton: true,
+      shareButtonLabel: '',
+      downloadButtonLabel: '下载到浏览器目录（直接转发微信会变文件）',
+      downloadButtonVariant: 'ghost',
+      highlightHint: '长按上方图片 → 选【保存图片】存到相册，再去微信从相册发送图片',
+      warningHint: '提示：直接下载或系统分享转发微信会变成 .jpg 文件，请优先长按存相册再发微信',
+    };
+  }
+  return {
+    platform: 'desktop',
+    imageFirst: false,
+    showShareButton: true,
+    showDownloadButton: true,
+    shareButtonLabel: '系统分享 / 存相册',
+    downloadButtonLabel: '下载图片',
+    downloadButtonVariant: 'secondary',
+    highlightHint: '长按或右键上方图片可保存，也可点下方按钮分享或下载',
+    warningHint: '',
+  };
+}
+
+/**
  * Synchronously wraps a JPEG-compatible Blob into a standard `image/jpeg` File with `.jpg` suffix.
  */
 export function createJpegShareFileSync(blob, filename = 'work_photo.jpg') {
@@ -107,7 +191,7 @@ export function createJpegShareFileSync(blob, filename = 'work_photo.jpg') {
  * Pre-converts any photo Blob into a standard `image/jpeg` `.jpg` File ahead of user click
  * so `navigator.share({ files: [jpgFile] })` executes with zero async delay (preserving user gesture).
  */
-export async function prepareShareableJpegFile(blob, filename = 'workhours-photo.jpg') {
+export async function prepareShareableJpegFile(blob, filename = 'work_photo.jpg') {
   if (!blob || typeof File !== 'function') {
     return null;
   }
@@ -171,7 +255,7 @@ export async function prepareShareableJpegFile(blob, filename = 'workhours-photo
 /**
  * Returns true if the current browser supports sharing a JPEG File via Web Share API.
  */
-export function canSharePhotoFile(blobOrFile, filename = 'workhours-photo.jpg') {
+export function canSharePhotoFile(blobOrFile, filename = 'work_photo.jpg') {
   if (
     !blobOrFile ||
     typeof navigator === 'undefined' ||
@@ -206,18 +290,13 @@ async function blobToBase64Data(blob) {
 }
 
 /**
- * Converts any photo Blob into a `data:image/jpeg;base64,...` Data URL
- * (never returning a `blob:` URL) so WeChat and mobile browsers reliably show
- * the native long-press "保存图片 / 发送给朋友" menu on <img>.
+ * Losslessly converts a photo Blob directly to a `data:image/jpeg;base64,...` Data URL
+ * using `FileReader.readAsDataURL(blob)` (NEVER redraws or recompresses via Canvas `toDataURL`).
  */
 export async function blobToJpegDataUrl(blob) {
   if (!blob) {
     return null;
   }
-  const jpegFileOrBlob =
-    blob.type === 'image/jpeg'
-      ? blob
-      : (await prepareShareableJpegFile(blob, 'work_photo.jpg')) || blob;
 
   if (typeof FileReader !== 'undefined') {
     try {
@@ -225,18 +304,21 @@ export async function blobToJpegDataUrl(blob) {
         const reader = new FileReader();
         reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
         reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
-        reader.readAsDataURL(jpegFileOrBlob);
+        reader.readAsDataURL(blob);
       });
       if (typeof rawDataUrl === 'string' && rawDataUrl.includes(';base64,')) {
+        if (/^data:image\/jpeg;base64,/i.test(rawDataUrl)) {
+          return rawDataUrl;
+        }
         const base64Part = rawDataUrl.slice(rawDataUrl.indexOf(';base64,') + 8);
         return `data:image/jpeg;base64,${base64Part}`;
       }
     } catch {
-      // Fall through to pure ArrayBuffer -> base64 encoding
+      // Fall through to bit-exact ArrayBuffer -> base64 encoding
     }
   }
 
-  const base64 = await blobToBase64Data(jpegFileOrBlob);
+  const base64 = await blobToBase64Data(blob);
   return `data:image/jpeg;base64,${base64}`;
 }
 

@@ -13,6 +13,7 @@ import {
   sharePhotoFile,
   downloadPhotoBlob,
   ensureJpegFilename,
+  getPhotoShareUiGuidance,
 } from '../core/media-share.js';
 
 const WEEKDAY_NAMES_SHORT = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
@@ -662,13 +663,16 @@ export function downloadTextFile(content, filename, mime = 'text/plain;charset=u
 
 /**
  * Opens a full-size photo preview modal rendering an unobstructed `<img>` with
- * `data:image/jpeg;base64,...` (never `blob:` URLs) so WeChat and mobile browsers reliably
- * open the native long-press "保存图片 / 发送给朋友" menu, plus pre-cached JPEG share & download.
+ * `data:image/jpeg;base64,...` (never `blob:` URLs), displaying actual W×H · KB specs
+ * and platform-tailored WeChat / iOS / Android guidance so photos always send as image bubbles.
  */
 export function openPhotoViewer({
   url = null,
   blob = null,
   filename = null,
+  width = 0,
+  height = 0,
+  byteSize = 0,
   title = '照片预览',
   subtitle = '',
   onDelete = null,
@@ -678,6 +682,7 @@ export function openPhotoViewer({
   let currentBlob = blob || null;
   let preparedJpegFile = currentBlob ? createJpegShareFileSync(currentBlob, shareFilename) : null;
   const hasPhotoSource = Boolean(currentBlob || url);
+  const guidance = getPhotoShareUiGuidance();
 
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
@@ -688,9 +693,12 @@ export function openPhotoViewer({
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
 
-  modal.innerHTML = `
-    <h3>${escapeHtml(title)}</h3>
-    ${subtitle ? `<p>${escapeHtml(subtitle)}</p>` : ''}
+  const initialBytes = byteSize || currentBlob?.size || 0;
+  const initialSpecParts = [];
+  if (width > 0 && height > 0) initialSpecParts.push(`${width}×${height}`);
+  if (initialBytes > 0) initialSpecParts.push(formatBytes(initialBytes));
+
+  const stageHtml = `
     <div class="photo-viewer-stage" data-role="photo-viewer-stage">
       ${
         hasPhotoSource
@@ -700,27 +708,83 @@ export function openPhotoViewer({
     </div>
     ${
       hasPhotoSource
-        ? '<p class="photo-viewer-hint" data-testid="photo-viewer-longpress-hint">长按上方图片可存相册或以图片发给微信</p>'
+        ? `<div class="photo-spec-meta" data-role="photo-viewer-spec" data-testid="photo-viewer-spec"${initialSpecParts.length ? '' : ' hidden style="display:none;"'}>${escapeHtml(initialSpecParts.join(' · '))}</div>`
         : ''
     }
-    ${
-      hasPhotoSource
-        ? `<div class="modal-actions" data-role="photo-viewer-media-actions">
-            <button type="button" class="btn btn-primary btn-sm" data-action="share" data-testid="photo-viewer-share-btn">系统分享 / 存相册</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-action="download" data-testid="photo-viewer-download-btn">下载图片</button>
-          </div>`
-        : ''
-    }
-    <div class="modal-actions">
-      ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除照片</button>' : ''}
-      <button type="button" class="btn btn-secondary btn-sm" data-action="close">关闭</button>
-    </div>
   `;
+
+  const headerHtml = `
+    <h3>${escapeHtml(title)}</h3>
+    ${subtitle ? `<p>${escapeHtml(subtitle)}</p>` : ''}
+  `;
+
+  const guidanceHtml = hasPhotoSource
+    ? `
+      <div class="photo-share-highlight" data-testid="photo-viewer-longpress-hint">${escapeHtml(guidance.highlightHint)}</div>
+      ${
+        guidance.warningHint
+          ? `<div class="photo-share-warning" data-testid="photo-viewer-share-warning">${escapeHtml(guidance.warningHint)}</div>`
+          : ''
+      }
+    `
+    : '';
+
+  const mediaButtons = [];
+  if (hasPhotoSource && guidance.showShareButton) {
+    mediaButtons.push(
+      `<button type="button" class="btn btn-primary btn-sm" data-action="share" data-testid="photo-viewer-share-btn">${escapeHtml(guidance.shareButtonLabel)}</button>`,
+    );
+  }
+  if (hasPhotoSource && guidance.showDownloadButton) {
+    const dlClass = guidance.downloadButtonVariant === 'ghost' ? 'btn-ghost' : 'btn-secondary';
+    mediaButtons.push(
+      `<button type="button" class="btn ${dlClass} btn-sm" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(guidance.downloadButtonLabel)}</button>`,
+    );
+  }
+
+  const mediaActionsHtml =
+    mediaButtons.length > 0
+      ? `<div class="modal-actions" data-role="photo-viewer-media-actions">${mediaButtons.join('')}</div>`
+      : '';
+
+  modal.innerHTML = guidance.imageFirst
+    ? `
+      ${stageHtml}
+      ${guidanceHtml}
+      ${headerHtml}
+      ${mediaActionsHtml}
+      <div class="modal-actions">
+        ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除照片</button>' : ''}
+        <button type="button" class="btn btn-secondary btn-sm" data-action="close">关闭</button>
+      </div>
+    `
+    : `
+      ${headerHtml}
+      ${stageHtml}
+      ${guidanceHtml}
+      ${mediaActionsHtml}
+      <div class="modal-actions">
+        ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除照片</button>' : ''}
+        <button type="button" class="btn btn-secondary btn-sm" data-action="close">关闭</button>
+      </div>
+    `;
 
   backdrop.appendChild(modal);
   document.body.appendChild(backdrop);
 
   const stageEl = modal.querySelector('[data-role="photo-viewer-stage"]');
+  const specEl = modal.querySelector('[data-role="photo-viewer-spec"]');
+
+  const updateSpecMeta = (w, h, bytes) => {
+    if (closed || !specEl) return;
+    const parts = [];
+    if (w > 0 && h > 0) parts.push(`${w}×${h}`);
+    if (bytes > 0) parts.push(formatBytes(bytes));
+    if (parts.length > 0) {
+      specEl.textContent = parts.join(' · ');
+      setVisible(specEl, true);
+    }
+  };
 
   const renderDataUrlImage = (dataUrl) => {
     if (closed || !stageEl) return;
@@ -729,10 +793,16 @@ export function openPhotoViewer({
       return;
     }
     const img = document.createElement('img');
-    img.src = dataUrl;
     img.alt = title;
     img.className = 'photo-preview photo-viewer-img';
     img.dataset.testid = 'photo-viewer-img';
+    img.onload = () => {
+      const natW = img.naturalWidth || width;
+      const natH = img.naturalHeight || height;
+      const sz = currentBlob?.size || byteSize || 0;
+      updateSpecMeta(natW, natH, sz);
+    };
+    img.src = dataUrl;
     stageEl.innerHTML = '';
     stageEl.appendChild(img);
   };
@@ -763,6 +833,7 @@ export function openPhotoViewer({
           .then((fetchedBlob) => {
             if (!closed && fetchedBlob) {
               cacheShareFile(fetchedBlob);
+              updateSpecMeta(width, height, fetchedBlob.size);
             }
           })
           .catch(() => {});

@@ -554,18 +554,18 @@ describe('11. photo-parse.js — resolveLocalTesseractPaths', () => {
 });
 
 describe('12. watermark.js — compression ladder, target bytes, HEIC check, and purpose labels', () => {
-  it('locks high-clarity COMPRESSION_LADDER starting at 1600/0.85 and TARGET_MAX_BYTES === 614400 (600 KB)', () => {
-    assert.equal(TARGET_MAX_BYTES, 600 * 1024);
+  it('locks HD COMPRESSION_LADDER starting at 1920/0.90 and TARGET_MAX_BYTES === 1048576 (1 MB)', () => {
+    assert.equal(TARGET_MAX_BYTES, 1024 * 1024);
     assert.equal(Object.isFrozen(COMPRESSION_LADDER), true);
     assert.deepEqual(COMPRESSION_LADDER, [
-      { maxSide: 1600, quality: 0.85 },
-      { maxSide: 1600, quality: 0.78 },
-      { maxSide: 1440, quality: 0.75 },
-      { maxSide: 1280, quality: 0.72 },
+      { maxSide: 1920, quality: 0.90 },
+      { maxSide: 1920, quality: 0.85 },
+      { maxSide: 1600, quality: 0.82 },
+      { maxSide: 1440, quality: 0.80 },
     ]);
     for (const step of COMPRESSION_LADDER) {
-      assert.ok(step.maxSide >= 1280, 'Must never hard-degrade resolution below 1280px');
-      assert.ok(step.quality >= 0.72, 'Must never hard-degrade quality into blurry range');
+      assert.ok(step.maxSide >= 1440, 'Must never hard-degrade resolution below 1440px');
+      assert.ok(step.quality >= 0.80, 'Must never hard-degrade quality below 0.80');
     }
   });
 
@@ -1959,6 +1959,201 @@ describe('25. Stage 2 Fixes — dedup delete/re-import, preview workDate regroup
         '已保存到【文件】App，存相册请长按上方图片或点分享选【存储图像】',
       );
       assert.equal(getPhotoDownloadHint(), IOS_DOWNLOAD_HINT);
+    } finally {
+      if (origNav === undefined) {
+        delete globalThis.navigator;
+      } else {
+        Object.defineProperty(globalThis, 'navigator', {
+          configurable: true,
+          value: origNav,
+        });
+      }
+    }
+  });
+});
+
+import {
+  getActivePhotoHashes,
+  findDuplicatePhotoFresh,
+  purgeOrphanPhotos,
+} from '../src/core/storage.js';
+import {
+  isWeChatBrowser,
+  detectSharePlatform,
+  getPhotoShareUiGuidance,
+} from '../src/core/media-share.js';
+
+function createMockAppDb({ records = [], photos = [], photoBlobs = [] } = {}) {
+  const stores = {
+    records: new Map(records.map((r) => [r.workDate, r])),
+    photos: new Map(photos.map((p) => [p.id, p])),
+    photo_blobs: new Map(photoBlobs.map((b) => [b.id, b])),
+  };
+
+  return {
+    stores,
+    transaction(storeNames) {
+      const allowed = new Set(storeNames);
+      return {
+        objectStore(name) {
+          if (!allowed.has(name)) {
+            throw new Error(`Store ${name} not in transaction`);
+          }
+          const map = stores[name];
+          return {
+            async getAll() {
+              return Array.from(map.values());
+            },
+            async getAllKeys() {
+              return Array.from(map.keys());
+            },
+            async delete(key) {
+              map.delete(key);
+            },
+          };
+        },
+        abort() {},
+        done: Promise.resolve(),
+      };
+    },
+  };
+}
+
+describe('26. Real-Device Bug Fixes — 0-record orphan dedup purge & WeChat/iOS/Android share guidance', () => {
+  it('Bug 1: 0 records with orphan photos + photo_blobs yields empty getActivePhotoHashes and passes re-import after purgeOrphanPhotos', async () => {
+    const rawBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x42, 0x43, 0x44, 0x45, 0xff, 0xd9]);
+    const photoFile = new File([rawBytes], 'orphan_reimport.jpg', { type: 'image/jpeg' });
+    const orphanHash = await computeBlobHash(photoFile);
+
+    // 1. Simulate orphan photos + photo_blobs left behind with ZERO records
+    const orphanDb = createMockAppDb({
+      records: [],
+      photos: [
+        {
+          id: 'photo_orphan_1',
+          workDate: '2026-12-01',
+          cleaned: false,
+          missingFile: false,
+          contentHash: orphanHash,
+          blobHash: 'blob_hash_orphan',
+        },
+      ],
+      photoBlobs: [{ id: 'photo_orphan_1', blob: photoFile }],
+    });
+
+    const activeBeforePurge = await getActivePhotoHashes(orphanDb);
+    assert.equal(activeBeforePurge.hashes.size, 0, '0 records MUST produce empty active hashes');
+    assert.equal(activeBeforePurge.activePhotos.length, 0);
+    assert.equal(
+      await findDuplicatePhotoFresh({ contentHash: orphanHash }, orphanDb),
+      null,
+      'findDuplicatePhotoFresh MUST return null when records is empty',
+    );
+
+    // 2. Purge orphans in a single readwrite transaction
+    const purgeRes = await purgeOrphanPhotos(orphanDb);
+    assert.equal(purgeRes.purgedPhotos, 1);
+    assert.equal(orphanDb.stores.photos.size, 0);
+    assert.equal(orphanDb.stores.photo_blobs.size, 0);
+
+    // 3. Re-importing the exact same photo passes cleanly
+    const activeAfterPurge = await getActivePhotoHashes(orphanDb);
+    const reimport = await parseBatchPhotosSerial([photoFile], {
+      existingHashes: activeAfterPurge.hashes,
+    });
+    assert.equal(reimport.duplicates.length, 0);
+    assert.equal(reimport.items.length, 1);
+
+    // 4. Live record photo IS kept while unreferenced orphan is purged
+    const mixedDb = createMockAppDb({
+      records: [
+        {
+          workDate: '2026-12-05',
+          segments: [{ id: 'seg_1', clockIn: '08:00', clockOut: '17:00', inPhotoId: 'photo_live_1' }],
+        },
+      ],
+      photos: [
+        {
+          id: 'photo_live_1',
+          workDate: '2026-12-05',
+          cleaned: false,
+          missingFile: false,
+          contentHash: orphanHash,
+          blobHash: null,
+        },
+        {
+          id: 'photo_orphan_2',
+          workDate: '2026-12-01',
+          cleaned: false,
+          missingFile: false,
+          contentHash: 'dead_orphan_hash',
+          blobHash: null,
+        },
+      ],
+      photoBlobs: [
+        { id: 'photo_live_1', blob: photoFile },
+        { id: 'photo_orphan_2', blob: photoFile },
+      ],
+    });
+    const mixedActive = await getActivePhotoHashes(mixedDb);
+    assert.equal(mixedActive.hashes.has(orphanHash), true);
+    assert.equal(mixedActive.hashes.has('dead_orphan_hash'), false);
+    const mixedPurge = await purgeOrphanPhotos(mixedDb);
+    assert.equal(mixedPurge.purgedPhotos, 1);
+    assert.equal(mixedDb.stores.photos.has('photo_live_1'), true);
+    assert.equal(mixedDb.stores.photos.has('photo_orphan_2'), false);
+  });
+
+  it('Bug 3: detectSharePlatform & getPhotoShareUiGuidance branch accurately for WeChat, iOS, and Android', () => {
+    const origNav = globalThis.navigator;
+    try {
+      // WeChat on iOS must classify as 'wechat' (NOT 'ios')
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          userAgent:
+            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0.48',
+          maxTouchPoints: 5,
+        },
+      });
+      assert.equal(isWeChatBrowser(), true);
+      assert.equal(detectSharePlatform(), 'wechat');
+      const wxGuide = getPhotoShareUiGuidance();
+      assert.equal(wxGuide.imageFirst, true);
+      assert.equal(wxGuide.showShareButton, false);
+      assert.equal(wxGuide.showDownloadButton, false);
+      assert.ok(wxGuide.highlightHint.includes('发送给朋友'));
+
+      // iOS Safari/PWA
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          userAgent:
+            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Version/17.4 Mobile/15E148 Safari/604.1',
+          maxTouchPoints: 5,
+        },
+      });
+      assert.equal(detectSharePlatform(), 'ios');
+      const iosGuide = getPhotoShareUiGuidance();
+      assert.equal(iosGuide.showShareButton, true);
+      assert.equal(iosGuide.shareButtonLabel, '存到手机相册（选“存储图像”）');
+      assert.ok(iosGuide.warningHint.includes('不要在分享面板直接点微信'));
+
+      // Android Chrome
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+          userAgent:
+            'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
+          maxTouchPoints: 5,
+        },
+      });
+      assert.equal(detectSharePlatform(), 'android');
+      const andGuide = getPhotoShareUiGuidance();
+      assert.equal(andGuide.showShareButton, false);
+      assert.equal(andGuide.showDownloadButton, true);
+      assert.equal(andGuide.downloadButtonVariant, 'ghost');
+      assert.ok(andGuide.downloadButtonLabel.includes('变文件'));
     } finally {
       if (origNav === undefined) {
         delete globalThis.navigator;

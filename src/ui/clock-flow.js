@@ -22,6 +22,7 @@ import {
   getActiveSegment,
 } from '../core/status.js';
 import {
+  decodeCleanImage,
   renderWatermarkedPreview,
   compressGalleryPhoto,
   captureVideoFrameAsCleanImage,
@@ -45,6 +46,7 @@ import {
   blobToJpegDataUrl,
   downloadPhotoBlob,
   buildWatermarkPhotoFilename,
+  getPhotoShareUiGuidance,
 } from '../core/media-share.js';
 import {
   escapeHtml,
@@ -94,12 +96,16 @@ function formatSaveError(err) {
 }
 
 /**
- * Opens a post-capture confirmation sheet after a watermark camera photo is recorded,
- * letting the user long-press the unobstructed data:image/jpeg;base64 image, share via
- * pre-converted ASCII JPEG File, or download with platform-specific guidance.
+ * Opens a post-capture confirmation sheet after a watermark camera photo is recorded:
+ * - Renders unobstructed `data:image/jpeg;base64,...` image with actual `W×H · KB` spec readout.
+ * - Adapts UI & copy for WeChat (image first + long-press only), iOS (save to Photos CTA + red warning),
+ *   and Android (long-press primary + downgraded download button).
  */
 export function openPostCaptureShareSheet({
   blob,
+  width = 0,
+  height = 0,
+  byteSize = 0,
   workDate,
   timeStr,
   purpose,
@@ -111,6 +117,7 @@ export function openPostCaptureShareSheet({
   let closed = false;
   const filename = buildWatermarkPhotoFilename({ workDate, timeStr, purpose });
   const nativeAvailable = hasNativePhotoSaver();
+  const guidance = getPhotoShareUiGuidance();
 
   // Pre-build & cache standard image/jpeg File immediately on open so clicking Share has zero async delay
   let preparedJpegFile = createJpegShareFileSync(blob, filename);
@@ -129,35 +136,72 @@ export function openPostCaptureShareSheet({
   bodyEl.style.gap = '12px';
   bodyEl.style.paddingBottom = '16px';
 
-  bodyEl.innerHTML = `
+  const initialBytes = byteSize || blob.size || 0;
+  const initialSpecParts = [];
+  if (width > 0 && height > 0) initialSpecParts.push(`${width}×${height}`);
+  if (initialBytes > 0) initialSpecParts.push(formatBytes(initialBytes));
+
+  const summaryCardHtml = `
     <div class="settings-card" style="padding:12px 14px;">
       <strong style="color:var(--primary);">${escapeHtml(summaryText || '打卡记录已保存')}</strong>
       <div style="font-size:12.5px;color:var(--ink-muted);margin-top:4px;">
         ${escapeHtml(workDate || '')}${timeStr ? ` · ${escapeHtml(timeStr)}` : ''}${locationName ? ` · ${escapeHtml(locationName)}` : ''}
       </div>
     </div>
+  `;
+
+  const imageStageHtml = `
     <div class="photo-viewer-stage" data-role="post-capture-img-stage">
       <div class="photo-placeholder">正在加载高清图片…</div>
     </div>
-    <p class="share-sheet-note photo-viewer-hint" data-testid="post-capture-share-hint">
-      ${
-        nativeAvailable
-          ? '长按上方图片可存相册或以图片发给微信，也可直接保存到系统相册或分享。'
-          : '长按上方图片可存相册或以图片发给微信；也可点下方「系统分享 / 存相册」或「下载图片」。'
-      }
-    </p>
+    <div class="photo-spec-meta" data-role="post-capture-spec" data-testid="post-capture-photo-spec"${initialSpecParts.length ? '' : ' hidden style="display:none;"'}>${escapeHtml(initialSpecParts.join(' · '))}</div>
   `;
 
+  const hintHtml = `
+    <div class="share-sheet-note photo-share-highlight" data-testid="post-capture-share-hint">
+      ${escapeHtml(
+        nativeAvailable
+          ? '可直接保存到系统相册，或长按上方图片保存/发给微信。'
+          : guidance.highlightHint,
+      )}
+    </div>
+    ${
+      !nativeAvailable && guidance.warningHint
+        ? `<div class="photo-share-warning" data-testid="post-capture-share-warning">${escapeHtml(guidance.warningHint)}</div>`
+        : ''
+    }
+  `;
+
+  bodyEl.innerHTML = guidance.imageFirst
+    ? `${imageStageHtml}${hintHtml}${summaryCardHtml}`
+    : `${summaryCardHtml}${imageStageHtml}${hintHtml}`;
+
   const imgStage = bodyEl.querySelector('[data-role="post-capture-img-stage"]');
+  const specEl = bodyEl.querySelector('[data-role="post-capture-spec"]');
+
+  const updateSpec = (w, h, sz) => {
+    if (closed || !specEl) return;
+    const parts = [];
+    if (w > 0 && h > 0) parts.push(`${w}×${h}`);
+    if (sz > 0) parts.push(formatBytes(sz));
+    if (parts.length > 0) {
+      specEl.textContent = parts.join(' · ');
+      setVisible(specEl, true);
+    }
+  };
+
   blobToJpegDataUrl(blob)
     .then((dataUrl) => {
       if (closed || !imgStage) return;
       if (dataUrl) {
         const img = document.createElement('img');
-        img.src = dataUrl;
         img.alt = '打卡水印成图';
         img.className = 'photo-preview photo-viewer-img';
-        img.style.maxHeight = '320px';
+        img.style.maxHeight = guidance.imageFirst ? '46dvh' : '320px';
+        img.onload = () => {
+          updateSpec(img.naturalWidth || width, img.naturalHeight || height, blob.size || byteSize);
+        };
+        img.src = dataUrl;
         imgStage.innerHTML = '';
         imgStage.appendChild(img);
       } else {
@@ -196,43 +240,62 @@ export function openPostCaptureShareSheet({
     footerEl.appendChild(nativeBtn);
   }
 
-  const actionRow = document.createElement('div');
-  actionRow.style.display = 'grid';
-  actionRow.style.gridTemplateColumns = '1fr 1fr';
-  actionRow.style.gap = '8px';
+  const showShareBtn = nativeAvailable || guidance.showShareButton;
+  const showDownloadBtn = nativeAvailable || guidance.showDownloadButton;
 
-  const shareBtn = document.createElement('button');
-  shareBtn.type = 'button';
-  shareBtn.className = nativeAvailable ? 'btn btn-secondary' : 'btn btn-primary';
-  shareBtn.dataset.testid = 'btn-share-watermark';
-  shareBtn.textContent = '系统分享 / 存相册';
-  shareBtn.addEventListener('click', async () => {
-    // Pass ONLY pre-built JPEG File (zero async before navigator.share, no title/text)
-    const res = await sharePhotoFile({
-      blob,
-      preparedFile: preparedJpegFile,
-      filename,
-    });
-    if (res.ok) {
-      showToast(res.message, 'success');
-    } else if (!res.cancelled) {
-      showToast(res.message, 'info', 4200);
+  if (showShareBtn || showDownloadBtn) {
+    const actionRow = document.createElement('div');
+    if (showShareBtn && showDownloadBtn) {
+      actionRow.style.display = 'grid';
+      actionRow.style.gridTemplateColumns = '1fr 1fr';
+      actionRow.style.gap = '8px';
+    } else {
+      actionRow.style.display = 'flex';
+      actionRow.style.flexDirection = 'column';
+      actionRow.style.gap = '8px';
     }
-  });
 
-  const downloadBtn = document.createElement('button');
-  downloadBtn.type = 'button';
-  downloadBtn.className = 'btn btn-secondary';
-  downloadBtn.dataset.testid = 'btn-download-watermark';
-  downloadBtn.textContent = '下载图片';
-  downloadBtn.addEventListener('click', () => {
-    const res = downloadPhotoBlob({ blob, filename });
-    showToast(res.message, res.ok ? 'success' : 'error', 4200);
-  });
+    if (showShareBtn) {
+      const shareBtn = document.createElement('button');
+      shareBtn.type = 'button';
+      shareBtn.className = nativeAvailable ? 'btn btn-secondary' : 'btn btn-primary btn-block';
+      shareBtn.dataset.testid = 'btn-share-watermark';
+      shareBtn.textContent = guidance.shareButtonLabel || '系统分享 / 存相册';
+      shareBtn.addEventListener('click', async () => {
+        // Pass ONLY pre-built JPEG File (zero async before navigator.share, no title/text)
+        const res = await sharePhotoFile({
+          blob,
+          preparedFile: preparedJpegFile,
+          filename,
+        });
+        if (res.ok) {
+          showToast(res.message, 'success');
+        } else if (!res.cancelled) {
+          showToast(res.message, 'info', 4200);
+        }
+      });
+      actionRow.appendChild(shareBtn);
+    }
 
-  actionRow.appendChild(shareBtn);
-  actionRow.appendChild(downloadBtn);
-  footerEl.appendChild(actionRow);
+    if (showDownloadBtn) {
+      const downloadBtn = document.createElement('button');
+      downloadBtn.type = 'button';
+      const dlVariant = guidance.downloadButtonVariant === 'ghost' ? 'btn-ghost' : 'btn-secondary';
+      downloadBtn.className = `btn ${dlVariant}${!showShareBtn ? ' btn-block' : ''}`;
+      if (guidance.downloadButtonVariant === 'ghost') {
+        downloadBtn.style.fontSize = '13px';
+      }
+      downloadBtn.dataset.testid = 'btn-download-watermark';
+      downloadBtn.textContent = guidance.downloadButtonLabel || '下载图片';
+      downloadBtn.addEventListener('click', () => {
+        const res = downloadPhotoBlob({ blob, filename });
+        showToast(res.message, res.ok ? 'success' : 'error', 4200);
+      });
+      actionRow.appendChild(downloadBtn);
+    }
+
+    footerEl.appendChild(actionRow);
+  }
 
   const doneBtn = document.createElement('button');
   doneBtn.type = 'button';
@@ -396,6 +459,12 @@ function openClockCaptureSheet(store, config) {
             </div>`
           : ''
       }
+      <div class="camera-fs-hd-row">
+        <label class="camera-fs-btn camera-fs-hd-btn" data-testid="btn-native-hd-camera">
+          <span>原相机高清拍</span>
+          <input type="file" accept="image/*" capture="environment" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" data-role="native-hd-camera-input" data-testid="native-hd-camera-input" />
+        </label>
+      </div>
       <div class="camera-fs-controls">
         <button type="button" class="camera-fs-btn" data-role="refresh-live-loc">刷新定位</button>
         <button type="button" class="camera-fs-shutter" data-role="snap-photo" data-testid="btn-snap-photo">拍照</button>
@@ -718,6 +787,7 @@ function openClockCaptureSheet(store, config) {
   const flipCameraBtn = cameraStageEl.querySelector('[data-role="flip-camera"]');
   const cameraCalibrateTimeInput = cameraStageEl.querySelector('[data-role="camera-calibrate-time"]');
   const snapPhotoBtn = cameraStageEl.querySelector('[data-role="snap-photo"]');
+  const nativeHdCameraInput = cameraStageEl.querySelector('[data-role="native-hd-camera-input"]');
   const closeCameraEditTimeBtn = cameraStageEl.querySelector('[data-role="close-camera-edit-time"]');
   const closeCameraBtn = cameraStageEl.querySelector('[data-role="close-camera"]');
   const previewWrapEl = photoSection.querySelector('[data-role="preview-wrap"]');
@@ -1474,10 +1544,26 @@ function openClockCaptureSheet(store, config) {
   async function startCameraStreamForFacing(facingMode) {
     // Always stop previous MediaStream tracks BEFORE requesting a new camera facing mode
     stopCameraStream({ keepMounted: true });
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: facingMode } },
-      audio: false,
-    });
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: facingMode },
+          width: { ideal: 1920, min: 1280 },
+          height: { ideal: 1080, min: 720 },
+        },
+        audio: false,
+      });
+    } catch (err) {
+      if (err?.name === 'OverconstrainedError' || err?.name === 'ConstraintNotSatisfiedError') {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: facingMode } },
+          audio: false,
+        });
+      } else {
+        throw err;
+      }
+    }
     if (closed) {
       for (const track of stream.getTracks()) {
         try {
@@ -1669,6 +1755,48 @@ function openClockCaptureSheet(store, config) {
     }
   });
 
+  if (nativeHdCameraInput) {
+    nativeHdCameraInput.addEventListener('change', async (ev) => {
+      const file = ev.target.files?.[0];
+      ev.target.value = '';
+      if (!file || closed) return;
+      try {
+        const nextClean = await decodeCleanImage(file);
+        stopCameraStream();
+        if (closed) {
+          nextClean.release?.();
+          return;
+        }
+        if (!userEditedTime || !allowClockTimeEdit) {
+          const snapNow = new Date(getEffectiveCameraNowMs());
+          const liveHHMM = formatLocalTime(snapNow);
+          if (isStartMode) {
+            clockInTime = liveHHMM;
+            if (clockInInput) clockInInput.value = liveHHMM;
+          } else if (mode === 'clock_out') {
+            clockOutTime = liveHHMM;
+            if (clockOutInput) clockOutInput.value = liveHHMM;
+          }
+          updateLivePreview();
+        }
+        timeLockedByPhoto = true;
+
+        releaseCleanImage();
+        cleanImage = nextClean;
+        photoMode = 'direct';
+        currentRawPhotoHash = null;
+        parsedCandidates = null;
+        setVisible(galleryParseBox, false);
+        setVisible(photoDupWarningEl, false);
+        syncTimeUnrecognizedHint();
+        syncTimeInputLockState();
+        await triggerWatermarkRedraw();
+      } catch (err) {
+        showToast(err?.message || '读取原相机照片失败，请重试', 'error');
+      }
+    });
+  }
+
   closeCameraBtn.addEventListener('click', () => {
     stopCameraStream();
     syncTimeInputLockState();
@@ -1688,6 +1816,9 @@ function openClockCaptureSheet(store, config) {
         openPhotoViewer({
           url: previewUrl,
           blob: preparedPhoto?.blob || null,
+          width: preparedPhoto?.width || 0,
+          height: preparedPhoto?.height || 0,
+          byteSize: preparedPhoto?.byteSize || preparedPhoto?.blob?.size || 0,
           filename: buildWatermarkPhotoFilename({
             workDate,
             timeStr: preparedPhoto?.takenTime || getActiveWatermarkTime(),
@@ -1918,6 +2049,9 @@ function openClockCaptureSheet(store, config) {
       photoMode === 'direct' && photoPayload?.blob
         ? {
             blob: photoPayload.blob,
+            width: photoPayload.width || 0,
+            height: photoPayload.height || 0,
+            byteSize: photoPayload.byteSize || photoPayload.blob.size || 0,
             workDate,
             timeStr: activeTimeForRecord,
             purpose,

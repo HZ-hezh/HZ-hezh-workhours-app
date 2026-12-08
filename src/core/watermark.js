@@ -7,13 +7,13 @@
 import { getIsoWeekday, isValidDateString } from './date.js';
 
 export const COMPRESSION_LADDER = Object.freeze([
-  Object.freeze({ maxSide: 1600, quality: 0.85 }),
-  Object.freeze({ maxSide: 1600, quality: 0.78 }),
-  Object.freeze({ maxSide: 1440, quality: 0.75 }),
-  Object.freeze({ maxSide: 1280, quality: 0.72 }),
+  Object.freeze({ maxSide: 1920, quality: 0.90 }),
+  Object.freeze({ maxSide: 1920, quality: 0.85 }),
+  Object.freeze({ maxSide: 1600, quality: 0.82 }),
+  Object.freeze({ maxSide: 1440, quality: 0.80 }),
 ]);
 
-export const TARGET_MAX_BYTES = 600 * 1024;
+export const TARGET_MAX_BYTES = 1024 * 1024;
 
 export const PURPOSE_LABELS = Object.freeze({
   clock_in: '上班',
@@ -922,8 +922,9 @@ export async function compressGalleryPhoto(fileOrBlob) {
 }
 
 /**
- * Captures the current <video> frame into a clean ImageBitmap (zeroing the temporary canvas
- * in `finally`) so live camera capture keeps an un-watermarked original for dynamic re-rendering.
+ * Captures the highest-resolution clean camera frame (zeroing temporary canvases in `finally`):
+ * 1) When supported on the live video track, prefers `ImageCapture.takePhoto()` for full sensor resolution.
+ * 2) Otherwise strictly reads `videoEl.videoWidth` / `videoEl.videoHeight` (never `clientWidth`).
  * When `mirrorHorizontal` is true, flips only the raw camera frame horizontally; watermark text
  * rendered afterward by `renderWatermarkedPreview` is ALWAYS drawn upright and un-mirrored.
  */
@@ -931,6 +932,58 @@ export async function captureVideoFrameAsCleanImage(videoEl, { mirrorHorizontal 
   if (!videoEl) {
     throw new Error('未检测到相机画面');
   }
+
+  // 1. Prefer ImageCapture.takePhoto() for full camera sensor resolution when supported
+  const stream = videoEl.srcObject;
+  const videoTrack =
+    stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks()[0] : null;
+  if (
+    videoTrack &&
+    videoTrack.readyState === 'live' &&
+    typeof globalThis.ImageCapture === 'function'
+  ) {
+    try {
+      const imageCapture = new globalThis.ImageCapture(videoTrack);
+      if (typeof imageCapture.takePhoto === 'function') {
+        const photoBlob = await imageCapture.takePhoto();
+        if (photoBlob && photoBlob.size > 0) {
+          const decoded = await decodeCleanImage(photoBlob);
+          if (!mirrorHorizontal) {
+            return decoded;
+          }
+          const mCanvas = createWorkingCanvas(decoded.width, decoded.height);
+          try {
+            const mCtx = mCanvas.getContext('2d');
+            if (mCtx) {
+              mCtx.translate(decoded.width, 0);
+              mCtx.scale(-1, 1);
+              mCtx.drawImage(decoded.bitmap, 0, 0, decoded.width, decoded.height);
+              if (typeof createImageBitmap === 'function') {
+                const flippedBitmap = await createImageBitmap(mCanvas);
+                decoded.release();
+                return makeCleanImageHandle(
+                  flippedBitmap,
+                  flippedBitmap.width,
+                  flippedBitmap.height,
+                );
+              }
+              const flippedBlob = await encodeCanvasToJpegBlob(mCanvas, 0.95);
+              decoded.release();
+              return await decodeCleanImage(flippedBlob);
+            }
+          } finally {
+            mCanvas.width = 0;
+            mCanvas.height = 0;
+          }
+          return decoded;
+        }
+      }
+    } catch {
+      // Fall back cleanly to videoEl.videoWidth x videoEl.videoHeight frame capture
+    }
+  }
+
+  // 2. Fallback: strictly use intrinsic videoWidth / videoHeight (never clientWidth / clientHeight)
   const width = videoEl.videoWidth || 0;
   const height = videoEl.videoHeight || 0;
   if (width <= 0 || height <= 0) {
@@ -958,7 +1011,7 @@ export async function captureVideoFrameAsCleanImage(videoEl, { mirrorHorizontal 
       return makeCleanImageHandle(bitmap, bitmap.width, bitmap.height);
     }
 
-    const blob = await encodeCanvasToJpegBlob(canvas, 0.92);
+    const blob = await encodeCanvasToJpegBlob(canvas, 0.95);
     return await decodeCleanImage(blob);
   } finally {
     canvas.width = 0;

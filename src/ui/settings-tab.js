@@ -1068,4 +1068,17 @@ export function renderSettingsTab(containerEl, store) {
     <div class="privacy-box" data-testid="privacy-notice">安装后核心打卡、工时结算与照片识图不依赖网络；仅在联网解析实时定位或照片坐标的中文地址时查询公开地图地址服务，其余记录与照片均仅保存在本机，仅在用户主动导出（CSV/JSON/ICS）或调用系统分享时离开本机。</div>
   `;
   containerEl.appendChild(privacySec);
+
+  // =========================================================================
+  // 8. Build Version Indicator (helps verify PWA Service Worker cache freshness)
+  // =========================================================================
+  const buildVersion =
+    typeof __APP_BUILD_VERSION__ === 'string' && __APP_BUILD_VERSION__.trim()
+      ? __APP_BUILD_VERSION__.trim()
+      : 'dev';
+  const versionFooter = document.createElement('div');
+  versionFooter.className = 'app-version-footer';
+  versionFooter.dataset.testid = 'app-build-version';
+  versionFooter.textContent = `当前版本：${buildVersion}`;
+  containerEl.appendChild(versionFooter);
 }

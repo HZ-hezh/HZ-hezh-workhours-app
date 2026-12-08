@@ -1519,13 +1519,19 @@ input[type="number"] {
   object-fit: contain;
   background: #0f172a;
   border-radius: var(--radius-md);
+  -webkit-touch-callout: default !important;
+  -webkit-user-select: auto !important;
+  user-select: auto !important;
+  pointer-events: auto !important;
 }
 
 .photo-viewer-stage {
+  position: relative;
   width: 100%;
   background: #0f172a;
   border-radius: var(--radius-md);
   overflow: hidden;
+  pointer-events: auto;
 }
 
 .photo-viewer-img {
@@ -1535,11 +1541,18 @@ input[type="number"] {
   object-fit: contain;
   background: #0f172a;
   border-radius: var(--radius-md);
-  -webkit-touch-callout: default;
-  -webkit-user-select: auto;
-  user-select: auto;
-  pointer-events: auto;
+  -webkit-touch-callout: default !important;
+  -webkit-user-select: auto !important;
+  user-select: auto !important;
+  pointer-events: auto !important;
   touch-action: auto;
+}
+
+.photo-spec-meta {
+  font-size: 12px;
+  color: var(--ink-muted);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 
 .photo-viewer-hint {
@@ -1547,6 +1560,54 @@ input[type="number"] {
   color: var(--ink-muted);
   text-align: center;
   line-height: 1.5;
+}
+
+.photo-share-highlight {
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--primary);
+  text-align: center;
+  line-height: 1.5;
+}
+
+.photo-share-warning {
+  background: var(--red-soft);
+  border: 1px solid var(--red-border);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--red);
+  text-align: center;
+  line-height: 1.5;
+}
+
+.camera-fs-hd-row {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 8px;
+}
+
+.camera-fs-hd-btn {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  padding: 6px 14px;
+}
+
+.app-version-footer {
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-faint);
+  padding: 6px 0 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .batch-item-date-row {

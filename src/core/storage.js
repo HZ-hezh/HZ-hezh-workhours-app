@@ -395,30 +395,98 @@ export function findDuplicatePhoto(
 }
 
 /**
- * Queries IndexedDB directly for all currently active registered photos that have real
- * non-cleaned, non-missing blobs in `photo_blobs`, returning both active metadata list and
- * a Set of active SHA-256 file content hashes (plus direct-capture blobHash when contentHash is null).
+ * Collects all photo IDs owned by currently live shift records:
+ * - explicit segment `inPhotoId` / `outPhotoId` references on every live record, plus
+ * - photo entries attached to any live record's `workDate`.
+ * When `records` is empty, strictly returns an empty Set (0 records => 0 active hashes).
  */
-export async function getActivePhotoHashes() {
-  const db = await openAppDb();
-  const tx = db.transaction(['photos', 'photo_blobs'], 'readonly');
+export function collectLiveRecordPhotoIds(records = [], rawPhotos = []) {
+  const liveIds = new Set();
+  if (!Array.isArray(records) || records.length === 0) {
+    return liveIds;
+  }
+
+  const liveDates = new Set();
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i];
+    if (!rec || typeof rec !== 'object') {
+      continue;
+    }
+    if (typeof rec.workDate === 'string' && rec.workDate.trim()) {
+      liveDates.add(rec.workDate.trim());
+    }
+    if (Array.isArray(rec.segments)) {
+      for (let j = 0; j < rec.segments.length; j += 1) {
+        const seg = rec.segments[j];
+        if (!seg || typeof seg !== 'object') continue;
+        if (typeof seg.inPhotoId === 'string' && seg.inPhotoId.trim()) {
+          liveIds.add(seg.inPhotoId.trim());
+        }
+        if (typeof seg.outPhotoId === 'string' && seg.outPhotoId.trim()) {
+          liveIds.add(seg.outPhotoId.trim());
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(rawPhotos)) {
+    for (let i = 0; i < rawPhotos.length; i += 1) {
+      const p = rawPhotos[i];
+      if (!p || typeof p.id !== 'string' || !p.id.trim()) continue;
+      if (typeof p.workDate === 'string' && liveDates.has(p.workDate.trim())) {
+        liveIds.add(p.id.trim());
+      }
+    }
+  }
+
+  return liveIds;
+}
+
+/**
+ * Queries IndexedDB directly using `records` as the SINGLE source of truth:
+ * only photos referenced by live `records` (segment in/out or live record date attachments)
+ * whose blobs actually exist in `photo_blobs` (non-cleaned, non-missing) contribute hashes.
+ * When `records` is empty, strictly returns empty `activePhotos`, `activeBlobIds`, and `hashes`.
+ */
+export async function getActivePhotoHashes(dbOverride = null) {
+  const db = dbOverride || (await openAppDb());
+  const tx = db.transaction(['records', 'photos', 'photo_blobs'], 'readonly');
   const donePromise = tx.done;
   donePromise.catch(() => {});
 
-  const [rawPhotos, blobKeys] = await Promise.all([
+  const [rawRecords, rawPhotos, blobKeys] = await Promise.all([
+    tx.objectStore('records').getAll(),
     tx.objectStore('photos').getAll(),
     tx.objectStore('photo_blobs').getAllKeys(),
   ]);
   await donePromise;
 
-  const activeBlobIds = new Set(blobKeys);
+  if (!Array.isArray(rawRecords) || rawRecords.length === 0) {
+    return {
+      activePhotos: [],
+      activeBlobIds: new Set(),
+      hashes: new Set(),
+    };
+  }
+
+  const liveRecordPhotoIds = collectLiveRecordPhotoIds(rawRecords, rawPhotos);
+  const blobKeySet = new Set(blobKeys);
+  const activeBlobIds = new Set();
   const activePhotos = [];
   const hashes = new Set();
 
   for (const p of rawPhotos) {
-    if (!p || typeof p.id !== 'string' || p.cleaned || p.missingFile || !activeBlobIds.has(p.id)) {
+    if (
+      !p ||
+      typeof p.id !== 'string' ||
+      p.cleaned ||
+      p.missingFile ||
+      !liveRecordPhotoIds.has(p.id) ||
+      !blobKeySet.has(p.id)
+    ) {
       continue;
     }
+    activeBlobIds.add(p.id);
     activePhotos.push(p);
     if (typeof p.contentHash === 'string' && p.contentHash.trim()) {
       hashes.add(p.contentHash.trim());
@@ -434,6 +502,81 @@ export async function getActivePhotoHashes() {
     activeBlobIds,
     hashes,
   };
+}
+
+/**
+ * Checks IndexedDB directly (using `records` as the single source of truth) whether
+ * a given `contentHash` matches any active photo owned by a live shift record.
+ */
+export async function findDuplicatePhotoFresh({ contentHash = null } = {}, dbOverride = null) {
+  const normContent =
+    typeof contentHash === 'string' && contentHash.trim().length > 0 ? contentHash.trim() : null;
+  if (!normContent) {
+    return null;
+  }
+  const { activePhotos, activeBlobIds } = await getActivePhotoHashes(dbOverride);
+  return findDuplicatePhoto(activePhotos, {
+    contentHash: normContent,
+    activeBlobIds,
+  });
+}
+
+/**
+ * Atomically deletes all orphan `photos` and `photo_blobs` entries not referenced by any
+ * live shift record in `records` in ONE readwrite transaction.
+ */
+export async function purgeOrphanPhotos(dbOverride = null) {
+  const db = dbOverride || (await openAppDb());
+  const tx = db.transaction(['records', 'photos', 'photo_blobs'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let purgedPhotos = 0;
+  let purgedBlobs = 0;
+
+  try {
+    const recordsStore = tx.objectStore('records');
+    const photosStore = tx.objectStore('photos');
+    const blobsStore = tx.objectStore('photo_blobs');
+
+    const [rawRecords, rawPhotos, blobKeys] = await Promise.all([
+      recordsStore.getAll(),
+      photosStore.getAll(),
+      blobsStore.getAllKeys(),
+    ]);
+
+    const liveIds = collectLiveRecordPhotoIds(rawRecords, rawPhotos);
+    const cleanedLiveIds = new Set();
+
+    for (const p of rawPhotos) {
+      if (!p || typeof p.id !== 'string') continue;
+      if (!liveIds.has(p.id)) {
+        await photosStore.delete(p.id);
+        await blobsStore.delete(p.id);
+        purgedPhotos += 1;
+      } else if (p.cleaned) {
+        cleanedLiveIds.add(p.id);
+      }
+    }
+
+    for (const blobId of blobKeys) {
+      if (!liveIds.has(blobId) || cleanedLiveIds.has(blobId)) {
+        await blobsStore.delete(blobId);
+        purgedBlobs += 1;
+      }
+    }
+
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw err;
+  }
+
+  return { purgedPhotos, purgedBlobs };
 }
 
 /**
@@ -1007,7 +1150,9 @@ export async function deletePhotoTransaction(photoId) {
 }
 
 /**
- * Deletes a day's shift record AND all photos (metadata + blobs) for that workDate in ONE transaction.
+ * Deletes a day's shift record AND all photos (metadata + blobs) for that workDate in ONE transaction:
+ * performs bidirectional deletion across both the `by_workDate` index AND every `photoId` referenced
+ * by `record.segments` (`inPhotoId` / `outPhotoId`).
  */
 export async function deleteDayTransaction(workDate) {
   if (!isValidDateString(workDate)) {
@@ -1021,15 +1166,41 @@ export async function deleteDayTransaction(workDate) {
   let deletedPhotoCount = 0;
 
   try {
-    await tx.objectStore('records').delete(workDate);
+    const recordsStore = tx.objectStore('records');
     const photosStore = tx.objectStore('photos');
     const blobsStore = tx.objectStore('photo_blobs');
-    const dayPhotos = await photosStore.index('by_workDate').getAll(workDate);
+
+    const [existingRec, dayPhotos] = await Promise.all([
+      recordsStore.get(workDate),
+      photosStore.index('by_workDate').getAll(workDate),
+    ]);
+
+    const photoIdsToDelete = new Set();
     for (const p of dayPhotos) {
-      await photosStore.delete(p.id);
-      await blobsStore.delete(p.id);
+      if (p && typeof p.id === 'string' && p.id.trim()) {
+        photoIdsToDelete.add(p.id.trim());
+      }
+    }
+    if (existingRec && Array.isArray(existingRec.segments)) {
+      for (const seg of existingRec.segments) {
+        if (!seg || typeof seg !== 'object') continue;
+        if (typeof seg.inPhotoId === 'string' && seg.inPhotoId.trim()) {
+          photoIdsToDelete.add(seg.inPhotoId.trim());
+        }
+        if (typeof seg.outPhotoId === 'string' && seg.outPhotoId.trim()) {
+          photoIdsToDelete.add(seg.outPhotoId.trim());
+        }
+      }
+    }
+
+    await recordsStore.delete(workDate);
+
+    for (const pid of photoIdsToDelete) {
+      await photosStore.delete(pid);
+      await blobsStore.delete(pid);
       deletedPhotoCount += 1;
     }
+
     await donePromise;
   } catch (err) {
     try {

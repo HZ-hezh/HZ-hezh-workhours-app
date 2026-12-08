@@ -25,6 +25,7 @@ import {
   parseBatchPhotosSerial,
   UNRECOGNIZED_TIME_MESSAGE,
 } from '../core/photo-parse.js';
+import { purgeOrphanPhotos } from '../core/storage.js';
 import { buildWatermarkPhotoFilename } from '../core/media-share.js';
 import {
   escapeHtml,
@@ -72,6 +73,8 @@ function formatLocationSourcesLabel(sources = []) {
  */
 export function openBatchImportFlow(store) {
   store.beginDraft('batch-import');
+  // Automatically purge any orphan photos/blobs before batch import opens
+  const initialPurgePromise = purgeOrphanPhotos().catch(() => {});
 
   let closed = false;
   let parsing = false;
@@ -122,11 +125,12 @@ export function openBatchImportFlow(store) {
   };
 
   /**
-   * Collects active photo file hashes freshly from IndexedDB (`photos` verified against
-   * `photo_blobs`, excluding cleaned/missing/deleted photos) plus current pending batch items'
-   * raw `contentHash` ONLY (never re-compressed `blobHash` to avoid false collisions).
+   * Purges orphan DB photos first, then collects active photo file hashes freshly from IndexedDB
+   * (`records` as single source of truth) plus current pending/grouped batch items' raw `contentHash`.
    */
   const collectFreshExistingHashes = async () => {
+    await initialPurgePromise;
+    await purgeOrphanPhotos().catch(() => {});
     const hashes = new Set();
     if (typeof store.getActivePhotoHashes === 'function') {
       const dbActive = await store.getActivePhotoHashes();
@@ -135,12 +139,14 @@ export function openBatchImportFlow(store) {
       }
     } else {
       const state = store.getState();
-      for (const p of state.photos || []) {
-        if (!p || p.cleaned || p.missingFile) continue;
-        if (p.contentHash) {
-          hashes.add(p.contentHash);
-        } else if (p.blobHash) {
-          hashes.add(p.blobHash);
+      if ((state.records || []).length > 0) {
+        for (const p of state.photos || []) {
+          if (!p || p.cleaned || p.missingFile) continue;
+          if (p.contentHash) {
+            hashes.add(p.contentHash);
+          } else if (p.blobHash) {
+            hashes.add(p.blobHash);
+          }
         }
       }
     }
@@ -227,7 +233,10 @@ export function openBatchImportFlow(store) {
   function handleRemoveItem(itemId) {
     if (!plan) return;
     try {
-      plan = removeBatchItem(plan, itemId);
+      const nextPlan = removeBatchItem(plan, itemId);
+      const isEmpty =
+        (nextPlan.pendingItems?.length || 0) === 0 && (nextPlan.dayGroups?.length || 0) === 0;
+      plan = isEmpty ? null : nextPlan;
       pendingDrafts.delete(itemId);
       dupWarning = '';
       revokeThumb(itemId);

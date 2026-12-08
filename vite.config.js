@@ -1,7 +1,16 @@
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+function createBuildVersionTag() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  return `v${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+}
+
 export default defineConfig({
+  define: {
+    __APP_BUILD_VERSION__: JSON.stringify(createBuildVersionTag()),
+  },
   plugins: [
     VitePWA({
       registerType: 'prompt',

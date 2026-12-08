@@ -1,5 +1,6 @@
 import './styles/app.css';
 import { formatLocalDate } from './core/date.js';
+import { purgeOrphanPhotos } from './core/storage.js';
 import { createAppStore } from './state/app-state.js';
 import {
   escapeHtml,
@@ -215,6 +216,7 @@ async function bootstrap() {
   });
 
   try {
+    await purgeOrphanPhotos().catch(() => {});
     await store.init();
   } catch (err) {
     console.error('Failed to initialize app store:', err);
