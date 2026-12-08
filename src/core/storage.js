@@ -1245,6 +1245,133 @@ export async function attachPhotoToSegmentSlotTransaction({
 }
 
 /**
+ * Atomically updates an existing photo's purpose (e.g. field -> clock_out / clock_in)
+ * and synchronizes segment inPhotoId/outPhotoId slot bindings on the same workDate record.
+ */
+export async function updatePhotoPurposeTransaction(
+  { photoId, purpose, segmentId = null } = {},
+  dbOverride = null,
+) {
+  if (typeof photoId !== 'string' || photoId.trim().length === 0) {
+    throw new RangeError(`Invalid photoId: ${String(photoId)}`);
+  }
+  const nextPurpose = typeof purpose === 'string' ? purpose.trim() : '';
+  if (!nextPurpose) {
+    throw new RangeError('Invalid photo purpose');
+  }
+
+  const nowMs = Date.now();
+  const db = dbOverride || (await openAppDb());
+  const tx = db.transaction(['records', 'photos'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let updatedPhoto = null;
+  let updatedRecord = null;
+
+  try {
+    const photosStore = tx.objectStore('photos');
+    const recordsStore = tx.objectStore('records');
+
+    const existingPhoto = await photosStore.get(photoId);
+    if (!existingPhoto) {
+      throw new Error('未找到该照片记录');
+    }
+
+    updatedPhoto = {
+      ...existingPhoto,
+      purpose: nextPurpose,
+    };
+    await photosStore.put(updatedPhoto);
+
+    const workDate = existingPhoto.workDate;
+    if (typeof workDate === 'string' && isValidDateString(workDate)) {
+      const existingRec = await recordsStore.get(workDate);
+      if (existingRec) {
+        const dayPhotos = await photosStore.index('by_workDate').getAll(workDate);
+        const migrated = migrateRecordToV2(existingRec, { dayPhotos });
+        let changed = false;
+
+        // 1. Unbind this photo from any segment slot that no longer matches its new purpose
+        let nextSegments = migrated.segments.map((seg) => {
+          let nextSeg = seg;
+          if (nextSeg.inPhotoId === photoId && nextPurpose !== 'clock_in') {
+            nextSeg = {
+              ...nextSeg,
+              inPhotoId: null,
+              inPhotoState: nextSeg.clockIn ? 'missing_photo' : null,
+            };
+            changed = true;
+          }
+          if (nextSeg.outPhotoId === photoId && nextPurpose !== 'clock_out') {
+            nextSeg = {
+              ...nextSeg,
+              outPhotoId: null,
+              outPhotoState: nextSeg.clockOut ? 'missing_photo' : null,
+            };
+            changed = true;
+          }
+          return nextSeg;
+        });
+
+        // 2. If new purpose is clock_in / clock_out, bind to target or first missing/available segment slot
+        if ((nextPurpose === 'clock_in' || nextPurpose === 'clock_out') && nextSegments.length > 0) {
+          const isIn = nextPurpose === 'clock_in';
+          const alreadyBound = nextSegments.some((s) =>
+            isIn ? s.inPhotoId === photoId : s.outPhotoId === photoId,
+          );
+          if (!alreadyBound) {
+            let targetIdx = segmentId
+              ? nextSegments.findIndex((s) => s.id === segmentId)
+              : -1;
+            if (targetIdx === -1) {
+              targetIdx = nextSegments.findIndex((s) =>
+                isIn
+                  ? s.inPhotoState === 'missing_photo' || !s.inPhotoId
+                  : s.outPhotoState === 'missing_photo' || !s.outPhotoId,
+              );
+            }
+            if (targetIdx === -1) {
+              targetIdx = 0;
+            }
+            const photoState = existingPhoto.cleaned ? 'cleaned' : 'present';
+            nextSegments = nextSegments.map((seg, idx) => {
+              if (idx !== targetIdx) return seg;
+              return isIn
+                ? { ...seg, inPhotoId: photoId, inPhotoState: photoState }
+                : { ...seg, outPhotoId: photoId, outPhotoState: photoState };
+            });
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          updatedRecord = normalizeRecordOnSave({
+            ...migrated,
+            segments: nextSegments,
+            updatedAt: nowMs,
+          });
+          await recordsStore.put(updatedRecord);
+        } else {
+          updatedRecord = migrated;
+        }
+      }
+    }
+
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw normalizeStorageError(err);
+  }
+
+  return { photo: updatedPhoto, record: updatedRecord };
+}
+
+/**
  * Atomically saves a short note for ANY date (including rest/leave days without any shift record).
  * Never creates a fake shift record when none exists; if a shift record exists, syncs record.note too.
  */

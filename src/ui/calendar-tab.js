@@ -62,6 +62,8 @@ const DAY_MODE_OPTIONS = [
 ];
 
 const ATTACHMENT_PURPOSES = [
+  { key: 'clock_in', label: '上班' },
+  { key: 'clock_out', label: '下班' },
   { key: 'field', label: '外勤' },
   { key: 'midway', label: '中途' },
   { key: 'makeup', label: '补卡' },
@@ -76,9 +78,9 @@ const BADGE_CLASS_BY_COLOR = {
 };
 
 const DAY_MODE_LABELS = {
-  normal: '正常计工（超过标准工时算加班）',
-  overtime_all: '全天加班（全部有效工时计入加班）',
-  custom_overtime: '指定加班时段（先扣指定窗，其余按上限分流）',
+  normal: '正常计工',
+  overtime_all: '全天加班',
+  custom_overtime: '指定加班时段',
 };
 
 // Persisted calendar navigation view across re-renders
@@ -88,6 +90,7 @@ const calViewState = {
   month: initToday.getMonth() + 1,
   selectedDate: formatLocalDate(initToday),
   lastTodayDate: formatLocalDate(initToday),
+  lastSlideDir: null,
 };
 
 function getLiveNowMs(store, state) {
@@ -134,18 +137,18 @@ function buildCalendarDates(year, month) {
 
 function getStatusDisplayText(status, calc) {
   if (status === RECORD_STATUS.COMPLETE) {
-    return calc?.isEarlyLeave ? '提前下班（已完结）' : '正常出勤（已完结）';
+    return calc?.isEarlyLeave ? '提前下班' : '正常出勤';
   }
   if (status === RECORD_STATUS.ACTIVE) {
     return '进行中';
   }
   if (status === RECORD_STATUS.NO_WORK) {
-    return '调休（0 小时）';
+    return '调休';
   }
   if (status === RECORD_STATUS.MISSING) {
     return '缺卡';
   }
-  return '当日无记录';
+  return '无记录';
 }
 
 function getPhotoPurposeLabel(purpose) {
@@ -219,7 +222,20 @@ export function openDayDetailDrawer(store, workDate) {
         weekendWorkMode: settings.weekendWorkMode || 'overtime',
       });
 
-  let selectedAttachPurpose = 'field';
+  function pickDefaultAttachPurpose() {
+    const latest = store.getState();
+    const rec = latest.recordsByDate?.[workDate] || null;
+    if (rec) {
+      const summary = getRecordPhotoSummary(rec, latest.photosById || {});
+      const missingOut = summary.slots.find((s) => s.slot === 'out' && s.state === 'missing_photo');
+      if (missingOut) return 'clock_out';
+      const missingIn = summary.slots.find((s) => s.slot === 'in' && s.state === 'missing_photo');
+      if (missingIn) return 'clock_in';
+    }
+    return 'field';
+  }
+
+  let selectedAttachPurpose = pickDefaultAttachPurpose();
   let closed = false;
   let saving = false;
   let photoRevokers = [];
@@ -322,11 +338,11 @@ export function openDayDetailDrawer(store, workDate) {
     <div class="photo-dup-warning" data-role="detail-overlap-error" data-testid="detail-segment-overlap-error" hidden style="display:none;"></div>
     <button type="button" class="btn btn-secondary btn-sm btn-block" data-role="detail-add-segment" data-testid="detail-add-segment">+ 添加一段上班</button>
     <div class="settings-row">
-      <label for="dd-no-work" style="font-size:14px;font-weight:600;">当日调休（记 0 小时，不标缺卡）</label>
+      <label for="dd-no-work" style="font-size:14px;font-weight:600;">当日调休</label>
       <input id="dd-no-work" type="checkbox" style="width:20px;height:20px;" data-testid="detail-no-work-toggle" />
     </div>
     <div class="settings-row">
-      <label for="dd-scheduled" style="font-size:14px;font-weight:600;">应出勤日（取消勾选则按休息日计）</label>
+      <label for="dd-scheduled" style="font-size:14px;font-weight:600;">应出勤日</label>
       <input id="dd-scheduled" type="checkbox" style="width:20px;height:20px;" data-testid="detail-scheduled-toggle" />
     </div>
   `;
@@ -367,11 +383,11 @@ export function openDayDetailDrawer(store, workDate) {
     </div>
     <div class="form-row">
       <label class="form-label" for="dd-location">打卡地点</label>
-      <input id="dd-location" type="text" class="input" placeholder="未填写也可保存" />
+      <input id="dd-location" type="text" class="input" placeholder="选填" />
     </div>
     <div class="form-row">
       <label class="form-label" for="dd-note">备注</label>
-      <textarea id="dd-note" class="textarea" placeholder="填写备注说明"></textarea>
+      <textarea id="dd-note" class="textarea" placeholder="选填"></textarea>
     </div>
   `;
   bodyEl.appendChild(metaCard);
@@ -388,7 +404,7 @@ export function openDayDetailDrawer(store, workDate) {
   const ruleDetailsEl = document.createElement('details');
   ruleDetailsEl.className = 'collapsible';
   ruleDetailsEl.innerHTML = `
-    <summary>查看本日计工规则与重算</summary>
+    <summary>本日计工规则</summary>
     <div class="collapsible-body" data-role="rule-details-body"></div>
   `;
   bodyEl.appendChild(ruleDetailsEl);
@@ -398,12 +414,12 @@ export function openDayDetailDrawer(store, workDate) {
   const photoCard = document.createElement('div');
   photoCard.className = 'settings-card';
   photoCard.innerHTML = `
-    <div class="form-label">当日照片与凭证</div>
+    <div class="form-label">当日照片</div>
     <div class="photo-grid" data-role="day-photo-grid"></div>
     <div data-role="day-photo-parse-box" data-testid="day-photo-parse-box" hidden style="display:none;flex-direction:column;gap:6px;margin-top:4px;"></div>
     <div class="form-row" style="margin-top:6px;">
-      <span class="form-label">补传 / 追加照片</span>
-      <div class="pill-group" data-role="attach-purpose-pills"></div>
+      <span class="form-label">补照 / 追加</span>
+      <div class="pill-group attach-purpose-pills" data-role="attach-purpose-pills"></div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:4px;">
         <button type="button" class="btn btn-secondary btn-sm" data-role="day-open-camera" data-testid="day-attach-open-camera">实时相机</button>
         <label class="btn btn-secondary btn-sm" style="position:relative;overflow:hidden;">
@@ -980,21 +996,26 @@ export function openDayDetailDrawer(store, workDate) {
     }
 
     const statusText = getStatusDisplayText(previewStatus, previewCalc);
+    const lunchDeductedText = previewCalc
+      ? previewCalc.lunchDeductedMinutes > 0
+        ? `午休扣除 ${formatMinutesToChineseDuration(previewCalc.lunchDeductedMinutes)}`
+        : '不扣午休'
+      : '';
     summaryBox.innerHTML = `
-      <div class="settings-row">
-        <span style="font-size:13px;color:var(--ink-muted);">当日状态</span>
-        <strong>${escapeHtml(statusText)}</strong>
+      <div class="settings-row detail-summary-row">
+        <span class="detail-summary-label">当日状态</span>
+        <strong class="detail-summary-value">${escapeHtml(statusText)}</strong>
       </div>
       ${
         previewCalc
-          ? `<div class="settings-row">
-              <span style="font-size:13px;color:var(--ink-muted);">工时明细${nonEmptySegs.length > 1 ? `（共 ${nonEmptySegs.length} 段）` : ''}</span>
-              <strong data-testid="detail-calc-total">${formatMinutesToChineseDuration(previewCalc.totalMinutes)}（正常 ${formatMinutesToChineseDuration(previewCalc.regularMinutes)} / 加班 ${formatMinutesToChineseDuration(previewCalc.overtimeMinutes)}）</strong>
+          ? `<div class="settings-row detail-summary-row">
+              <span class="detail-summary-label">当日工时${nonEmptySegs.length > 1 ? `（${nonEmptySegs.length}段）` : ''}</span>
+              <strong class="detail-summary-value" data-testid="detail-calc-total">${formatMinutesToChineseDuration(previewCalc.totalMinutes)}</strong>
             </div>
-            <div style="font-size:12.5px;color:var(--ink-muted);">
-              午休扣除 ${previewCalc.lunchDeductedMinutes} 分钟${previewCalc.isCrossMidnight ? ' · 跨夜班次（次日下班）' : ''}${previewCalc.isEarlyLeave ? ' · 提前下班按实际计工' : ''}
+            <div class="detail-summary-meta" data-testid="detail-calc-meta">
+              正常 ${formatMinutesToChineseDuration(previewCalc.regularMinutes)} · 加班 ${formatMinutesToChineseDuration(previewCalc.overtimeMinutes)} · ${escapeHtml(lunchDeductedText)}${previewCalc.isCrossMidnight ? ' · 跨夜' : ''}${previewCalc.isEarlyLeave ? ' · 提前下班' : ''}
             </div>`
-          : `<div style="font-size:12.5px;color:var(--ink-muted);">完整填写上班与下班时间后自动计算正式工时；休息日可直接填写备注保存。</div>`
+          : `<div class="detail-summary-meta">填完上下班时间自动算工时</div>`
       }
     `;
 
@@ -1015,14 +1036,14 @@ export function openDayDetailDrawer(store, workDate) {
       <div>计工模式：${escapeHtml(modeDesc)}</div>
       ${
         draftRuleSnapshot.overtimeOutsideStandard
-          ? `<div>标准班次时段：${escapeHtml(stdStart)} - ${escapeHtml(stdEnd)}（超出自动算加班）</div>`
+          ? `<div>标准班次：${escapeHtml(stdStart)} - ${escapeHtml(stdEnd)}</div>`
           : ''
       }
       <div>午休扣除：${escapeHtml(lunchDesc)}</div>
-      <div>正常工时上限：${escapeHtml(limitDuration)}（${draftRuleSnapshot.regularLimitMinutes} 分钟）</div>
+      <div>正常工时上限：${escapeHtml(limitDuration)}</div>
       ${draftRuleSnapshot.dayMode === 'custom_overtime' ? `<div>指定加班时段：${escapeHtml(windowsDesc)}</div>` : ''}
       <div style="margin-top:4px;">
-        <button type="button" class="btn btn-secondary btn-sm btn-block" data-action="recalc-global">按当前全局设置重算本日</button>
+        <button type="button" class="btn btn-secondary btn-sm btn-block" data-action="recalc-global">按全局设置重算本日</button>
       </div>
     `;
 
@@ -1204,6 +1225,61 @@ export function openDayDetailDrawer(store, workDate) {
     }
   }
 
+  function resolveSlotForAttachPurpose(purposeKey, targetDateStr) {
+    if (targetDateStr !== workDate) return null;
+    const latest = store.getState();
+    const liveRec = latest.recordsByDate?.[workDate] || null;
+    if (!liveRec) return null;
+    const liveSegs = getRecordSegments(liveRec);
+    if (liveSegs.length === 0) return null;
+    const summary = getRecordPhotoSummary(liveRec, latest.photosById || {});
+
+    if (purposeKey === 'clock_in' || purposeKey === 'clock_out') {
+      const slot = purposeKey === 'clock_in' ? 'in' : 'out';
+      const missingSlot = summary.slots.find((s) => s.slot === slot && s.state === 'missing_photo');
+      if (missingSlot) {
+        return { segmentId: missingSlot.segmentId, slot };
+      }
+      const emptySeg = liveSegs.find((s) => (slot === 'in' ? !s.inPhotoId : !s.outPhotoId));
+      return { segmentId: (emptySeg || liveSegs[0]).id, slot };
+    }
+
+    if (purposeKey === 'makeup') {
+      const missingOut = summary.slots.find((s) => s.slot === 'out' && s.state === 'missing_photo');
+      if (missingOut) return { segmentId: missingOut.segmentId, slot: 'out' };
+      const missingIn = summary.slots.find((s) => s.slot === 'in' && s.state === 'missing_photo');
+      if (missingIn) return { segmentId: missingIn.segmentId, slot: 'in' };
+    }
+
+    return null;
+  }
+
+  async function handleChangePhotoPurpose(meta) {
+    const chosen = await openChoiceDialog({
+      title: '修改照片类型',
+      choices: ATTACHMENT_PURPOSES.map((p) => ({
+        label: p.label,
+        value: p.key,
+        primary: meta.purpose === p.key,
+        dataTestId: `choose-photo-purpose-${p.key}`,
+      })),
+      cancelText: '取消',
+    });
+    if (!chosen || chosen === meta.purpose || closed) return;
+    try {
+      await store.updatePhotoPurpose({ photoId: meta.id, purpose: chosen });
+      syncSegmentPhotosFromStore();
+      selectedAttachPurpose = pickDefaultAttachPurpose();
+      renderAttachPurposePills();
+      renderSegmentEditors();
+      await renderDayPhotos();
+      renderSummaryAndRuleDetails();
+      showToast(`已改为「${getPhotoPurposeLabel(chosen)}」`, 'success');
+    } catch (err) {
+      showToast(err?.message || '修改类型失败', 'error');
+    }
+  }
+
   async function renderDayPhotos() {
     revokeAllPhotoUrls();
     const dayPhotos = store.getState().photosByDate?.[workDate] || [];
@@ -1234,17 +1310,23 @@ export function openDayDetailDrawer(store, workDate) {
             <span>${escapeHtml(purposeLabel)}</span>
             <span>${handle.cleaned ? '已清理' : '不可用'}</span>
           </div>
+          <button type="button" class="photo-purpose-btn" data-action="change-photo-purpose" data-testid="btn-change-photo-purpose" aria-label="修改照片类型">${escapeHtml(purposeLabel)} ▾</button>
           <button type="button" class="photo-delete-btn" data-action="delete-day-photo" data-testid="delete-day-photo" aria-label="删除照片">×</button>
         `;
       } else {
         thumbWrap.innerHTML = `
           <img src="${escapeHtml(handle.url)}" alt="${escapeHtml(purposeLabel)}" />
-          <span style="position:absolute;left:4px;bottom:4px;background:rgba(14,22,27,0.72);color:#fff;font-size:10px;padding:2px 6px;border-radius:4px;">${escapeHtml(purposeLabel)}${meta.takenTime ? ` ${escapeHtml(meta.takenTime)}` : ''}</span>
+          <button type="button" class="photo-purpose-btn" data-action="change-photo-purpose" data-testid="btn-change-photo-purpose" aria-label="修改照片类型">${escapeHtml(purposeLabel)}${meta.takenTime ? ` ${escapeHtml(meta.takenTime)}` : ''} ▾</button>
           <button type="button" class="photo-delete-btn" data-action="delete-day-photo" data-testid="delete-day-photo" aria-label="删除照片">×</button>
         `;
       }
 
-      // Req 7 & v2 Req 4: Direct corner × delete button on every thumbnail + refresh missing-photo indicator
+      thumbWrap.querySelector('[data-action="change-photo-purpose"]').addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        handleChangePhotoPurpose(meta);
+      });
+
+      // Direct corner × delete button on every thumbnail + refresh missing-photo indicator
       thumbWrap.querySelector('[data-action="delete-day-photo"]').addEventListener('click', async (ev) => {
         ev.stopPropagation();
         const ok = await openConfirmDialog({
@@ -1257,6 +1339,8 @@ export function openDayDetailDrawer(store, workDate) {
         try {
           await store.deletePhoto(meta.id);
           syncSegmentPhotosFromStore();
+          selectedAttachPurpose = pickDefaultAttachPurpose();
+          renderAttachPurposePills();
           showToast('照片已删除', 'success');
           renderSegmentEditors();
           await renderDayPhotos();
@@ -1283,6 +1367,8 @@ export function openDayDetailDrawer(store, workDate) {
             try {
               await store.deletePhoto(meta.id);
               syncSegmentPhotosFromStore();
+              selectedAttachPurpose = pickDefaultAttachPurpose();
+              renderAttachPurposePills();
               showToast('照片已删除', 'success');
               renderSegmentEditors();
               await renderDayPhotos();
@@ -1462,43 +1548,70 @@ export function openDayDetailDrawer(store, workDate) {
       if (closed) return;
 
       const nowTime = formatLocalTime(new Date(getDayCameraNowMs()));
+      const slotTarget = resolveSlotForAttachPurpose(selectedAttachPurpose, workDate);
+      const effectivePurpose = slotTarget
+        ? slotTarget.slot === 'in'
+          ? 'clock_in'
+          : 'clock_out'
+        : selectedAttachPurpose;
+
       rendered = await renderWatermarkedPreview(cleanImg, {
         timeStr: nowTime,
         workDate,
         workerName: draftWorkerName.trim(),
         locationName: draftLocationName.trim(),
-        purpose: selectedAttachPurpose,
+        purpose: effectivePurpose,
       });
 
-      await store.addAttachment({
-        workDate,
-        photo: {
-          purpose: selectedAttachPurpose,
-          source: 'direct',
-          blob: rendered.blob,
-          mime: rendered.mime,
-          ext: rendered.ext,
-          byteSize: rendered.byteSize,
-          width: rendered.width,
-          height: rendered.height,
-          contentHash: null,
-          blobHash: rendered.blobHash || null,
-          takenTime: nowTime,
-          locationName: draftLocationName.trim(),
-          workerName: draftWorkerName.trim(),
-        },
-      });
-      const purposeLabel = getPhotoPurposeLabel(selectedAttachPurpose);
-      showToast(`已追加「${purposeLabel}」水印照片`, 'success');
+      const photoPayload = {
+        purpose: effectivePurpose,
+        source: 'direct',
+        blob: rendered.blob,
+        mime: rendered.mime,
+        ext: rendered.ext,
+        byteSize: rendered.byteSize,
+        width: rendered.width,
+        height: rendered.height,
+        contentHash: null,
+        blobHash: rendered.blobHash || null,
+        takenTime: nowTime,
+        locationName: draftLocationName.trim(),
+        workerName: draftWorkerName.trim(),
+      };
+
+      if (slotTarget) {
+        await store.attachPhotoToSegmentSlot({
+          workDate,
+          segmentId: slotTarget.segmentId,
+          slot: slotTarget.slot,
+          photo: photoPayload,
+        });
+        syncSegmentPhotosFromStore();
+        selectedAttachPurpose = pickDefaultAttachPurpose();
+        renderAttachPurposePills();
+        renderSegmentEditors();
+      } else {
+        await store.addAttachment({
+          workDate,
+          photo: photoPayload,
+        });
+      }
+      const purposeLabel = getPhotoPurposeLabel(effectivePurpose);
+      showToast(
+        slotTarget
+          ? `已补齐${slotTarget.slot === 'in' ? '上班照' : '下班照'}`
+          : `已追加「${purposeLabel}」水印照`,
+        'success',
+      );
       await renderDayPhotos();
       renderSummaryAndRuleDetails();
       openPostCaptureShareSheet({
         blob: rendered.blob,
         workDate,
         timeStr: nowTime,
-        purpose: selectedAttachPurpose,
+        purpose: effectivePurpose,
         locationName: draftLocationName.trim(),
-        summaryText: `已保存「${purposeLabel}」水印照片`,
+        summaryText: `已保存「${purposeLabel}」水印照`,
       });
     } catch (err) {
       showToast(err?.message || '拍照保存失败', 'error');
@@ -1578,29 +1691,54 @@ export function openDayDetailDrawer(store, workDate) {
       }
 
       const effectiveLoc = parsed.locationName || draftLocationName.trim() || '';
+      const slotTarget = resolveSlotForAttachPurpose(selectedAttachPurpose, targetDate);
+      const effectivePurpose = slotTarget
+        ? slotTarget.slot === 'in'
+          ? 'clock_in'
+          : 'clock_out'
+        : selectedAttachPurpose;
 
-      await store.addAttachment({
-        workDate: targetDate,
-        photo: {
-          purpose: selectedAttachPurpose,
-          source: 'gallery',
-          blob: compressed.blob,
-          mime: compressed.mime,
-          ext: compressed.ext,
-          byteSize: compressed.byteSize,
-          width: compressed.width,
-          height: compressed.height,
-          contentHash: rawHash,
-          blobHash: compressed.blobHash || null,
-          takenTime: recognizedTime,
-          locationName: effectiveLoc,
-          workerName: draftWorkerName.trim(),
-        },
-      });
+      const photoPayload = {
+        purpose: effectivePurpose,
+        source: 'gallery',
+        blob: compressed.blob,
+        mime: compressed.mime,
+        ext: compressed.ext,
+        byteSize: compressed.byteSize,
+        width: compressed.width,
+        height: compressed.height,
+        contentHash: rawHash,
+        blobHash: compressed.blobHash || null,
+        takenTime: recognizedTime,
+        locationName: effectiveLoc,
+        workerName: draftWorkerName.trim(),
+      };
+
+      if (slotTarget) {
+        await store.attachPhotoToSegmentSlot({
+          workDate: targetDate,
+          segmentId: slotTarget.segmentId,
+          slot: slotTarget.slot,
+          photo: photoPayload,
+        });
+        syncSegmentPhotosFromStore();
+        selectedAttachPurpose = pickDefaultAttachPurpose();
+        renderAttachPurposePills();
+      } else {
+        await store.addAttachment({
+          workDate: targetDate,
+          photo: photoPayload,
+        });
+      }
 
       if (targetDate === workDate) {
         if (!draftNoWork && recognizedTime && draftSegments[0]) {
-          if (!draftSegments[0].clockIn) {
+          if (slotTarget) {
+            const matchedSeg = draftSegments.find((s) => s.id === slotTarget.segmentId);
+            if (matchedSeg && !(slotTarget.slot === 'in' ? matchedSeg.clockIn : matchedSeg.clockOut)) {
+              applyRecognizedTimeToSegment(recognizedTime, slotTarget);
+            }
+          } else if (!draftSegments[0].clockIn) {
             applyRecognizedTimeToSegment(recognizedTime, { segmentId: draftSegments[0].id, slot: 'in' });
           } else if (!draftSegments[0].clockOut) {
             applyRecognizedTimeToSegment(recognizedTime, { segmentId: draftSegments[0].id, slot: 'out' });
@@ -1615,16 +1753,19 @@ export function openDayDetailDrawer(store, workDate) {
 
       renderDayPhotoParseBox(parsed, { savedToDate: targetDate });
 
-      const purposeLabel = getPhotoPurposeLabel(selectedAttachPurpose);
+      const purposeLabel = getPhotoPurposeLabel(effectivePurpose);
       showToast(
         targetDate !== workDate
-          ? `已将「${purposeLabel}」原图保存到识别日期 ${targetDate}${recognizedTime ? `（${recognizedTime}）` : ''}`
-          : recognizedTime
-            ? `已追加「${purposeLabel}」原图（识别时间 ${recognizedTime}）`
-            : `已追加「${purposeLabel}」原图（${UNRECOGNIZED_TIME_MESSAGE}）`,
-        recognizedTime ? 'success' : 'warning',
-        3600,
+          ? `已保存到 ${targetDate}${recognizedTime ? `（${recognizedTime}）` : ''}`
+          : slotTarget
+            ? `已补齐${slotTarget.slot === 'in' ? '上班照' : '下班照'}${recognizedTime ? `（${recognizedTime}）` : ''}`
+            : recognizedTime
+              ? `已追加「${purposeLabel}」原图（${recognizedTime}）`
+              : `已追加「${purposeLabel}」原图`,
+        recognizedTime || slotTarget ? 'success' : 'info',
+        3200,
       );
+      renderSegmentEditors();
       await renderDayPhotos();
       renderSummaryAndRuleDetails();
     } catch (err) {
@@ -1791,25 +1932,30 @@ export function renderCalendarTab(containerEl, store) {
     <button type="button" class="btn btn-ghost btn-sm" data-action="next-month">下月 ›</button>
   `;
 
-  headerEl.querySelector('[data-action="prev-month"]').addEventListener('click', () => {
+  const goPrevMonth = () => {
     if (calViewState.month === 1) {
       calViewState.year -= 1;
       calViewState.month = 12;
     } else {
       calViewState.month -= 1;
     }
+    calViewState.lastSlideDir = 'prev';
     renderCalendarTab(containerEl, store);
-  });
+  };
 
-  headerEl.querySelector('[data-action="next-month"]').addEventListener('click', () => {
+  const goNextMonth = () => {
     if (calViewState.month === 12) {
       calViewState.year += 1;
       calViewState.month = 1;
     } else {
       calViewState.month += 1;
     }
+    calViewState.lastSlideDir = 'next';
     renderCalendarTab(containerEl, store);
-  });
+  };
+
+  headerEl.querySelector('[data-action="prev-month"]').addEventListener('click', goPrevMonth);
+  headerEl.querySelector('[data-action="next-month"]').addEventListener('click', goNextMonth);
 
   const goTodayBtn = headerEl.querySelector('[data-action="go-today"]');
   if (goTodayBtn) {
@@ -1818,6 +1964,7 @@ export function renderCalendarTab(containerEl, store) {
       calViewState.year = d.getFullYear();
       calViewState.month = d.getMonth() + 1;
       calViewState.selectedDate = todayDate;
+      calViewState.lastSlideDir = null;
       renderCalendarTab(containerEl, store);
     });
   }
@@ -1829,34 +1976,47 @@ export function renderCalendarTab(containerEl, store) {
   summaryEl.className = 'cal-summary';
   summaryEl.innerHTML = `
     <div class="stat-item">
-      <span class="stat-label">本月总工时</span>
-      <strong class="stat-value" style="font-size:16px;" data-testid="cal-total-hours">${escapeHtml(formatMinutesToChineseDuration(monthSummary.totalMinutes))}</strong>
+      <span class="stat-label">总工时</span>
+      <strong class="stat-value" data-testid="cal-total-hours">${escapeHtml(formatMinutesToChineseDuration(monthSummary.totalMinutes))}</strong>
     </div>
     <div class="stat-item">
       <span class="stat-label">正常</span>
-      <strong class="stat-value" style="font-size:16px;">${escapeHtml(formatMinutesToChineseDuration(monthSummary.regularMinutes))}</strong>
+      <strong class="stat-value">${escapeHtml(formatMinutesToChineseDuration(monthSummary.regularMinutes))}</strong>
     </div>
     <div class="stat-item">
       <span class="stat-label">加班</span>
-      <strong class="stat-value" style="font-size:16px;">${escapeHtml(formatMinutesToChineseDuration(monthSummary.overtimeMinutes))}</strong>
+      <strong class="stat-value">${escapeHtml(formatMinutesToChineseDuration(monthSummary.overtimeMinutes))}</strong>
     </div>
     <div class="stat-item">
-      <span class="stat-label">出勤天数</span>
-      <strong class="stat-value" style="font-size:16px;">${monthSummary.completeDays}天</strong>
+      <span class="stat-label">出勤</span>
+      <strong class="stat-value">${monthSummary.completeDays}天</strong>
     </div>
   `;
   containerEl.appendChild(summaryEl);
 
-  // 3. Mon-Sun Weekdays Header
+  // 3 & 4. Swipeable Calendar Body (Mon-Sun Header + 7-Column Grid)
+  const swipeArea = document.createElement('div');
+  swipeArea.className = 'cal-swipe-area';
+  swipeArea.dataset.testid = 'calendar-swipe-area';
+
   const weekdaysEl = document.createElement('div');
   weekdaysEl.className = 'cal-weekdays';
   weekdaysEl.innerHTML = WEEKDAYS_HEADER.map((w) => `<span>${w}</span>`).join('');
-  containerEl.appendChild(weekdaysEl);
+  swipeArea.appendChild(weekdaysEl);
 
-  // 4. 7-Column Calendar Grid
+  const slideDir = calViewState.lastSlideDir;
+  calViewState.lastSlideDir = null;
+
   const gridEl = document.createElement('section');
-  gridEl.className = 'cal-grid';
+  gridEl.className = [
+    'cal-grid',
+    slideDir === 'next' ? 'cal-slide-from-right' : slideDir === 'prev' ? 'cal-slide-from-left' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   gridEl.dataset.testid = 'calendar-grid';
+
+  let suppressCellClickUntil = 0;
 
   const weekendWorkMode =
     state.settings?.weekendWorkMode === 'normal' ? 'normal' : 'overtime';
@@ -1882,7 +2042,6 @@ export function renderCalendarTab(containerEl, store) {
       scheduledWorkday,
       weekendNormalWorkday,
     });
-    // Req 1: Show badge 「调」 (badge-slate, NOT red) for no_work / comp-off rest days
     const cellBadge = display.status === RECORD_STATUS.NO_WORK ? '调' : display.badge;
     const badgeClass = BADGE_CLASS_BY_COLOR[display.color] || '';
     const photoSummary = record ? getRecordPhotoSummary(record, photosById) : null;
@@ -1901,9 +2060,18 @@ export function renderCalendarTab(containerEl, store) {
       .join(' ');
     cell.dataset.date = dateStr;
 
+    const formatCalHours = (mins) => {
+      const safe = Number.isFinite(mins) && mins > 0 ? Math.round(mins) : 0;
+      const h = Math.floor(safe / 60);
+      const m = safe % 60;
+      if (h > 0 && m > 0) return `${h}时${m}分`;
+      if (h > 0) return `${h}小时`;
+      return `${m}分`;
+    };
+
     const hoursHtml =
       display.status === RECORD_STATUS.COMPLETE
-        ? `<span class="cal-hours">${escapeHtml(formatMinutesBrief(display.minutes))}</span>`
+        ? `<span class="cal-hours">${escapeHtml(formatCalHours(display.minutes))}</span>`
         : display.status === RECORD_STATUS.ACTIVE
           ? `<span class="cal-hours" style="color:var(--primary);">进行中</span>`
           : '';
@@ -1917,10 +2085,12 @@ export function renderCalendarTab(containerEl, store) {
     `;
 
     cell.addEventListener('click', () => {
+      if (Date.now() < suppressCellClickUntil) return;
       calViewState.selectedDate = dateStr;
       if (!isCurrentMonth) {
         calViewState.year = Number(dateStr.slice(0, 4));
         calViewState.month = Number(dateStr.slice(5, 7));
+        calViewState.lastSlideDir = null;
         renderCalendarTab(containerEl, store);
       } else {
         gridEl.querySelectorAll('.cal-cell.selected').forEach((el) => el.classList.remove('selected'));
@@ -1932,5 +2102,102 @@ export function renderCalendarTab(containerEl, store) {
     gridEl.appendChild(cell);
   }
 
-  containerEl.appendChild(gridEl);
+  // Horizontal touch swipe: swipe left -> next month, swipe right -> prev month (never hijacks vertical scroll)
+  let swipeStartX = 0;
+  let swipeStartY = 0;
+  let swipeStartTime = 0;
+  let swipeDx = 0;
+  let swipeTracking = false;
+  let swipeLockedHorizontal = false;
+
+  const resetSwipeOffset = () => {
+    gridEl.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)';
+    gridEl.style.transform = '';
+    window.setTimeout(() => {
+      gridEl.style.transition = '';
+    }, 190);
+  };
+
+  swipeArea.addEventListener(
+    'touchstart',
+    (ev) => {
+      if (ev.touches.length !== 1) {
+        swipeTracking = false;
+        return;
+      }
+      const t = ev.touches[0];
+      swipeStartX = t.clientX;
+      swipeStartY = t.clientY;
+      swipeStartTime = Date.now();
+      swipeDx = 0;
+      swipeTracking = true;
+      swipeLockedHorizontal = false;
+      gridEl.style.transition = 'none';
+    },
+    { passive: true },
+  );
+
+  swipeArea.addEventListener(
+    'touchmove',
+    (ev) => {
+      if (!swipeTracking || ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      const dx = t.clientX - swipeStartX;
+      const dy = t.clientY - swipeStartY;
+
+      if (!swipeLockedHorizontal) {
+        if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
+          swipeTracking = false;
+          gridEl.style.transform = '';
+          gridEl.style.transition = '';
+          return;
+        }
+        if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+          swipeLockedHorizontal = true;
+        }
+      }
+
+      if (swipeLockedHorizontal) {
+        ev.preventDefault();
+        swipeDx = dx;
+        const damped = Math.max(-72, Math.min(72, dx * 0.36));
+        gridEl.style.transform = `translate3d(${damped}px, 0, 0)`;
+      }
+    },
+    { passive: false },
+  );
+
+  const finishSwipe = () => {
+    if (!swipeTracking) return;
+    swipeTracking = false;
+    if (!swipeLockedHorizontal) {
+      gridEl.style.transition = '';
+      gridEl.style.transform = '';
+      return;
+    }
+    const elapsed = Math.max(1, Date.now() - swipeStartTime);
+    const velocity = Math.abs(swipeDx) / elapsed;
+    const shouldSwitch = Math.abs(swipeDx) >= 48 || (velocity >= 0.35 && Math.abs(swipeDx) >= 28);
+    suppressCellClickUntil = Date.now() + 350;
+
+    if (shouldSwitch) {
+      if (swipeDx < 0) {
+        goNextMonth();
+      } else {
+        goPrevMonth();
+      }
+    } else {
+      resetSwipeOffset();
+    }
+  };
+
+  swipeArea.addEventListener('touchend', finishSwipe, { passive: true });
+  swipeArea.addEventListener('touchcancel', () => {
+    swipeTracking = false;
+    swipeLockedHorizontal = false;
+    resetSwipeOffset();
+  });
+
+  swipeArea.appendChild(gridEl);
+  containerEl.appendChild(swipeArea);
 }

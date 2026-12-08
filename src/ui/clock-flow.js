@@ -1109,7 +1109,11 @@ function openClockCaptureSheet(store, config) {
               <strong style="font-size:20px;color:var(--primary);" data-testid="clock-out-preview-hours">${formatMinutesToChineseDuration(calc.totalMinutes)}</strong>
             </div>
             <div style="font-size:12.5px;color:var(--ink-muted);" data-testid="clock-out-preview-breakdown">
-              正常 ${formatMinutesToChineseDuration(calc.regularMinutes)} · 加班 ${formatMinutesToChineseDuration(calc.overtimeMinutes)} · 午休扣 ${calc.lunchDeductedMinutes} 分钟
+              正常 ${formatMinutesToChineseDuration(calc.regularMinutes)} · 加班 ${formatMinutesToChineseDuration(calc.overtimeMinutes)} · ${
+                calc.lunchDeductedMinutes > 0
+                  ? `午休扣除 ${formatMinutesToChineseDuration(calc.lunchDeductedMinutes)}`
+                  : '不扣午休'
+              }
             </div>
             ${badges.length > 0 ? `<div style="display:flex;flex-wrap:wrap;gap:6px;">${badges.join('')}</div>` : ''}
           `;

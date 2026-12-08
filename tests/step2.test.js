@@ -2003,6 +2003,14 @@ function createMockAppDb({ records = [], photos = [], photoBlobs = [] } = {}) {
           }
           const map = stores[name];
           return {
+            async get(key) {
+              return map.get(key);
+            },
+            async put(val) {
+              const k = name === 'records' ? val.workDate : val.id;
+              map.set(k, val);
+              return k;
+            },
             async getAll() {
               return Array.from(map.values());
             },
@@ -2011,6 +2019,16 @@ function createMockAppDb({ records = [], photos = [], photoBlobs = [] } = {}) {
             },
             async delete(key) {
               map.delete(key);
+            },
+            index(indexName) {
+              return {
+                async getAll(val) {
+                  if (indexName === 'by_workDate') {
+                    return Array.from(map.values()).filter((item) => item?.workDate === val);
+                  }
+                  return Array.from(map.values());
+                },
+              };
             },
           };
         },
@@ -2500,7 +2518,75 @@ describe('27. PWA install controller & Task 2 calibrated clock/watermark single 
     assert.equal(lockedSrc.onPhotoSnap('12:04').time, '12:04');
     assert.equal(lockedSrc.onSubmit(), '12:04');
   });
+
+  it('updatePhotoPurposeTransaction binds existing attachment photo to missing clock-out slot and clears missing_photo', async () => {
+    const { updatePhotoPurposeTransaction } = await import('../src/core/storage.js');
+    const workDate = '2026-11-10';
+    const mockDb = createMockAppDb({
+      records: [
+        {
+          workDate,
+          clockIn: '10:00',
+          clockOut: '19:54',
+          scheduledWorkday: true,
+          manualMissing: false,
+          noWork: false,
+          calcVersion: 1,
+          ruleSnapshot: {
+            dayMode: 'normal',
+            lunchEnabled: true,
+            lunchStart: '12:00',
+            lunchEnd: '13:00',
+            regularLimitMinutes: 480,
+            overtimeOutsideStandard: true,
+            standardWorkStart: '08:00',
+            standardWorkEnd: '17:00',
+            clampEarlyClockIn: false,
+            clockOutRounding: 'none',
+            customOvertimeWindows: [],
+          },
+          segments: [
+            {
+              id: 'seg_1',
+              clockIn: '10:00',
+              clockOut: '19:54',
+              inPhotoId: 'photo_in_1',
+              outPhotoId: null,
+              inPhotoState: 'present',
+              outPhotoState: 'missing_photo',
+            },
+          ],
+        },
+      ],
+      photos: [
+        { id: 'photo_in_1', workDate, purpose: 'clock_in', cleaned: false, missingFile: false },
+        { id: 'photo_extra_1', workDate, purpose: 'field', cleaned: false, missingFile: false },
+      ],
+    });
+
+    // 1. Change 'field' -> 'clock_out': immediately binds outPhotoId & clears missing_photo
+    const bindRes = await updatePhotoPurposeTransaction(
+      { photoId: 'photo_extra_1', purpose: 'clock_out' },
+      mockDb,
+    );
+    assert.equal(bindRes.photo.purpose, 'clock_out');
+    assert.equal(bindRes.record.segments[0].outPhotoId, 'photo_extra_1');
+    assert.equal(bindRes.record.segments[0].outPhotoState, 'present');
+    assert.equal(mockDb.stores.photos.get('photo_extra_1').purpose, 'clock_out');
+
+    // 2. Change 'clock_out' -> 'midway': unbinds slot cleanly while keeping clockOut time intact
+    const unbindRes = await updatePhotoPurposeTransaction(
+      { photoId: 'photo_extra_1', purpose: 'midway' },
+      mockDb,
+    );
+    assert.equal(unbindRes.photo.purpose, 'midway');
+    assert.equal(unbindRes.record.segments[0].outPhotoId, null);
+    assert.equal(unbindRes.record.segments[0].outPhotoState, 'missing_photo');
+    assert.equal(unbindRes.record.clockOut, '19:54');
+    assert.equal(mockDb.stores.photos.get('photo_extra_1').purpose, 'midway');
+  });
 });
+
 
 
 

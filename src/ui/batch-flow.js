@@ -657,7 +657,11 @@ export function openBatchImportFlow(store) {
             Array.isArray(group.previewSegments) && group.previewSegments.length > 1
               ? ` · 共 ${group.previewSegments.length} 段`
               : '';
-          breakdownEl.textContent = `正常 ${formatMinutesToChineseDuration(group.previewCalc.regularMinutes)} · 加班 ${formatMinutesToChineseDuration(group.previewCalc.overtimeMinutes)} · 扣午休 ${group.previewCalc.lunchDeductedMinutes} 分钟${segText}`;
+          const lunchText =
+            group.previewCalc.lunchDeductedMinutes > 0
+              ? `午休扣除 ${formatMinutesToChineseDuration(group.previewCalc.lunchDeductedMinutes)}`
+              : '不扣午休';
+          breakdownEl.textContent = `正常 ${formatMinutesToChineseDuration(group.previewCalc.regularMinutes)} · 加班 ${formatMinutesToChineseDuration(group.previewCalc.overtimeMinutes)} · ${lunchText}${segText}`;
           card.appendChild(breakdownEl);
         }
 

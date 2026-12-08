@@ -215,10 +215,7 @@ export function renderSettingsTab(containerEl, store) {
     profileCard.className = 'settings-card';
     profileCard.innerHTML = `
       <div class="settings-row">
-        <div>
-          <strong style="font-size:15px;" data-testid="settings-active-profile-name">${escapeHtml(activeProfile.name)}</strong>
-          <div class="settings-hint">每人独立保存打卡记录、照片与设置，切换后互不干扰。</div>
-        </div>
+        <strong style="font-size:15px;" data-testid="settings-active-profile-name">${escapeHtml(activeProfile.name)}</strong>
         <button type="button" class="btn btn-secondary btn-sm" data-testid="btn-settings-switch-profile">切换 / 管理</button>
       </div>
     `;
@@ -244,10 +241,9 @@ export function renderSettingsTab(containerEl, store) {
   const globalCard = document.createElement('div');
   globalCard.className = 'settings-card';
   globalCard.innerHTML = `
-    <div class="settings-hint">修改全局工时规则保存时，可选择仅影响以后新记录，或全部历史日期同步重算。</div>
     <div class="form-row">
       <label class="form-label" for="set-worker">默认打卡人</label>
-      <input id="set-worker" type="text" class="input" placeholder="如：张三（可选）" value="${escapeHtml(settings.workerName || '')}" />
+      <input id="set-worker" type="text" class="input" placeholder="选填" value="${escapeHtml(settings.workerName || '')}" />
     </div>
     <div class="form-row-inline">
       <div class="form-row">
@@ -260,36 +256,34 @@ export function renderSettingsTab(containerEl, store) {
       </div>
     </div>
     <div class="settings-row">
-      <label for="set-clamp-early-in" style="font-size:14px;font-weight:600;">早到按设置上班时间起算</label>
+      <label for="set-clamp-early-in" style="font-size:14px;font-weight:600;">早到按默认上班时间起算</label>
       <input id="set-clamp-early-in" type="checkbox" style="width:20px;height:20px;" data-testid="toggle-clamp-early-clock-in"${clampEarlyEnabled ? ' checked' : ''} />
     </div>
-    <div class="settings-hint" style="margin-top:-8px;">开启后，早于默认上班时间打卡（如设 08:00、实打 07:42）保留原始打卡时间显示，计工从默认上班时间起算。</div>
     <div class="form-row">
       <label class="form-label" for="set-clock-out-rounding">下班时间四舍五入</label>
       <select id="set-clock-out-rounding" class="select" data-testid="select-clock-out-rounding" aria-label="下班时间四舍五入">
-        <option value="none"${clockOutRoundingVal === 'none' ? ' selected' : ''}>关闭（按实际分钟精确算，默认）</option>
-        <option value="half_hour"${clockOutRoundingVal === 'half_hour' ? ' selected' : ''}>半小时四舍五入（满 15 分进半小时）</option>
-        <option value="one_hour"${clockOutRoundingVal === 'one_hour' ? ' selected' : ''}>1 小时四舍五入（满 30 分进 1 小时）</option>
+        <option value="none"${clockOutRoundingVal === 'none' ? ' selected' : ''}>关闭（按实际分钟）</option>
+        <option value="half_hour"${clockOutRoundingVal === 'half_hour' ? ' selected' : ''}>半小时（满15分进半小时）</option>
+        <option value="one_hour"${clockOutRoundingVal === 'one_hour' ? ' selected' : ''}>1小时（满30分进1小时）</option>
       </select>
     </div>
     <div class="settings-row">
-      <label for="set-ot-outside-std" style="font-size:14px;font-weight:600;">超过默认下班时间自动算加班</label>
+      <label for="set-ot-outside-std" style="font-size:14px;font-weight:600;">超过默认下班时间算加班</label>
       <input id="set-ot-outside-std" type="checkbox" style="width:20px;height:20px;" data-testid="toggle-overtime-outside-standard"${overtimeOutsideEnabled ? ' checked' : ''} />
     </div>
     <div class="form-row">
-      <label class="form-label" for="set-weekend-mode">周末上班计薪方式</label>
+      <label class="form-label" for="set-weekend-mode">周末上班计薪</label>
       <select id="set-weekend-mode" class="select" data-testid="select-weekend-work-mode" aria-label="周末上班计薪方式">
-        <option value="overtime"${weekendWorkMode === 'overtime' ? ' selected' : ''}>算加班（默认）</option>
+        <option value="overtime"${weekendWorkMode === 'overtime' ? ' selected' : ''}>算加班</option>
         <option value="normal"${weekendWorkMode === 'normal' ? ' selected' : ''}>算正常班</option>
       </select>
-      <div style="font-size:12px;color:var(--ink-muted);">保存时可选择仅影响以后新记录，或同步重算全部历史日期（不影响已单独设置的休假/补班日）。</div>
     </div>
     <div class="form-row">
       <label class="form-label" for="set-std-hours">每日标准工时（小时）</label>
       <input id="set-std-hours" type="number" class="input" min="0" max="24" step="0.5" value="${escapeHtml(String((draftRuleSnapshot.regularLimitMinutes || 480) / 60))}" />
     </div>
     <div class="form-row">
-      <label class="form-label" for="set-lunch-start">默认午休开始时间</label>
+      <label class="form-label" for="set-lunch-start">默认午休开始</label>
       <input id="set-lunch-start" type="time" class="input" value="${escapeHtml(draftLunchStart)}" />
     </div>
     <div class="form-row" data-role="global-lunch-wrap"></div>
@@ -733,9 +727,9 @@ export function renderSettingsTab(containerEl, store) {
     <div class="form-row" style="padding-top:8px;border-top:1px solid var(--border);">
       <span class="form-label">记录备份（不含照片）</span>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-        <button type="button" class="btn btn-secondary btn-sm" data-testid="btn-export-json">导出备份（JSON）</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-testid="btn-export-json">导出备份</button>
         <label class="btn btn-secondary btn-sm" style="position:relative;overflow:hidden;">
-          <span>恢复备份（覆盖当前记录）</span>
+          <span>恢复备份</span>
           <input type="file" accept=".json,application/json" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" data-testid="restore-backup-input" />
         </label>
       </div>
@@ -832,7 +826,7 @@ export function renderSettingsTab(containerEl, store) {
   // =========================================================================
   const storageSec = document.createElement('section');
   storageSec.className = 'settings-section';
-  storageSec.innerHTML = `<h2>存储空间与照片清理</h2>`;
+  storageSec.innerHTML = `<h2>存储与清理</h2>`;
 
   const safeNMonths =
     Number.isSafeInteger(settingsUiState.cleanupMonths) && settingsUiState.cleanupMonths >= 1
@@ -844,23 +838,20 @@ export function renderSettingsTab(containerEl, store) {
   storageCard.className = 'settings-card';
   storageCard.innerHTML = `
     <div class="settings-row">
-      <span style="font-size:14px;font-weight:600;" data-testid="photo-storage-stats">在册照片占用：${escapeHtml(formatMegabytes(photoStats.totalBytes))}（共 ${photoStats.photoCount} 张）</span>
+      <span style="font-size:14px;font-weight:600;" data-testid="photo-storage-stats">在册照片：${escapeHtml(formatMegabytes(photoStats.totalBytes))}（${photoStats.photoCount} 张）</span>
     </div>
     <div class="settings-hint" data-role="storage-quota-hint" hidden style="display:none;"></div>
-    <div class="settings-hint">本地保存不等于永久备份，请定期导出 JSON。</div>
     <div class="form-row" style="padding-top:6px;border-top:1px solid var(--border);">
-      <label class="form-label" for="set-cleanup-months">按月清理旧照片（保留近 N 个月）</label>
+      <label class="form-label" for="set-cleanup-months">按月清理旧照片</label>
       <div style="display:flex;align-items:center;gap:8px;">
-        <input id="set-cleanup-months" type="number" class="input" style="max-width:110px;" min="1" max="120" step="1" value="${safeNMonths}" data-testid="cleanup-months-input" />
-        <span style="font-size:14px;">个月之前</span>
-        <button type="button" class="btn btn-danger btn-sm" style="margin-left:auto;" data-testid="btn-cleanup-photos">按月清理旧照片</button>
+        <input id="set-cleanup-months" type="number" class="input" style="max-width:92px;" min="1" max="120" step="1" value="${safeNMonths}" data-testid="cleanup-months-input" />
+        <span style="font-size:14px;white-space:nowrap;">个月前</span>
+        <button type="button" class="btn btn-danger btn-sm" style="margin-left:auto;" data-testid="btn-cleanup-photos">清理旧照片</button>
       </div>
-      <div class="settings-hint" data-role="cleanup-cutoff-preview">清理 ${escapeHtml(initialCutoff)} 之前的照片，保留全部工时记录</div>
+      <div class="settings-hint" data-role="cleanup-cutoff-preview">清理 ${escapeHtml(initialCutoff)} 之前的照片，保留工时记录</div>
     </div>
     <div class="form-row" style="padding-top:8px;border-top:1px solid var(--border);">
-      <span class="form-label">页面缓存维护</span>
-      <button type="button" class="btn btn-secondary btn-block" data-testid="btn-clear-cache">清除缓存</button>
-      <div class="settings-hint">仅清页面缓存，不会删除工时记录、设置、常用地点和已保存照片。</div>
+      <button type="button" class="btn btn-secondary btn-block" data-testid="btn-clear-cache">清除页面缓存</button>
     </div>
   `;
 

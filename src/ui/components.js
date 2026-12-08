@@ -834,42 +834,18 @@ export function openPhotoViewer({
   if (width > 0 && height > 0) initialSpecParts.push(`${width}×${height}`);
   if (initialBytes > 0) initialSpecParts.push(formatBytes(initialBytes));
 
-  const topHintText = highlightNotice || guidance.highlightHint;
-
   backdrop.innerHTML = `
-    <div class="photo-lightbox-top">
-      <div class="photo-lightbox-title-wrap">
-        <strong class="photo-lightbox-title">${escapeHtml(title)}</strong>
-        ${subtitle ? `<span class="photo-lightbox-subtitle">${escapeHtml(subtitle)}</span>` : ''}
-      </div>
-      <div class="photo-lightbox-zoom-controls">
-        ${
-          hasPhotoSource
-            ? `
-              <button type="button" class="photo-lightbox-tool-btn" data-action="zoom-out" data-testid="photo-viewer-zoom-out" aria-label="缩小">－</button>
-              <button type="button" class="photo-lightbox-tool-btn photo-lightbox-zoom-label" data-action="zoom-reset" data-testid="photo-viewer-zoom-reset" aria-label="重置缩放">100%</button>
-              <button type="button" class="photo-lightbox-tool-btn" data-action="zoom-in" data-testid="photo-viewer-zoom-in" aria-label="放大">＋</button>
-            `
-            : ''
-        }
-        <button type="button" class="photo-lightbox-tool-btn" data-action="close" data-testid="photo-viewer-close-btn" aria-label="关闭">关闭</button>
-      </div>
-    </div>
     <div class="photo-lightbox-stage" data-role="photo-viewer-stage" data-testid="photo-viewer-stage">
       ${
         hasPhotoSource
-          ? '<div class="photo-placeholder photo-lightbox-placeholder">正在加载高清图片…</div>'
-          : '<div class="photo-placeholder photo-lightbox-placeholder">照片文件已清理或不可用</div>'
+          ? '<div class="photo-placeholder photo-lightbox-placeholder">正在加载…</div>'
+          : '<div class="photo-placeholder photo-lightbox-placeholder">照片不可用</div>'
       }
     </div>
     <div class="photo-lightbox-bottom">
       ${
         hasPhotoSource
           ? `
-            <div class="photo-lightbox-meta-row">
-              <span class="photo-spec-meta photo-lightbox-spec" data-role="photo-viewer-spec" data-testid="photo-viewer-spec"${initialSpecParts.length ? '' : ' hidden style="display:none;"'}>${escapeHtml(initialSpecParts.join(' · '))}</span>
-              <span class="photo-lightbox-gesture-tip">双击或双指缩放 · 拖动查看</span>
-            </div>
             <div class="photo-lightbox-actions">
               <button type="button" class="btn btn-primary btn-sm" data-action="share" data-testid="photo-viewer-share-btn">${escapeHtml(guidance.shareButtonLabel || '分享图片')}</button>
               <button type="button" class="btn btn-secondary btn-sm" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(guidance.downloadButtonLabel || '保存到相册')}</button>
@@ -878,7 +854,7 @@ export function openPhotoViewer({
           `
           : `
             <div class="photo-lightbox-actions">
-              ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除照片</button>' : ''}
+              ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除</button>' : ''}
               <button type="button" class="btn btn-secondary btn-sm" data-action="close-bottom">关闭</button>
             </div>
           `
@@ -889,10 +865,6 @@ export function openPhotoViewer({
   document.body.appendChild(backdrop);
 
   const stageEl = backdrop.querySelector('[data-role="photo-viewer-stage"]');
-  const specEl = backdrop.querySelector('[data-role="photo-viewer-spec"]');
-  const zoomResetBtn = backdrop.querySelector('[data-action="zoom-reset"]');
-  const zoomInBtn = backdrop.querySelector('[data-action="zoom-in"]');
-  const zoomOutBtn = backdrop.querySelector('[data-action="zoom-out"]');
 
   const getMaxScale = () => {
     if (!imgEl || !stageEl) return 4;
@@ -929,9 +901,6 @@ export function openPhotoViewer({
     if (stageEl) {
       stageEl.classList.toggle('photo-lightbox-zoomed', scale > 1.01);
     }
-    if (zoomResetBtn) {
-      zoomResetBtn.textContent = `${Math.round(scale * 100)}%`;
-    }
   };
 
   const setZoomTo = (nextScale, focalClientX = null, focalClientY = null) => {
@@ -966,39 +935,73 @@ export function openPhotoViewer({
     }
   };
 
-  // Touch pinch-to-zoom, drag-to-pan, and double-tap zoom
+  // Touch pinch-to-zoom, drag-to-pan, double-tap zoom, and single-tap to close
   let pinchStartDist = 0;
   let pinchStartScale = 1;
   let dragActive = false;
+  let dragMoved = false;
   let dragStartX = 0;
   let dragStartY = 0;
   let dragOriginTx = 0;
   let dragOriginTy = 0;
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let touchMoved = false;
+  let touchPinched = false;
+  let suppressClickUntil = 0;
   let lastTapAt = 0;
   let lastTapX = 0;
   let lastTapY = 0;
+  let singleTapCloseTimer = null;
+
+  const clearSingleTapTimer = () => {
+    if (singleTapCloseTimer !== null) {
+      window.clearTimeout(singleTapCloseTimer);
+      singleTapCloseTimer = null;
+    }
+  };
+
+  const scheduleSingleTapClose = () => {
+    clearSingleTapTimer();
+    singleTapCloseTimer = window.setTimeout(() => {
+      singleTapCloseTimer = null;
+      if (!closed) {
+        close();
+      }
+    }, 220);
+  };
 
   if (stageEl) {
     stageEl.addEventListener(
       'touchstart',
       (ev) => {
-        if (!imgEl) return;
         if (ev.touches.length === 2) {
+          if (!imgEl) return;
           ev.preventDefault();
+          clearSingleTapTimer();
           dragActive = false;
+          touchPinched = true;
+          touchMoved = true;
           const dx = ev.touches[0].clientX - ev.touches[1].clientX;
           const dy = ev.touches[0].clientY - ev.touches[1].clientY;
           pinchStartDist = Math.hypot(dx, dy) || 1;
           pinchStartScale = scale;
         } else if (ev.touches.length === 1) {
           const touch = ev.touches[0];
+          touchStartX = touch.clientX;
+          touchStartY = touch.clientY;
+          touchMoved = false;
+          touchPinched = false;
           const now = Date.now();
           if (
-            now - lastTapAt < 300 &&
+            imgEl &&
+            now - lastTapAt < 260 &&
             Math.hypot(touch.clientX - lastTapX, touch.clientY - lastTapY) < 36
           ) {
             ev.preventDefault();
+            clearSingleTapTimer();
             lastTapAt = 0;
+            suppressClickUntil = now + 450;
             toggleDoubleZoom(touch.clientX, touch.clientY);
             return;
           }
@@ -1006,7 +1009,7 @@ export function openPhotoViewer({
           lastTapX = touch.clientX;
           lastTapY = touch.clientY;
 
-          if (scale > 1.01) {
+          if (imgEl && scale > 1.01) {
             dragActive = true;
             dragStartX = touch.clientX;
             dragStartY = touch.clientY;
@@ -1024,17 +1027,28 @@ export function openPhotoViewer({
         if (!imgEl) return;
         if (ev.touches.length === 2 && pinchStartDist > 0) {
           ev.preventDefault();
+          touchMoved = true;
+          touchPinched = true;
           const dx = ev.touches[0].clientX - ev.touches[1].clientX;
           const dy = ev.touches[0].clientY - ev.touches[1].clientY;
           const dist = Math.hypot(dx, dy);
           const midX = (ev.touches[0].clientX + ev.touches[1].clientX) / 2;
           const midY = (ev.touches[0].clientY + ev.touches[1].clientY) / 2;
           setZoomTo(pinchStartScale * (dist / pinchStartDist), midX, midY);
-        } else if (ev.touches.length === 1 && dragActive && scale > 1.01) {
-          ev.preventDefault();
-          tx = dragOriginTx + (ev.touches[0].clientX - dragStartX);
-          ty = dragOriginTy + (ev.touches[0].clientY - dragStartY);
-          applyTransform();
+        } else if (ev.touches.length === 1) {
+          const moveDist = Math.hypot(
+            ev.touches[0].clientX - touchStartX,
+            ev.touches[0].clientY - touchStartY,
+          );
+          if (moveDist > 8) {
+            touchMoved = true;
+          }
+          if (dragActive && scale > 1.01) {
+            ev.preventDefault();
+            tx = dragOriginTx + (ev.touches[0].clientX - dragStartX);
+            ty = dragOriginTy + (ev.touches[0].clientY - dragStartY);
+            applyTransform();
+          }
         }
       },
       { passive: false },
@@ -1046,17 +1060,35 @@ export function openPhotoViewer({
       }
       if (ev.touches.length === 0) {
         dragActive = false;
+        const wasCleanTap = !touchMoved && !touchPinched && Date.now() >= suppressClickUntil;
+        if (wasCleanTap) {
+          suppressClickUntil = Date.now() + 450;
+          scheduleSingleTapClose();
+        }
       }
     });
 
-    // Desktop mouse double-click, drag-pan & wheel zoom
+    // Desktop click to close (delayed slightly to allow dblclick zoom), drag-pan & wheel zoom
+    stageEl.addEventListener('click', (ev) => {
+      if (Date.now() < suppressClickUntil) return;
+      if (dragMoved) {
+        dragMoved = false;
+        return;
+      }
+      ev.preventDefault();
+      scheduleSingleTapClose();
+    });
+
     stageEl.addEventListener('dblclick', (ev) => {
       if (!imgEl) return;
       ev.preventDefault();
+      clearSingleTapTimer();
+      suppressClickUntil = Date.now() + 300;
       toggleDoubleZoom(ev.clientX, ev.clientY);
     });
 
     stageEl.addEventListener('mousedown', (ev) => {
+      dragMoved = false;
       if (!imgEl || scale <= 1.01 || ev.button !== 0) return;
       ev.preventDefault();
       dragActive = true;
@@ -1080,8 +1112,13 @@ export function openPhotoViewer({
 
   const onWindowMouseMove = (ev) => {
     if (!dragActive || !imgEl || scale <= 1.01) return;
-    tx = dragOriginTx + (ev.clientX - dragStartX);
-    ty = dragOriginTy + (ev.clientY - dragStartY);
+    const dx = ev.clientX - dragStartX;
+    const dy = ev.clientY - dragStartY;
+    if (Math.hypot(dx, dy) > 6) {
+      dragMoved = true;
+    }
+    tx = dragOriginTx + dx;
+    ty = dragOriginTy + dy;
     applyTransform();
   };
   const onWindowMouseUp = () => {
@@ -1090,31 +1127,10 @@ export function openPhotoViewer({
   window.addEventListener('mousemove', onWindowMouseMove);
   window.addEventListener('mouseup', onWindowMouseUp);
 
-  if (zoomInBtn) {
-    zoomInBtn.addEventListener('click', () => setZoomTo(scale * 1.5));
-  }
-  if (zoomOutBtn) {
-    zoomOutBtn.addEventListener('click', () => setZoomTo(scale / 1.5));
-  }
-  if (zoomResetBtn) {
-    zoomResetBtn.addEventListener('click', () => setZoomTo(1));
-  }
-
-  const updateSpecMeta = (w, h, bytes) => {
-    if (closed || !specEl) return;
-    const parts = [];
-    if (w > 0 && h > 0) parts.push(`${w}×${h}`);
-    if (bytes > 0) parts.push(formatBytes(bytes));
-    if (parts.length > 0) {
-      specEl.textContent = parts.join(' · ');
-      setVisible(specEl, true);
-    }
-  };
-
   const renderDataUrlImage = (dataUrl) => {
     if (closed || !stageEl) return;
     if (!dataUrl) {
-      stageEl.innerHTML = '<div class="photo-placeholder photo-lightbox-placeholder">照片文件已清理或不可用</div>';
+      stageEl.innerHTML = '<div class="photo-placeholder photo-lightbox-placeholder">照片不可用</div>';
       return;
     }
     const img = document.createElement('img');
@@ -1126,8 +1142,6 @@ export function openPhotoViewer({
     img.onload = () => {
       naturalW = img.naturalWidth || width;
       naturalH = img.naturalHeight || height;
-      const sz = currentBlob?.size || byteSize || 0;
-      updateSpecMeta(naturalW, naturalH, sz);
       applyTransform();
     };
     img.src = dataUrl;
@@ -1162,7 +1176,6 @@ export function openPhotoViewer({
           .then((fetchedBlob) => {
             if (!closed && fetchedBlob) {
               cacheShareFile(fetchedBlob);
-              updateSpecMeta(naturalW, naturalH, fetchedBlob.size);
             }
           })
           .catch(() => {});
@@ -1188,6 +1201,7 @@ export function openPhotoViewer({
   const close = () => {
     if (closed) return;
     closed = true;
+    clearSingleTapTimer();
     window.removeEventListener('mousemove', onWindowMouseMove);
     window.removeEventListener('mouseup', onWindowMouseUp);
     document.removeEventListener('keydown', onKeyDown);
@@ -1212,7 +1226,6 @@ export function openPhotoViewer({
   };
   document.addEventListener('keydown', onKeyDown);
 
-  backdrop.querySelector('[data-action="close"]')?.addEventListener('click', close);
   backdrop.querySelector('[data-action="close-bottom"]')?.addEventListener('click', close);
 
   const shareBtn = backdrop.querySelector('[data-action="share"]');
