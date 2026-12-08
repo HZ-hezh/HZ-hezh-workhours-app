@@ -331,6 +331,41 @@ input[type="number"] {
   stroke-width: 2.1;
 }
 
+.tab-bar {
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+}
+
+.tab-btn {
+  position: relative;
+  z-index: 1;
+}
+
+.tab-scrub-pill {
+  position: absolute;
+  top: var(--space-1);
+  left: 0;
+  height: 52px;
+  border-radius: var(--radius-md);
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  box-shadow: var(--shadow-segment);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 0;
+  will-change: transform, opacity;
+  transition: opacity 120ms var(--ease-standard);
+}
+
+.tab-bar.tab-bar-scrubbing .tab-scrub-pill {
+  opacity: 1;
+}
+
+.tab-bar.tab-bar-scrubbing .tab-btn.active {
+  background: transparent;
+}
+
 /* Deferred PWA Update Banner */
 .pwa-banner {
   position: sticky;
@@ -2195,17 +2230,17 @@ input[type="month"].input::-webkit-date-and-time-value {
 }
 
 .cal-slide-from-right {
-  animation: cal-slide-in-right 180ms var(--ease-standard);
+  animation: cal-slide-in-right 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .cal-slide-from-left {
-  animation: cal-slide-in-left 180ms var(--ease-standard);
+  animation: cal-slide-in-left 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @keyframes cal-slide-in-right {
   from {
-    opacity: 0.72;
-    transform: translate3d(28px, 0, 0);
+    opacity: 0.35;
+    transform: translate3d(42%, 0, 0);
   }
   to {
     opacity: 1;
@@ -2215,13 +2250,36 @@ input[type="month"].input::-webkit-date-and-time-value {
 
 @keyframes cal-slide-in-left {
   from {
-    opacity: 0.72;
-    transform: translate3d(-28px, 0, 0);
+    opacity: 0.35;
+    transform: translate3d(-42%, 0, 0);
   }
   to {
     opacity: 1;
     transform: translate3d(0, 0, 0);
   }
+}
+
+.settings-save-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+}
+
+.settings-save-actions > .btn {
+  min-width: 0;
+  padding: var(--space-3) var(--space-2);
+  font-size: 14px;
+}
+
+.custom-ot-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
 }
 
 .cal-cell {

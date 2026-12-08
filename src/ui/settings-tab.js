@@ -291,7 +291,11 @@ export function renderSettingsTab(containerEl, store) {
       <span class="form-label">默认计工模式</span>
       <div class="pill-group" data-role="global-mode-pills"></div>
     </div>
-    <button type="button" class="btn btn-primary btn-block" data-testid="save-global-settings">保存全局设置</button>
+    <div class="form-row" data-role="global-custom-ot-wrap" hidden style="display:none;"></div>
+    <div class="settings-save-actions">
+      <button type="button" class="btn btn-primary" data-testid="save-global-settings">保存（以后生效）</button>
+      <button type="button" class="btn btn-secondary" data-testid="save-global-settings-sync-all">保存并全部生效</button>
+    </div>
   `;
 
   const workerInput = globalCard.querySelector('#set-worker');
@@ -305,7 +309,9 @@ export function renderSettingsTab(containerEl, store) {
   const lunchStartInput = globalCard.querySelector('#set-lunch-start');
   const globalLunchWrap = globalCard.querySelector('[data-role="global-lunch-wrap"]');
   const globalModePills = globalCard.querySelector('[data-role="global-mode-pills"]');
+  const globalCustomOtWrap = globalCard.querySelector('[data-role="global-custom-ot-wrap"]');
   const saveGlobalBtn = globalCard.querySelector('[data-testid="save-global-settings"]');
+  const saveGlobalAllBtn = globalCard.querySelector('[data-testid="save-global-settings-sync-all"]');
 
   clampEarlyCheckbox.addEventListener('change', () => {
     draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
@@ -344,12 +350,109 @@ export function renderSettingsTab(containerEl, store) {
     globalLunchWrap.appendChild(bar.el);
   };
 
+  const renderGlobalCustomOtEditor = () => {
+    globalCustomOtWrap.innerHTML = '';
+    if (draftRuleSnapshot.dayMode !== 'custom_overtime') {
+      setVisible(globalCustomOtWrap, false);
+      return;
+    }
+    setVisible(globalCustomOtWrap, true);
+
+    const hint = document.createElement('div');
+    hint.className = 'settings-hint';
+    hint.textContent = '设定固定加班时段（如 18:00–20:00），落在该时段内的出勤计加班，其余计正常工时。';
+    globalCustomOtWrap.appendChild(hint);
+
+    const head = document.createElement('div');
+    head.className = 'form-label';
+    head.innerHTML = `
+      <span>指定加班时段</span>
+      <button type="button" class="btn btn-secondary btn-sm" style="min-height:40px;padding:4px 10px;" data-action="add-global-ot-win" data-testid="btn-add-global-ot-win">+ 添加时段</button>
+    `;
+    head.querySelector('[data-action="add-global-ot-win"]').addEventListener('click', () => {
+      draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
+        customOvertimeWindows: [
+          ...(draftRuleSnapshot.customOvertimeWindows || []),
+          { start: '18:00', end: '20:00' },
+        ],
+      });
+      renderGlobalCustomOtEditor();
+    });
+    globalCustomOtWrap.appendChild(head);
+
+    const windows = Array.isArray(draftRuleSnapshot.customOvertimeWindows)
+      ? draftRuleSnapshot.customOvertimeWindows
+      : [];
+
+    windows.forEach((win, idx) => {
+      const row = document.createElement('div');
+      row.className = 'custom-ot-row';
+      row.dataset.testid = `global-ot-window-${idx}`;
+
+      const sInp = document.createElement('input');
+      sInp.type = 'time';
+      sInp.className = 'input';
+      sInp.style.minHeight = '44px';
+      sInp.value = win.start;
+      sInp.setAttribute('aria-label', '加班开始时间');
+
+      const sep = document.createElement('span');
+      sep.style.fontSize = '13px';
+      sep.style.color = 'var(--ink-muted)';
+      sep.style.flexShrink = '0';
+      sep.textContent = '至';
+
+      const eInp = document.createElement('input');
+      eInp.type = 'time';
+      eInp.className = 'input';
+      eInp.style.minHeight = '44px';
+      eInp.value = win.end;
+      eInp.setAttribute('aria-label', '加班结束时间');
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn btn-ghost btn-sm';
+      delBtn.style.minHeight = '44px';
+      delBtn.style.padding = '4px 10px';
+      delBtn.textContent = '删';
+
+      const onWinChange = () => {
+        if (parseTimeToMinutes(sInp.value) === null || parseTimeToMinutes(eInp.value) === null) {
+          return;
+        }
+        const nextWins = (draftRuleSnapshot.customOvertimeWindows || []).map((w, i) =>
+          i === idx ? { start: sInp.value, end: eInp.value } : { ...w },
+        );
+        draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
+          customOvertimeWindows: nextWins,
+        });
+      };
+
+      sInp.addEventListener('change', onWinChange);
+      eInp.addEventListener('change', onWinChange);
+      delBtn.addEventListener('click', () => {
+        const nextWins = (draftRuleSnapshot.customOvertimeWindows || []).filter((_, i) => i !== idx);
+        draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
+          customOvertimeWindows: nextWins,
+        });
+        renderGlobalCustomOtEditor();
+      });
+
+      row.appendChild(sInp);
+      row.appendChild(sep);
+      row.appendChild(eInp);
+      row.appendChild(delBtn);
+      globalCustomOtWrap.appendChild(row);
+    });
+  };
+
   const renderGlobalModePills = () => {
     globalModePills.innerHTML = '';
     for (const opt of DEFAULT_MODE_OPTIONS) {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = `pill${draftRuleSnapshot.dayMode === opt.key ? ' active' : ''}`;
+      btn.dataset.modeKey = opt.key;
       btn.textContent = opt.label;
       btn.addEventListener('click', () => {
         draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
@@ -360,6 +463,7 @@ export function renderSettingsTab(containerEl, store) {
               : draftRuleSnapshot.customOvertimeWindows,
         });
         renderGlobalModePills();
+        renderGlobalCustomOtEditor();
       });
       globalModePills.appendChild(btn);
     }
@@ -384,8 +488,9 @@ export function renderSettingsTab(containerEl, store) {
 
   renderGlobalLunchBar();
   renderGlobalModePills();
+  renderGlobalCustomOtEditor();
 
-  saveGlobalBtn.addEventListener('click', async () => {
+  const handleSaveGlobalSettings = async ({ forceSyncAll = false } = {}) => {
     if (store.getState().saving) return;
 
     const cIn = clockInInput.value;
@@ -402,6 +507,15 @@ export function renderSettingsTab(containerEl, store) {
     }
     const regularLimitMinutes = Math.round(stdHours * 60);
 
+    if (
+      draftRuleSnapshot.dayMode === 'custom_overtime' &&
+      (!Array.isArray(draftRuleSnapshot.customOvertimeWindows) ||
+        draftRuleSnapshot.customOvertimeWindows.length === 0)
+    ) {
+      showToast('请至少添加 1 个指定加班时段', 'warning');
+      return;
+    }
+
     const nextWeekendMode = weekendModeSelect.value === 'normal' ? 'normal' : 'overtime';
     const nextRule = createRuleSnapshot(draftRuleSnapshot, {
       regularLimitMinutes,
@@ -413,40 +527,24 @@ export function renderSettingsTab(containerEl, store) {
     });
 
     const latestState = store.getState();
-    const prevSettings = latestState.settings || {};
     const existingRecordsCount = Array.isArray(latestState.records) ? latestState.records.length : 0;
-    const ruleChanged = hasGlobalWorkRuleChanged(prevSettings, nextRule, {
-      defaultClockIn: cIn,
-      defaultClockOut: cOut,
-      weekendWorkMode: nextWeekendMode,
-    });
-
     let syncHistoryRecords = false;
-    if (ruleChanged && existingRecordsCount > 0) {
-      const choice = await openChoiceDialog({
-        title: '是否将新规则同步应用到已保存的历史日期？',
-        message: `当前共有 ${existingRecordsCount} 条已保存的历史日期记录。请选择新规则的应用范围：`,
-        choices: [
-          {
-            label: '仅影响以后新记录',
-            value: 'new_only',
-            primary: true,
-            dataTestId: 'rule-sync-new-only',
-          },
-          {
-            label: '全部历史日期同步重算',
-            value: 'sync_all',
-            dataTestId: 'rule-sync-all-history',
-          },
-        ],
-        cancelText: '取消',
-      });
-      if (!choice) return;
-      syncHistoryRecords = choice === 'sync_all';
+
+    if (forceSyncAll) {
+      if (existingRecordsCount > 0) {
+        const ok = await openConfirmDialog({
+          title: '保存并全部生效',
+          message: `确定将当前全局规则同步应用到全部 ${existingRecordsCount} 条历史记录并重算工时吗？（不删除任何打卡记录和照片）`,
+          confirmText: '确认全部生效',
+        });
+        if (!ok) return;
+        syncHistoryRecords = true;
+      }
     }
 
     try {
       saveGlobalBtn.disabled = true;
+      saveGlobalAllBtn.disabled = true;
       const settingsPayload = {
         workerName: workerInput.value.trim(),
         defaultClockIn: cIn,
@@ -459,15 +557,11 @@ export function renderSettingsTab(containerEl, store) {
         const res = await store.updateSettingsWithHistorySync(settingsPayload, {
           syncHistoryRecords: true,
         });
-        showToast(
-          `全局设置已保存，已同步重算 ${res.updatedHistoryCount} 条历史日期记录`,
-          'success',
-          3600,
-        );
+        showToast(`已全部生效，同步重算 ${res.updatedHistoryCount} 条历史记录`, 'success', 3600);
       } else {
         await store.updateSettings(settingsPayload);
         showToast(
-          ruleChanged ? '全局设置已保存，仅影响以后新记录' : '全局设置已保存',
+          forceSyncAll ? '全局设置已保存（暂无历史记录）' : '全局设置已保存，以后新记录生效',
           'success',
         );
       }
@@ -475,8 +569,12 @@ export function renderSettingsTab(containerEl, store) {
       showToast('保存设置失败，请稍后重试', 'error');
     } finally {
       saveGlobalBtn.disabled = false;
+      saveGlobalAllBtn.disabled = false;
     }
-  });
+  };
+
+  saveGlobalBtn.addEventListener('click', () => handleSaveGlobalSettings({ forceSyncAll: false }));
+  saveGlobalAllBtn.addEventListener('click', () => handleSaveGlobalSettings({ forceSyncAll: true }));
 
   globalSec.appendChild(globalCard);
   containerEl.appendChild(globalSec);
@@ -708,6 +806,24 @@ export function renderSettingsTab(containerEl, store) {
   exportSec.className = 'settings-section';
   exportSec.innerHTML = `<h2>数据导出与备份</h2>`;
 
+  // Collect all months that actually have saved records (+ current month) so iOS/mobile always picks accurately
+  const allRecords = Array.isArray(state.records) ? state.records : [];
+  const monthCountMap = new Map();
+  for (const rec of allRecords) {
+    if (typeof rec?.workDate === 'string' && rec.workDate.length >= 7) {
+      const ym = rec.workDate.slice(0, 7);
+      monthCountMap.set(ym, (monthCountMap.get(ym) || 0) + 1);
+    }
+  }
+  if (!monthCountMap.has(currentAppMonth)) {
+    monthCountMap.set(currentAppMonth, 0);
+  }
+  const availableMonths = Array.from(monthCountMap.keys()).sort((a, b) => (a < b ? 1 : -1));
+  if (!settingsUiState.csvMonthEdited || !monthCountMap.has(settingsUiState.csvMonth)) {
+    const latestWithRecords = availableMonths.find((m) => (monthCountMap.get(m) || 0) > 0);
+    settingsUiState.csvMonth = latestWithRecords || currentAppMonth;
+  }
+
   const exportCard = document.createElement('div');
   exportCard.className = 'settings-card';
   exportCard.innerHTML = `
@@ -718,7 +834,14 @@ export function renderSettingsTab(containerEl, store) {
           <option value="month"${settingsUiState.csvScope === 'month' ? ' selected' : ''}>按月份导出</option>
           <option value="all"${settingsUiState.csvScope === 'all' ? ' selected' : ''}>导出全部记录</option>
         </select>
-        <input type="month" class="input" data-role="csv-month" value="${escapeHtml(settingsUiState.csvMonth)}" aria-label="选择导出月份"${settingsUiState.csvScope === 'all' ? ' disabled' : ''} />
+        <select class="select" data-role="csv-month" data-testid="csv-month-select" aria-label="选择导出月份"${settingsUiState.csvScope === 'all' ? ' disabled' : ''}>
+          ${availableMonths
+            .map((ym) => {
+              const cnt = monthCountMap.get(ym) || 0;
+              return `<option value="${escapeHtml(ym)}"${settingsUiState.csvMonth === ym ? ' selected' : ''}>${escapeHtml(ym)}（${cnt}条）</option>`;
+            })
+            .join('')}
+        </select>
       </div>
       <button type="button" class="btn btn-secondary btn-block" data-testid="btn-export-csv">导出工时表格（CSV）</button>
       <div class="settings-hint">${escapeHtml(CSV_PRECISION_NOTE)}</div>
@@ -741,26 +864,38 @@ export function renderSettingsTab(containerEl, store) {
   `;
 
   const csvScopeSel = exportCard.querySelector('[data-role="csv-scope"]');
-  const csvMonthInp = exportCard.querySelector('[data-role="csv-month"]');
+  const csvMonthSel = exportCard.querySelector('[data-role="csv-month"]');
 
   csvScopeSel.addEventListener('change', () => {
     settingsUiState.csvScope = csvScopeSel.value;
-    csvMonthInp.disabled = settingsUiState.csvScope === 'all';
+    csvMonthSel.disabled = settingsUiState.csvScope === 'all';
   });
 
-  csvMonthInp.addEventListener('change', () => {
-    if (csvMonthInp.value) {
-      settingsUiState.csvMonth = csvMonthInp.value;
+  csvMonthSel.addEventListener('change', () => {
+    if (csvMonthSel.value) {
+      settingsUiState.csvMonth = csvMonthSel.value;
       settingsUiState.csvMonthEdited = true;
     }
   });
 
   exportCard.querySelector('[data-testid="btn-export-csv"]').addEventListener('click', () => {
     try {
-      const scope = settingsUiState.csvScope === 'all' ? 'all' : settingsUiState.csvMonth;
-      const { csv, filename, count } = store.exportCsv(scope);
+      const liveScope = csvScopeSel.value === 'all' ? 'all' : csvMonthSel.value || settingsUiState.csvMonth;
+      settingsUiState.csvScope = csvScopeSel.value;
+      if (liveScope !== 'all') {
+        settingsUiState.csvMonth = liveScope;
+      }
+      const { csv, filename, count } = store.exportCsv(liveScope);
+      if (count === 0) {
+        showToast(
+          liveScope === 'all' ? '暂无可导出的打卡记录' : `${liveScope} 暂无打卡记录，请切换月份`,
+          'warning',
+          3000,
+        );
+        return;
+      }
       downloadTextFile(csv, filename, 'text/csv;charset=utf-8');
-      showToast(`已导出工时表格（共 ${count} 条记录）`, 'success');
+      showToast(`已导出工时表格（共 ${count} 条记录，原记录均完整保留）`, 'success');
     } catch {
       showToast('导出表格失败，请稍后重试', 'error');
     }

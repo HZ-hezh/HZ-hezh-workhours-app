@@ -418,14 +418,195 @@ async function bootstrap() {
     }
   }
 
+  const switchToTab = (nextTab) => {
+    if (!nextTab || nextTab === activeTab) return;
+    activeTab = nextTab;
+    lastSettingsSnapshot = null;
+    renderActiveTab(true);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+
+  const tabBarEl = rootEl.querySelector('.tab-bar');
+  const scrubPill = document.createElement('div');
+  scrubPill.className = 'tab-scrub-pill';
+  scrubPill.setAttribute('aria-hidden', 'true');
+  tabBarEl?.prepend(scrubPill);
+
+  let scrubActive = false;
+  let scrubLongPressTimer = null;
+  let scrubStartX = 0;
+  let scrubStartY = 0;
+  let scrubMoved = false;
+  let suppressTabClickUntil = 0;
+
+  const getTabIndexAtClientX = (clientX) => {
+    if (!tabBarEl) return -1;
+    const rect = tabBarEl.getBoundingClientRect();
+    if (rect.width <= 0) return -1;
+    const rel = Math.max(0, Math.min(rect.width - 0.01, clientX - rect.left));
+    const idx = Math.floor((rel / rect.width) * tabBtns.length);
+    return Math.max(0, Math.min(tabBtns.length - 1, idx));
+  };
+
+  const positionScrubPill = (clientX, snapToIndex = -1) => {
+    if (!tabBarEl || !scrubPill) return;
+    const rect = tabBarEl.getBoundingClientRect();
+    const count = tabBtns.length || 3;
+    const slotW = (rect.width - 16) / count;
+    let leftPx;
+    if (snapToIndex >= 0) {
+      leftPx = 8 + snapToIndex * slotW;
+    } else {
+      const raw = clientX - rect.left - slotW / 2;
+      leftPx = Math.max(8, Math.min(rect.width - 8 - slotW, raw));
+    }
+    scrubPill.style.width = `${slotW}px`;
+    scrubPill.style.transform = `translate3d(${leftPx}px, 0, 0)`;
+  };
+
+  const beginScrub = (clientX) => {
+    if (scrubActive || !tabBarEl) return;
+    scrubActive = true;
+    tabBarEl.classList.add('tab-bar-scrubbing');
+    positionScrubPill(clientX);
+    try {
+      navigator.vibrate?.(10);
+    } catch {
+      // ignore
+    }
+  };
+
+  const moveScrub = (clientX) => {
+    if (!scrubActive) return;
+    positionScrubPill(clientX);
+    const idx = getTabIndexAtClientX(clientX);
+    const targetTab = tabBtns[idx]?.dataset.tab;
+    if (targetTab && targetTab !== activeTab) {
+      switchToTab(targetTab);
+      try {
+        navigator.vibrate?.(6);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const endScrub = (clientX) => {
+    if (scrubLongPressTimer !== null) {
+      window.clearTimeout(scrubLongPressTimer);
+      scrubLongPressTimer = null;
+    }
+    if (!scrubActive || !tabBarEl) return;
+    const idx = getTabIndexAtClientX(clientX);
+    if (idx >= 0) {
+      positionScrubPill(clientX, idx);
+      const targetTab = tabBtns[idx]?.dataset.tab;
+      if (targetTab && targetTab !== activeTab) {
+        switchToTab(targetTab);
+      }
+    }
+    scrubActive = false;
+    suppressTabClickUntil = Date.now() + 300;
+    tabBarEl.classList.remove('tab-bar-scrubbing');
+  };
+
+  if (tabBarEl) {
+    // Touch support (iOS & Android)
+    tabBarEl.addEventListener(
+      'touchstart',
+      (ev) => {
+        if (ev.touches.length !== 1) return;
+        const t = ev.touches[0];
+        scrubStartX = t.clientX;
+        scrubStartY = t.clientY;
+        scrubMoved = false;
+        if (scrubLongPressTimer !== null) window.clearTimeout(scrubLongPressTimer);
+        scrubLongPressTimer = window.setTimeout(() => {
+          scrubLongPressTimer = null;
+          beginScrub(scrubStartX);
+        }, 180);
+      },
+      { passive: true },
+    );
+
+    tabBarEl.addEventListener(
+      'touchmove',
+      (ev) => {
+        if (ev.touches.length !== 1) return;
+        const t = ev.touches[0];
+        const dx = Math.abs(t.clientX - scrubStartX);
+        const dy = Math.abs(t.clientY - scrubStartY);
+        if (!scrubActive && dx > 10 && dx > dy) {
+          if (scrubLongPressTimer !== null) {
+            window.clearTimeout(scrubLongPressTimer);
+            scrubLongPressTimer = null;
+          }
+          scrubMoved = true;
+          beginScrub(t.clientX);
+        }
+        if (scrubActive) {
+          ev.preventDefault();
+          scrubMoved = true;
+          moveScrub(t.clientX);
+        }
+      },
+      { passive: false },
+    );
+
+    tabBarEl.addEventListener('touchend', (ev) => {
+      const t = ev.changedTouches?.[0];
+      endScrub(t ? t.clientX : scrubStartX);
+    });
+    tabBarEl.addEventListener('touchcancel', () => endScrub(scrubStartX));
+
+    // Mouse / Pointer support (Desktop Chrome/Edge mobile emulation & trackpad)
+    let mouseDownOnBar = false;
+    tabBarEl.addEventListener('mousedown', (ev) => {
+      if (ev.button !== 0) return;
+      mouseDownOnBar = true;
+      scrubStartX = ev.clientX;
+      scrubStartY = ev.clientY;
+      scrubMoved = false;
+      if (scrubLongPressTimer !== null) window.clearTimeout(scrubLongPressTimer);
+      scrubLongPressTimer = window.setTimeout(() => {
+        scrubLongPressTimer = null;
+        if (mouseDownOnBar) beginScrub(scrubStartX);
+      }, 180);
+    });
+
+    window.addEventListener('mousemove', (ev) => {
+      if (!mouseDownOnBar) return;
+      const dx = Math.abs(ev.clientX - scrubStartX);
+      const dy = Math.abs(ev.clientY - scrubStartY);
+      if (!scrubActive && dx > 10 && dx > dy) {
+        if (scrubLongPressTimer !== null) {
+          window.clearTimeout(scrubLongPressTimer);
+          scrubLongPressTimer = null;
+        }
+        scrubMoved = true;
+        beginScrub(ev.clientX);
+      }
+      if (scrubActive) {
+        ev.preventDefault();
+        scrubMoved = true;
+        moveScrub(ev.clientX);
+      }
+    });
+
+    window.addEventListener('mouseup', (ev) => {
+      if (!mouseDownOnBar) return;
+      mouseDownOnBar = false;
+      endScrub(ev.clientX);
+    });
+  }
+
   for (const btn of tabBtns) {
     btn.addEventListener('click', () => {
-      const nextTab = btn.dataset.tab;
-      if (!nextTab || nextTab === activeTab) return;
-      activeTab = nextTab;
-      lastSettingsSnapshot = null;
-      renderActiveTab(true);
-      window.scrollTo({ top: 0, behavior: 'instant' });
+      if (Date.now() < suppressTabClickUntil || scrubMoved) {
+        scrubMoved = false;
+        return;
+      }
+      switchToTab(btn.dataset.tab);
     });
   }
 

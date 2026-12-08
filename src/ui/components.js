@@ -713,14 +713,22 @@ export function downloadTextFile(content, filename, mime = 'text/plain;charset=u
   const url = URL.createObjectURL(fileBlob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.setAttribute('download', filename);
+  a.rel = 'noopener';
   a.style.display = 'none';
   document.body.appendChild(a);
-  a.click();
-  a.remove();
+  try {
+    a.click();
+  } finally {
+    a.remove();
+  }
   window.setTimeout(() => {
-    URL.revokeObjectURL(url);
-  }, 1500);
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }, 60000);
 }
 
 /**

@@ -25,6 +25,33 @@ import { openBatchImportFlow } from './batch-flow.js';
 
 const BACKUP_REMINDER_DAYS = 30;
 let iosA2hsDismissed = false;
+let homeLiveTickTimerId = null;
+
+function clearHomeLiveTimer() {
+  if (homeLiveTickTimerId !== null) {
+    window.clearInterval(homeLiveTickTimerId);
+    homeLiveTickTimerId = null;
+  }
+}
+
+function pad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function formatLiveTimeWithSeconds(dateObj) {
+  return `${pad2(dateObj.getHours())}:${pad2(dateObj.getMinutes())}:${pad2(dateObj.getSeconds())}`;
+}
+
+function formatActiveDurationWithSeconds(totalMinutes, nowMs) {
+  const safeMins = Number.isFinite(totalMinutes) && totalMinutes > 0 ? Math.floor(totalMinutes) : 0;
+  const secs = new Date(nowMs).getSeconds();
+  const h = Math.floor(safeMins / 60);
+  const m = safeMins % 60;
+  if (h > 0) {
+    return `${h}小时${m}分${pad2(secs)}秒`;
+  }
+  return `${m}分${pad2(secs)}秒`;
+}
 
 function isStandalonePwaMode() {
   if (typeof window === 'undefined') return false;
@@ -155,11 +182,12 @@ function openConflictRepairSheet(store) {
  * flat 3-column metrics ledger, and compact tool row.
  */
 export function renderHomeTab(containerEl, store) {
+  clearHomeLiveTimer();
   const state = store.getState();
   const nowMs = getLiveNowMs(store, state);
   const nowDateObj = new Date(nowMs);
   const todayDate = formatLocalDate(nowDateObj);
-  const nowTimeStr = formatLocalTime(nowDateObj);
+  const nowTimeWithSecStr = formatLiveTimeWithSeconds(nowDateObj);
   const stats = state.stats || {
     today: { totalMinutes: 0 },
     week: { totalMinutes: 0 },
@@ -248,11 +276,17 @@ export function renderHomeTab(containerEl, store) {
   heroCard.className = 'home-hero';
 
   const dateCaption = `${formatShortChineseDate(todayDate)} ${formatChineseWeekday(todayDate)}`;
+  let liveTargetEl = null;
+  let liveActiveRec = null;
 
   if (activeCount === 1) {
     const activeRec = activeRecords[0];
+    liveActiveRec = activeRec;
     const preview = getActivePreviewCalc(activeRec, nowMs);
-    const previewDuration = formatMinutesToChineseDuration(preview ? preview.totalMinutes : 0);
+    const previewDuration = formatActiveDurationWithSeconds(
+      preview ? preview.totalMinutes : 0,
+      nowMs,
+    );
     const isOvernightFromYesterday = activeRec.workDate !== todayDate;
     const segs = getRecordSegments(activeRec);
     const activeSeg = getActiveSegment(activeRec);
@@ -278,6 +312,7 @@ export function renderHomeTab(containerEl, store) {
         ${activeRec.locationName ? `<span>· ${escapeHtml(activeRec.locationName)}</span>` : ''}
       </div>
     `;
+    liveTargetEl = activePanel.querySelector('[data-testid="active-preview-hours"]');
     heroCard.appendChild(activePanel);
   } else {
     let statusBadgeText = '未打卡';
@@ -315,10 +350,32 @@ export function renderHomeTab(containerEl, store) {
         <span class="home-hero-date">${escapeHtml(dateCaption)}</span>
         <span class="home-status-pill ${statusBadgeClass}">${escapeHtml(statusBadgeText)}</span>
       </div>
-      <div class="home-hero-clock">${escapeHtml(nowTimeStr)}</div>
+      <div class="home-hero-clock" data-testid="home-live-clock">${escapeHtml(nowTimeWithSecStr)}</div>
       ${metaHtml}
     `;
+    liveTargetEl = idlePanel.querySelector('[data-testid="home-live-clock"]');
     heroCard.appendChild(idlePanel);
+  }
+
+  // Lightweight 1-second live tick updating ONLY the text node (auto-stops when leaving Home tab)
+  if (liveTargetEl && typeof window !== 'undefined') {
+    homeLiveTickTimerId = window.setInterval(() => {
+      if (!document.body.contains(liveTargetEl)) {
+        clearHomeLiveTimer();
+        return;
+      }
+      const tickMs = getLiveNowMs(store, store.getState());
+      if (liveActiveRec) {
+        const nextPreview = getActivePreviewCalc(liveActiveRec, tickMs);
+        const nextText = formatActiveDurationWithSeconds(
+          nextPreview ? nextPreview.totalMinutes : 0,
+          tickMs,
+        );
+        liveTargetEl.textContent = `预计 ${nextText}`;
+      } else {
+        liveTargetEl.textContent = formatLiveTimeWithSeconds(new Date(tickMs));
+      }
+    }, 1000);
   }
 
   // Primary & Secondary Action Stack inside Hero

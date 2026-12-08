@@ -1130,6 +1130,10 @@ export function openDayDetailDrawer(store, workDate) {
     customOtWrap.innerHTML = '';
     if (draftRuleSnapshot.dayMode === 'custom_overtime') {
       setVisible(customOtWrap, true);
+      const otHint = document.createElement('div');
+      otHint.className = 'settings-hint';
+      otHint.textContent = '落在该时段内的出勤计加班，其余按正常工时算。';
+      customOtWrap.appendChild(otHint);
       const head = document.createElement('div');
       head.className = 'form-label';
       head.innerHTML = `
@@ -2102,26 +2106,47 @@ export function renderCalendarTab(containerEl, store) {
     gridEl.appendChild(cell);
   }
 
-  // Horizontal touch swipe: swipe left -> next month, swipe right -> prev month (never hijacks vertical scroll)
+  // Smooth 2-phase horizontal swipe: finger-follow glide -> slide-out -> new month slide-in
   let swipeStartX = 0;
   let swipeStartY = 0;
   let swipeStartTime = 0;
   let swipeDx = 0;
   let swipeTracking = false;
   let swipeLockedHorizontal = false;
+  let swipeAnimating = false;
 
   const resetSwipeOffset = () => {
-    gridEl.style.transition = 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)';
+    gridEl.style.transition =
+      'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease-out';
     gridEl.style.transform = '';
+    gridEl.style.opacity = '';
     window.setTimeout(() => {
       gridEl.style.transition = '';
-    }, 190);
+    }, 230);
+  };
+
+  const commitSwipeWithTransition = (dir) => {
+    if (swipeAnimating) return;
+    swipeAnimating = true;
+    const outX = dir === 'next' ? '-48%' : '48%';
+    gridEl.style.transition =
+      'transform 140ms cubic-bezier(0.4, 0, 1, 1), opacity 140ms ease-in';
+    gridEl.style.transform = `translate3d(${outX}, 0, 0)`;
+    gridEl.style.opacity = '0.2';
+    window.setTimeout(() => {
+      swipeAnimating = false;
+      if (dir === 'next') {
+        goNextMonth();
+      } else {
+        goPrevMonth();
+      }
+    }, 145);
   };
 
   swipeArea.addEventListener(
     'touchstart',
     (ev) => {
-      if (ev.touches.length !== 1) {
+      if (swipeAnimating || ev.touches.length !== 1) {
         swipeTracking = false;
         return;
       }
@@ -2140,7 +2165,7 @@ export function renderCalendarTab(containerEl, store) {
   swipeArea.addEventListener(
     'touchmove',
     (ev) => {
-      if (!swipeTracking || ev.touches.length !== 1) return;
+      if (!swipeTracking || swipeAnimating || ev.touches.length !== 1) return;
       const t = ev.touches[0];
       const dx = t.clientX - swipeStartX;
       const dy = t.clientY - swipeStartY;
@@ -2149,10 +2174,11 @@ export function renderCalendarTab(containerEl, store) {
         if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
           swipeTracking = false;
           gridEl.style.transform = '';
+          gridEl.style.opacity = '';
           gridEl.style.transition = '';
           return;
         }
-        if (Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.2) {
           swipeLockedHorizontal = true;
         }
       }
@@ -2160,8 +2186,11 @@ export function renderCalendarTab(containerEl, store) {
       if (swipeLockedHorizontal) {
         ev.preventDefault();
         swipeDx = dx;
-        const damped = Math.max(-72, Math.min(72, dx * 0.36));
-        gridEl.style.transform = `translate3d(${damped}px, 0, 0)`;
+        const maxDrag = Math.max(140, (gridEl.clientWidth || 320) * 0.52);
+        const glide = Math.max(-maxDrag, Math.min(maxDrag, dx * 0.72));
+        const fade = Math.max(0.55, 1 - Math.abs(glide) / (maxDrag * 2.2));
+        gridEl.style.transform = `translate3d(${glide}px, 0, 0)`;
+        gridEl.style.opacity = fade.toFixed(3);
       }
     },
     { passive: false },
@@ -2173,19 +2202,16 @@ export function renderCalendarTab(containerEl, store) {
     if (!swipeLockedHorizontal) {
       gridEl.style.transition = '';
       gridEl.style.transform = '';
+      gridEl.style.opacity = '';
       return;
     }
     const elapsed = Math.max(1, Date.now() - swipeStartTime);
     const velocity = Math.abs(swipeDx) / elapsed;
     const shouldSwitch = Math.abs(swipeDx) >= 48 || (velocity >= 0.35 && Math.abs(swipeDx) >= 28);
-    suppressCellClickUntil = Date.now() + 350;
+    suppressCellClickUntil = Date.now() + 360;
 
     if (shouldSwitch) {
-      if (swipeDx < 0) {
-        goNextMonth();
-      } else {
-        goPrevMonth();
-      }
+      commitSwipeWithTransition(swipeDx < 0 ? 'next' : 'prev');
     } else {
       resetSwipeOffset();
     }
