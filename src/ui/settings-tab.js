@@ -27,6 +27,7 @@ import {
   formatBytes,
   formatMegabytes,
 } from './components.js';
+import { pwaInstallController } from '../core/pwa-install.js';
 
 /**
  * Clears ONLY static Cache Storage entries and Service Worker registrations.
@@ -970,6 +971,60 @@ export function renderSettingsTab(containerEl, store) {
     <div class="privacy-box" data-testid="privacy-notice">安装后核心打卡、工时结算与照片识图不依赖网络；仅在联网解析实时定位或照片坐标的中文地址时查询公开地图地址服务，其余记录与照片均仅保存在本机，仅在用户主动导出（CSV/JSON）或调用系统分享时离开本机。</div>
   `;
   containerEl.appendChild(privacySec);
+
+  // =========================================================================
+  // 6.5 Install App Card (PWA — hidden when already standalone / installed)
+  // =========================================================================
+  const installState = pwaInstallController.getState();
+  if (!installState.isStandalone && installState.mode !== 'installed') {
+    const installSec = document.createElement('section');
+    installSec.className = 'settings-section';
+    installSec.dataset.testid = 'pwa-install-section';
+    installSec.innerHTML = `<h2>安装应用</h2>`;
+
+    const installCard = document.createElement('div');
+    installCard.className = 'settings-card pwa-install-card';
+    installCard.dataset.testid = 'pwa-install-card';
+
+    if (installState.mode === 'prompt') {
+      installCard.innerHTML = `
+        <div class="pwa-install-desc">将「打卡记工时」安装到手机桌面，全屏独立打开，离线也能正常打卡与查工时。</div>
+        <button type="button" class="pwa-install-btn" data-testid="btn-pwa-install">安装到桌面</button>
+      `;
+      const installBtn = installCard.querySelector('[data-testid="btn-pwa-install"]');
+      installBtn.addEventListener('click', async () => {
+        if (installBtn.disabled) return;
+        installBtn.disabled = true;
+        try {
+          const res = await pwaInstallController.promptInstall();
+          if (res.outcome === 'accepted') {
+            showToast('已安装', 'success', 2800);
+          } else {
+            showToast('已取消', 'info', 2400);
+          }
+        } finally {
+          installBtn.disabled = false;
+        }
+      });
+    } else if (installState.mode === 'ios_guide') {
+      installCard.innerHTML = `
+        <div class="pwa-install-desc">iPhone 安装到主屏幕步骤：</div>
+        <ol class="pwa-install-steps" data-testid="pwa-ios-guide">
+          <li>点底部分享</li>
+          <li>添加到主屏幕</li>
+          <li>点击右上角「添加」</li>
+        </ol>
+        <div class="pwa-install-note">安装完成后可像原生 App 一样从桌面直接打开，离线也能正常使用。</div>
+      `;
+    } else {
+      installCard.innerHTML = `
+        <div class="pwa-install-desc" data-testid="pwa-install-unsupported">当前浏览器不支持一键安装，请用 Chrome / Safari 打开</div>
+      `;
+    }
+
+    installSec.appendChild(installCard);
+    containerEl.appendChild(installSec);
+  }
 
   // =========================================================================
   // 7. Hidden Camera Watermark Time Switch (unlocked by 3-tap version + password 000)

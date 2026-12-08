@@ -23,6 +23,7 @@ import {
 import { renderHomeTab } from './ui/home-tab.js';
 import { renderCalendarTab } from './ui/calendar-tab.js';
 import { renderSettingsTab } from './ui/settings-tab.js';
+import { pwaInstallController } from './core/pwa-install.js';
 
 const TABS = Object.freeze([
   {
@@ -430,6 +431,16 @@ async function bootstrap() {
 
   store.subscribe(() => {
     renderActiveTab(false);
+  });
+
+  // Listen to beforeinstallprompt (store without auto-prompting) & appinstalled
+  pwaInstallController.initListeners();
+  window.__pwaInstallController = pwaInstallController;
+  pwaInstallController.subscribe(() => {
+    if (activeTab === 'settings') {
+      lastSettingsSnapshot = null;
+      renderActiveTab(true);
+    }
   });
 
   // Multi-person profile boot & zero-loss legacy migration

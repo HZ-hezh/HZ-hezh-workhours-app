@@ -2366,5 +2366,141 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
   });
 });
 
+describe('27. PWA install controller & Task 2 calibrated clock/watermark single time source regression', () => {
+  it('Task 1: defers beforeinstallprompt without auto-prompting, handles accepted/dismissed/appinstalled, standalone hide, iOS guide & unsupported fallback', async () => {
+    const { createPwaInstallController } = await import('../src/core/pwa-install.js');
+
+    // 1. Standalone (display-mode: standalone) -> hidden ('installed')
+    const standaloneCtrl = createPwaInstallController({
+      win: { matchMedia: (q) => ({ matches: q === '(display-mode: standalone)' }) },
+      nav: { userAgent: 'Chrome/124.0', standalone: false },
+    });
+    assert.equal(standaloneCtrl.getState().isStandalone, true);
+    assert.equal(standaloneCtrl.getState().mode, 'installed');
+
+    // 2. iOS standalone -> hidden ('installed')
+    const iosStandaloneCtrl = createPwaInstallController({
+      win: { matchMedia: () => ({ matches: false }) },
+      nav: { userAgent: 'iPhone OS 17_4 Safari/604.1', standalone: true },
+    });
+    assert.equal(iosStandaloneCtrl.getState().isStandalone, true);
+    assert.equal(iosStandaloneCtrl.getState().mode, 'installed');
+
+    // 3. iOS Safari (not standalone) -> 'ios_guide' (no fake prompt button)
+    const iosCtrl = createPwaInstallController({
+      win: { matchMedia: () => ({ matches: false }) },
+      nav: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) Safari/604.1', standalone: false },
+    });
+    assert.equal(iosCtrl.getState().mode, 'ios_guide');
+    assert.equal(iosCtrl.getState().canPromptInstall, false);
+
+    // 4. Android / Chrome: beforeinstallprompt stored (preventDefault called, NOT auto-prompted) -> promptInstall accepted/dismissed + appinstalled hides
+    const handlers = new Map();
+    const fakeWin = {
+      matchMedia: () => ({ matches: false }),
+      addEventListener: (type, fn) => handlers.set(type, fn),
+      removeEventListener: (type) => handlers.delete(type),
+    };
+    const androidCtrl = createPwaInstallController({
+      win: fakeWin,
+      nav: { userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/124.0 Mobile Safari/537.36' },
+    });
+    androidCtrl.initListeners();
+    assert.equal(androidCtrl.getState().mode, 'unsupported');
+
+    let prevented = false;
+    let promptCalls = 0;
+    const fakeEventDismiss = {
+      preventDefault: () => {
+        prevented = true;
+      },
+      prompt: async () => {
+        promptCalls += 1;
+      },
+      userChoice: Promise.resolve({ outcome: 'dismissed' }),
+    };
+    handlers.get('beforeinstallprompt')(fakeEventDismiss);
+    assert.equal(prevented, true);
+    assert.equal(promptCalls, 0, 'Must NOT auto-prompt before user clicks button');
+    assert.equal(androidCtrl.getState().mode, 'prompt');
+
+    const dismissRes = await androidCtrl.promptInstall();
+    assert.equal(promptCalls, 1);
+    assert.equal(dismissRes.outcome, 'dismissed');
+    assert.equal(dismissRes.message, '已取消');
+
+    // Accept flow
+    const fakeEventAccept = {
+      preventDefault: () => {},
+      prompt: async () => {
+        promptCalls += 1;
+      },
+      userChoice: Promise.resolve({ outcome: 'accepted' }),
+    };
+    handlers.get('beforeinstallprompt')(fakeEventAccept);
+    const acceptRes = await androidCtrl.promptInstall();
+    assert.equal(promptCalls, 2);
+    assert.equal(acceptRes.outcome, 'accepted');
+    assert.equal(acceptRes.message, '已安装');
+    assert.equal(androidCtrl.getState().mode, 'installed');
+
+    // appinstalled event hides entry even if not triggered via button
+    const appInstCtrl = createPwaInstallController({
+      win: fakeWin,
+      nav: { userAgent: 'Mozilla/5.0 (Linux; Android 14) Chrome/124.0' },
+    });
+    appInstCtrl.initListeners();
+    handlers.get('appinstalled')();
+    assert.equal(appInstCtrl.getState().mode, 'installed');
+    appInstCtrl.destroy();
+  });
+
+  it('Task 2 regression: calibrated camera time stays synced with form, watermark, and submitted record; never overwritten on snap/tick; reset restores all together', async () => {
+    const { createClockTimeSource } = await import('../src/core/clock-time.js');
+
+    const src = createClockTimeSource({ initialTime: '12:00', allowClockTimeEdit: true });
+    assert.equal(src.getTime(), '12:00');
+    assert.equal(src.isUserEdited(), false);
+
+    // 1. User changes camera calibrate time from 12:00 -> 11:30
+    const editRes = src.setCalibratedTime('11:30');
+    assert.equal(editRes.changed, true);
+    assert.equal(src.getTime(), '11:30');
+    assert.equal(src.isUserEdited(), true);
+
+    // 2. Live 1-second ticks must NOT overwrite calibrated 11:30 back to system time
+    assert.equal(src.onTick('12:01').changed, false);
+    assert.equal(src.getTime(), '11:30');
+
+    // 3. Snapping photo must NOT overwrite calibrated 11:30 back to system time
+    const snapRes = src.onPhotoSnap('12:02');
+    assert.equal(snapRes.changed, false);
+    assert.equal(src.getTime(), '11:30');
+    assert.equal(src.isLockedByPhoto(), true);
+
+    // 4. Subsequent ticks after snap & submit time strictly remain 11:30
+    assert.equal(src.onTick('12:03').changed, false);
+    assert.equal(src.onSubmit(), '11:30');
+
+    // 5. Clicking「同步实时时间」restores all places together back to live time and resumes ticking
+    const resetRes = src.resetToLiveTime('12:05');
+    assert.equal(resetRes.time, '12:05');
+    assert.equal(src.getTime(), '12:05');
+    assert.equal(src.isUserEdited(), false);
+    assert.equal(src.isLockedByPhoto(), false);
+    assert.equal(src.onSubmit(), '12:05');
+
+    assert.equal(src.onTick('12:06').changed, true);
+    assert.equal(src.getTime(), '12:06');
+
+    // 6. When allowClockTimeEdit === false, calibration is blocked and live time governs
+    const lockedSrc = createClockTimeSource({ initialTime: '12:00', allowClockTimeEdit: false });
+    assert.equal(lockedSrc.setCalibratedTime('11:30').changed, false);
+    assert.equal(lockedSrc.getTime(), '12:00');
+    assert.equal(lockedSrc.onPhotoSnap('12:04').time, '12:04');
+    assert.equal(lockedSrc.onSubmit(), '12:04');
+  });
+});
+
 
 
