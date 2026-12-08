@@ -423,7 +423,14 @@ function openClockCaptureSheet(store, config) {
         <div class="camera-wm-content">
           <div class="camera-wm-top">
             <span class="camera-wm-badge" data-role="live-wm-badge"></span>
-            <span class="camera-wm-time" data-role="live-wm-time" data-testid="live-wm-time"></span>
+            ${
+              allowClockTimeEdit
+                ? `<label class="camera-wm-time-editable" data-testid="camera-wm-time-trigger" title="点击修改水印时间">
+                    <span class="camera-wm-time" data-role="live-wm-time" data-testid="live-wm-time"></span>
+                    <input type="time" class="camera-wm-time-input" data-role="camera-calibrate-time" data-testid="camera-watermark-time-input" value="${escapeHtml(nowTimeStr)}" aria-label="点击水印修改时间" />
+                  </label>`
+                : '<span class="camera-wm-time" data-role="live-wm-time" data-testid="live-wm-time"></span>'
+            }
           </div>
           <div class="camera-wm-line" data-role="live-wm-date"></div>
           <div class="camera-wm-line" data-role="live-wm-worker" hidden style="display:none;"></div>
@@ -432,14 +439,6 @@ function openClockCaptureSheet(store, config) {
       </div>
     </div>
     <div class="camera-fs-bottom">
-      ${
-        allowClockTimeEdit
-          ? `<div class="camera-fs-calibrate" data-role="camera-calibrate-bar" data-testid="camera-calibrate-bar">
-              <span style="font-size:12.5px;color:#fff;white-space:nowrap;">水印时间</span>
-              <input type="time" class="input" style="min-height:44px;flex:1;color:#111827;" data-role="camera-calibrate-time" data-testid="camera-watermark-time-input" value="${escapeHtml(nowTimeStr)}" aria-label="实时相机水印时间" />
-            </div>`
-          : ''
-      }
       <div class="camera-fs-controls">
         <button type="button" class="camera-fs-btn" data-role="refresh-live-loc">刷新定位</button>
         <button type="button" class="camera-fs-shutter" data-role="snap-photo" data-testid="btn-snap-photo">拍照</button>
@@ -839,7 +838,7 @@ function openClockCaptureSheet(store, config) {
       }
       if (timeLockHintEl) {
         timeLockHintEl.textContent = allowClockTimeEdit
-          ? '可在实时相机底部修改「水印时间」（仅影响本次拍照水印，不改变工时记录）'
+          ? '可在实时相机中直接点击水印上的时间修改（仅影响本次拍照水印，不改变工时记录）'
           : '实时相机水印严格锁定系统实时时间';
         setVisible(timeLockHintEl, true);
       }
@@ -852,7 +851,7 @@ function openClockCaptureSheet(store, config) {
     setVisible(reopenCameraBtn, false);
     if (timeLockHintEl) {
       timeLockHintEl.textContent = allowClockTimeEdit
-        ? '打卡工时按真实时间记录；可在「实时相机」中单独调整本次拍照水印时间'
+        ? '打卡工时按真实时间记录；可在「实时相机」中直接点击水印时间修改'
         : '当前锁定系统实时时间';
       setVisible(timeLockHintEl, true);
     }

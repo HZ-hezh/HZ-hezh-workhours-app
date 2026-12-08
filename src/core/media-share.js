@@ -679,8 +679,9 @@ export async function sendPhotoToFriend({
     }
   }
 
-  // Layer 2: Web Share API directly on user click (strictly { files: [jpgFile] } ONLY)
+  // Layer 2: Web Share API directly on user click (strictly { files: [jpgFile] } ONLY; skip in WeChat where Web Share is blocked)
   if (
+    !isWeChatBrowser() &&
     jpgFile &&
     typeof navigator !== 'undefined' &&
     typeof navigator.share === 'function' &&
@@ -720,7 +721,7 @@ export async function sendPhotoToFriend({
       method: 'clipboard',
       reason: 'copied',
       showLightbox: false,
-      message: '已复制图片，去微信粘贴即可直接发图',
+      message: '已复制图片，切回微信粘贴即可直接发图',
     };
   }
 
@@ -731,26 +732,25 @@ export async function sendPhotoToFriend({
     method: 'unsupported',
     reason: 'unsupported',
     showLightbox: false,
-    message: '当前浏览器不支持网页直接分享，请打包 App 或使用系统浏览器打开后分享',
+    message: '当前浏览器不支持网页直接分享，打包成 App 后可一键直发微信',
   };
 }
 
 /**
- * Unified device album save helper (restored iOS Photos support + Capacitor iOS/Android native support):
- * 1. Capacitor native album saver (`registerNativePhotoSaver` or `Capacitor.Plugins.Media.savePhoto`)
- * 2. iOS Safari / PWA: invokes native share sheet (`navigator.share({ files: [jpgFile] })`) so user taps「存储图像」directly into iPhone Photos
- * 3. Android / Desktop Web: triggers `<a download>` file save
+ * Unified device album save helper (distinct from Share button — NEVER opens the Share sheet):
+ * 1. Capacitor native iOS / Android App: writes directly into system Photos / Gallery (`registerNativePhotoSaver` or `Media.savePhoto` + `Filesystem`)
+ * 2. Web / PWA: triggers direct local file download (`<a download>`) without duplicating the Share button's sheet
  */
 export async function savePhotoToDevice(
   blob,
-  { filename, fileName, preparedFile = null, workDate, purpose } = {},
+  { filename, fileName, workDate, purpose } = {},
 ) {
   const targetName = ensureJpegFilename(filename || fileName || 'work_photo.jpg');
   if (!blob || typeof blob.size !== 'number' || blob.size <= 0) {
     return { ok: false, cancelled: false, method: 'none', reason: 'empty', message: '没有可保存的照片' };
   }
 
-  // Layer 1: Native Capacitor iOS / Android album saver
+  // Layer 1: Native Capacitor iOS / Android album saver (writes straight to phone Photos / Gallery)
   if (hasNativePhotoSaver() || globalThis?.Capacitor?.isNativePlatform?.()) {
     try {
       const nativeRes = await savePhotoToNativeAlbum({
@@ -769,58 +769,18 @@ export async function savePhotoToDevice(
         };
       }
     } catch {
-      // Fall through to platform web saver
+      // Fall through to local file download
     }
   }
 
-  // Layer 2: iOS Safari / PWA — directly open iOS native sheet so user taps「存储图像」into Photos app
-  if (
-    isIosDevice() &&
-    typeof navigator !== 'undefined' &&
-    typeof navigator.share === 'function'
-  ) {
-    const jpgFile =
-      preparedFile instanceof File &&
-      preparedFile.type === 'image/jpeg' &&
-      /^[a-zA-Z0-9_-]+\.jpg$/.test(preparedFile.name)
-        ? preparedFile
-        : createJpegShareFileSync(blob, targetName);
-    const canShareFiles =
-      jpgFile &&
-      (typeof navigator.canShare !== 'function' || navigator.canShare({ files: [jpgFile] }));
-    if (canShareFiles) {
-      try {
-        await navigator.share({ files: [jpgFile] });
-        return {
-          ok: true,
-          cancelled: false,
-          method: 'share',
-          reason: 'shared',
-          message: '已打开保存面板，点「存储图像」即可存入手机相册',
-        };
-      } catch (err) {
-        if (err?.name === 'AbortError') {
-          return {
-            ok: false,
-            cancelled: true,
-            method: 'share',
-            reason: 'cancelled',
-            message: '',
-          };
-        }
-        // Non-cancel error falls through to browser download
-      }
-    }
-  }
-
-  // Layer 3: Browser file download fallback (Android / Desktop Web)
+  // Layer 2: Direct local file download (distinct from Share button — never opens system share sheet)
   const dl = downloadPhotoBlob({ blob, filename: targetName });
   return {
     ok: Boolean(dl.ok),
     cancelled: false,
     method: dl.ok ? 'download' : 'none',
     reason: dl.ok ? 'downloaded' : 'error',
-    message: dl.message,
+    message: dl.ok ? '已下载到本地文件' : dl.message,
   };
 }
 
@@ -828,9 +788,7 @@ export function describeSaveResult(result) {
   if (!result) return '';
   if (result.message) return result.message;
   if (result.ok) {
-    if (result.method === 'native') return '已保存到手机相册';
-    if (result.method === 'share') return '已打开保存面板，点「存储图像」即可存入手机相册';
-    return getPhotoDownloadHint();
+    return result.method === 'native' ? '已保存到手机相册' : '已下载到本地文件';
   }
   if (result.cancelled) return '';
   return '保存未成功，请重试';

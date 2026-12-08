@@ -108,6 +108,22 @@ export function formatMegabytes(bytes) {
 }
 
 let toastContainerEl = null;
+let activeToastEl = null;
+let toastHoldTimerId = null;
+let toastRemoveTimerId = null;
+
+const TOAST_FADE_MS = 1100;
+
+function clearToastTimers() {
+  if (toastHoldTimerId !== null) {
+    window.clearTimeout(toastHoldTimerId);
+    toastHoldTimerId = null;
+  }
+  if (toastRemoveTimerId !== null) {
+    window.clearTimeout(toastRemoveTimerId);
+    toastRemoveTimerId = null;
+  }
+}
 
 function ensureToastContainer() {
   if (toastContainerEl && document.body.contains(toastContainerEl)) {
@@ -124,28 +140,56 @@ function ensureToastContainer() {
 }
 
 /**
- * Displays a transient toast notification at the top/bottom overlay.
+ * Displays a single non-stacking toast notification that gently fades out over time.
+ * Re-triggering `showToast` or tapping the toast immediately re-shows it at full opacity
+ * and restarts the slow fade-out timer (never floods the screen on repeated clicks).
  */
-export function showToast(msg, type = 'info', durationMs = 2800) {
+export function showToast(msg, type = 'info', durationMs = 2400) {
   const container = ensureToastContainer();
-  const toast = document.createElement('div');
-  toast.className = `toast toast-${type}`;
-  toast.textContent = String(msg ?? '');
-  container.appendChild(toast);
+  const safeHoldMs = Math.max(900, Number.isFinite(durationMs) ? durationMs : 2400);
 
-  const timer = window.setTimeout(() => {
-    toast.classList.add('toast-leaving');
-    window.setTimeout(() => {
-      toast.remove();
-    }, 220);
-  }, durationMs);
+  clearToastTimers();
 
-  toast.addEventListener('click', () => {
-    window.clearTimeout(timer);
-    toast.remove();
-  });
+  const scheduleSlowFade = (el) => {
+    clearToastTimers();
+    toastHoldTimerId = window.setTimeout(() => {
+      if (activeToastEl !== el) return;
+      el.classList.add('toast-leaving');
+      toastRemoveTimerId = window.setTimeout(() => {
+        if (activeToastEl === el) {
+          el.remove();
+          activeToastEl = null;
+        }
+        toastRemoveTimerId = null;
+      }, TOAST_FADE_MS);
+      toastHoldTimerId = null;
+    }, safeHoldMs);
+  };
 
-  return toast;
+  if (!activeToastEl || !container.contains(activeToastEl)) {
+    container.innerHTML = '';
+    activeToastEl = document.createElement('div');
+    activeToastEl.dataset.testid = 'app-toast';
+    activeToastEl.addEventListener('click', () => {
+      if (!activeToastEl) return;
+      // Clicking the fading toast brings it back to full opacity and restarts the slow fade
+      activeToastEl.classList.remove('toast-leaving');
+      activeToastEl.classList.remove('toast-replay');
+      void activeToastEl.offsetWidth;
+      activeToastEl.classList.add('toast-replay');
+      scheduleSlowFade(activeToastEl);
+    });
+    container.appendChild(activeToastEl);
+  }
+
+  activeToastEl.className = `toast toast-${type}`;
+  activeToastEl.textContent = String(msg ?? '');
+  // Force clean replay of entrance/full opacity when re-triggered
+  void activeToastEl.offsetWidth;
+  activeToastEl.classList.add('toast-replay');
+
+  scheduleSlowFade(activeToastEl);
+  return activeToastEl;
 }
 
 /**

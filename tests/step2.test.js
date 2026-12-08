@@ -2234,11 +2234,10 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
       assert.equal(r2.method, 'share');
       assert.equal(r2.showLightbox, false);
 
-      // Restored iOS Save-to-Album invokes navigator.share so user can tap「存储图像」into iPhone Photos
-      const iosSaveRes = await savePhotoToDevice(blob, { filename: 'work_20261208_0800.jpg' });
-      assert.equal(iosSaveRes.ok, true);
-      assert.equal(iosSaveRes.method, 'share');
-      assert.equal(shareCalls, 3);
+      // Save-to-Album on Web NEVER duplicates navigator.share (distinct from Share button)
+      const webSaveRes = await savePhotoToDevice(blob, { filename: 'work_20261208_0800.jpg' });
+      assert.equal(shareCalls, 2, 'savePhotoToDevice on Web must NOT call navigator.share');
+      assert.notEqual(webSaveRes.method, 'share');
 
       // Capacitor iOS/Android native Media.savePhoto writes directly to system Photos/Gallery
       let savedNativePath = '';
