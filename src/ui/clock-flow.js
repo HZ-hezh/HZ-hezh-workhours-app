@@ -158,28 +158,12 @@ export function openPostCaptureShareSheet({
     <div class="photo-spec-meta" data-role="post-capture-spec" data-testid="post-capture-photo-spec"${initialSpecParts.length ? '' : ' hidden style="display:none;"'}>${escapeHtml(initialSpecParts.join(' · '))}</div>
   `;
 
-  const hintHtml = `
-    <div class="share-sheet-note photo-share-highlight" data-testid="post-capture-share-hint">
-      ${escapeHtml(
-        nativeSaverAvailable
-          ? '可反复点「发送给朋友 / 分享图片」或保存到系统相册，也可长按上方图片保存。'
-          : guidance.highlightHint,
-      )}
-    </div>
-    ${
-      !nativeSaverAvailable && guidance.warningHint
-        ? `<div class="photo-share-warning" data-testid="post-capture-share-warning">${escapeHtml(guidance.warningHint)}</div>`
-        : ''
-    }
-  `;
-
   bodyEl.innerHTML = guidance.imageFirst
-    ? `${imageStageHtml}${hintHtml}${summaryCardHtml}`
-    : `${summaryCardHtml}${imageStageHtml}${hintHtml}`;
+    ? `${imageStageHtml}${summaryCardHtml}`
+    : `${summaryCardHtml}${imageStageHtml}`;
 
   const imgStage = bodyEl.querySelector('[data-role="post-capture-img-stage"]');
   const specEl = bodyEl.querySelector('[data-role="post-capture-spec"]');
-  const hintEl = bodyEl.querySelector('[data-testid="post-capture-share-hint"]');
 
   const updateSpec = (w, h, sz) => {
     if (closed || !specEl) return;
@@ -192,7 +176,7 @@ export function openPostCaptureShareSheet({
     }
   };
 
-  const openFullHdLightbox = (noticeText = '') => {
+  const openFullHdLightbox = () => {
     openPhotoViewer({
       blob,
       width,
@@ -201,7 +185,6 @@ export function openPostCaptureShareSheet({
       filename,
       title: `${workDate || ''} ${timeStr || ''}`.trim() || '打卡水印成图',
       subtitle: locationName || '',
-      highlightNotice: noticeText,
     });
   };
 
@@ -217,7 +200,7 @@ export function openPostCaptureShareSheet({
         img.onload = () => {
           updateSpec(img.naturalWidth || width, img.naturalHeight || height, blob.size || byteSize);
         };
-        img.addEventListener('click', () => openFullHdLightbox(''));
+        img.addEventListener('click', () => openFullHdLightbox());
         img.src = dataUrl;
         imgStage.innerHTML = '';
         imgStage.appendChild(img);
@@ -237,12 +220,12 @@ export function openPostCaptureShareSheet({
   footerEl.style.gap = '8px';
   footerEl.style.width = '100%';
 
-  // Repeatable primary CTA: 发送给朋友 / 分享图片 (identical standard effect on every click)
+  // Direct Share CTA (executes share directly; NEVER pops open lightbox or nags to long-press)
   const shareBtn = document.createElement('button');
   shareBtn.type = 'button';
   shareBtn.className = 'btn btn-primary btn-block';
   shareBtn.dataset.testid = 'btn-share-watermark';
-  shareBtn.textContent = guidance.shareButtonLabel || '发送给朋友 / 分享图片';
+  shareBtn.textContent = guidance.shareButtonLabel || '分享图片';
   shareBtn.addEventListener('click', async () => {
     if (sending || closed) return;
     sending = true;
@@ -253,16 +236,10 @@ export function openPostCaptureShareSheet({
         filename,
       });
       if (closed) return;
-      if (res.showLightbox) {
-        if (hintEl && res.message) {
-          hintEl.textContent = res.message;
-        }
-        openFullHdLightbox(res.message || '');
-      }
       if (res.ok) {
-        showToast(res.message, 'success', 3600);
-      } else if (!res.cancelled) {
-        showToast(res.message, 'info', 4200);
+        if (res.message) showToast(res.message, 'success', 3200);
+      } else if (!res.cancelled && res.message) {
+        showToast(res.message, 'info', 3600);
       }
     } finally {
       sending = false;
@@ -270,34 +247,30 @@ export function openPostCaptureShareSheet({
   });
   footerEl.appendChild(shareBtn);
 
-  // Repeatable secondary save CTA (native album saver priority -> browser download fallback)
-  if (nativeSaverAvailable || guidance.showDownloadButton) {
-    const saveBtn = document.createElement('button');
-    saveBtn.type = 'button';
-    const variant = nativeSaverAvailable
-      ? 'btn-secondary'
-      : guidance.downloadButtonVariant === 'ghost'
-        ? 'btn-ghost'
-        : 'btn-secondary';
-    saveBtn.className = `btn ${variant} btn-block`;
-    saveBtn.dataset.testid = nativeSaverAvailable ? 'btn-save-native-album' : 'btn-download-watermark';
-    saveBtn.textContent = nativeSaverAvailable
-      ? '保存到系统相册'
-      : guidance.downloadButtonLabel || '保存图片';
-    saveBtn.addEventListener('click', async () => {
-      if (saving || closed) return;
-      saving = true;
-      try {
-        const res = await savePhotoToDevice(blob, { filename, workDate, purpose });
-        if (!closed) {
-          showToast(res.message, res.ok ? 'success' : 'error', 4200);
-        }
-      } finally {
-        saving = false;
+  // Direct Save-to-Album CTA (Capacitor native album -> iOS native share 存储图像 -> browser download)
+  const saveBtn = document.createElement('button');
+  saveBtn.type = 'button';
+  saveBtn.className = 'btn btn-secondary btn-block';
+  saveBtn.dataset.testid = nativeSaverAvailable ? 'btn-save-native-album' : 'btn-download-watermark';
+  saveBtn.textContent = guidance.downloadButtonLabel || '保存到相册';
+  saveBtn.addEventListener('click', async () => {
+    if (saving || closed) return;
+    saving = true;
+    try {
+      const res = await savePhotoToDevice(blob, {
+        filename,
+        preparedFile: preparedJpegFile,
+        workDate,
+        purpose,
+      });
+      if (!closed && !res.cancelled && res.message) {
+        showToast(res.message, res.ok ? 'success' : 'error', 3600);
       }
-    });
-    footerEl.appendChild(saveBtn);
-  }
+    } finally {
+      saving = false;
+    }
+  });
+  footerEl.appendChild(saveBtn);
 
   const doneBtn = document.createElement('button');
   doneBtn.type = 'button';
@@ -1548,8 +1521,8 @@ function openClockCaptureSheet(store, config) {
       stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: facingMode },
-          width: { ideal: 1920, min: 1280 },
-          height: { ideal: 1080, min: 720 },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
         },
         audio: false,
       });

@@ -826,10 +826,9 @@ export function openPhotoViewer({
               <span class="photo-spec-meta photo-lightbox-spec" data-role="photo-viewer-spec" data-testid="photo-viewer-spec"${initialSpecParts.length ? '' : ' hidden style="display:none;"'}>${escapeHtml(initialSpecParts.join(' · '))}</span>
               <span class="photo-lightbox-gesture-tip">双击或双指缩放 · 拖动查看</span>
             </div>
-            <div class="photo-lightbox-hint" data-testid="photo-viewer-longpress-hint">${escapeHtml(topHintText)}</div>
             <div class="photo-lightbox-actions">
-              <button type="button" class="btn btn-primary btn-sm" data-action="share" data-testid="photo-viewer-share-btn">${escapeHtml(guidance.shareButtonLabel || '发送给朋友 / 分享图片')}</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(nativeSaverAvailable ? '保存到系统相册' : (guidance.downloadButtonLabel || '保存图片'))}</button>
+              <button type="button" class="btn btn-primary btn-sm" data-action="share" data-testid="photo-viewer-share-btn">${escapeHtml(guidance.shareButtonLabel || '分享图片')}</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(guidance.downloadButtonLabel || '保存到相册')}</button>
               ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除</button>' : ''}
             </div>
           `
@@ -847,7 +846,6 @@ export function openPhotoViewer({
 
   const stageEl = backdrop.querySelector('[data-role="photo-viewer-stage"]');
   const specEl = backdrop.querySelector('[data-role="photo-viewer-spec"]');
-  const hintEl = backdrop.querySelector('[data-testid="photo-viewer-longpress-hint"]');
   const zoomResetBtn = backdrop.querySelector('[data-action="zoom-reset"]');
   const zoomInBtn = backdrop.querySelector('[data-action="zoom-in"]');
   const zoomOutBtn = backdrop.querySelector('[data-action="zoom-out"]');
@@ -1185,19 +1183,10 @@ export function openPhotoViewer({
           filename: shareFilename,
         });
         if (closed) return;
-        if (res.showLightbox && stageEl) {
-          setZoomTo(1);
-          stageEl.classList.remove('photo-viewer-stage-highlight');
-          void stageEl.offsetWidth;
-          stageEl.classList.add('photo-viewer-stage-highlight');
-          if (hintEl && res.message) {
-            hintEl.textContent = res.message;
-          }
-        }
         if (res.ok) {
-          showToast(res.message, 'success', 3600);
-        } else if (!res.cancelled) {
-          showToast(res.message, 'info', 4200);
+          if (res.message) showToast(res.message, 'success', 3200);
+        } else if (!res.cancelled && res.message) {
+          showToast(res.message, 'info', 3600);
         }
       } finally {
         sending = false;
@@ -1211,9 +1200,12 @@ export function openPhotoViewer({
       if (saving || closed) return;
       saving = true;
       try {
-        const res = await savePhotoToDevice(currentBlob, { filename: shareFilename });
-        if (!closed) {
-          showToast(res.message, res.ok ? 'success' : 'error', 4200);
+        const res = await savePhotoToDevice(currentBlob, {
+          filename: shareFilename,
+          preparedFile: preparedJpegFile,
+        });
+        if (!closed && !res.cancelled && res.message) {
+          showToast(res.message, res.ok ? 'success' : 'error', 3600);
         }
       } finally {
         saving = false;

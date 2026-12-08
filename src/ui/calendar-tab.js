@@ -1356,14 +1356,22 @@ export function openDayDetailDrawer(store, workDate) {
     let stream = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: requestedFacingMode } },
+        video: {
+          facingMode: { ideal: requestedFacingMode },
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
         audio: false,
       });
     } catch (err) {
-      if (requestedFacingMode !== 'environment') {
+      if (
+        err?.name === 'OverconstrainedError' ||
+        err?.name === 'ConstraintNotSatisfiedError' ||
+        requestedFacingMode !== 'environment'
+      ) {
         try {
           stream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: requestedFacingMode },
+            video: { facingMode: { ideal: requestedFacingMode } },
             audio: false,
           });
         } catch {

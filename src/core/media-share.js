@@ -114,59 +114,19 @@ export function detectSharePlatform() {
 }
 
 /**
- * Returns platform-tailored photo save/share UI copy and button visibility.
- * Every platform exposes a repeatable primary 「发送给朋友 / 分享图片」 button
- * backed by layered execution (Native bridge -> Web Share files -> Clipboard copy -> Long-press).
+ * Returns platform-tailored photo save/share button labels and visibility.
+ * Direct buttons only: never nags the user to long-press.
  */
 export function getPhotoShareUiGuidance(platform = detectSharePlatform()) {
-  if (platform === 'wechat') {
-    return {
-      platform: 'wechat',
-      imageFirst: true,
-      showShareButton: true,
-      showDownloadButton: false,
-      shareButtonLabel: '发送给朋友 / 分享图片',
-      downloadButtonLabel: '保存图片',
-      downloadButtonVariant: 'ghost',
-      highlightHint: '点下方「发送给朋友 / 分享图片」或长按上方高清图 → 点【发送给朋友】/【保存图片】',
-      warningHint: '',
-    };
-  }
-  if (platform === 'ios') {
-    return {
-      platform: 'ios',
-      imageFirst: false,
-      showShareButton: true,
-      showDownloadButton: true,
-      shareButtonLabel: '发送给朋友 / 分享图片',
-      downloadButtonLabel: '下载 / 保存图片',
-      downloadButtonVariant: 'secondary',
-      highlightHint: '可反复点击「发送给朋友 / 分享图片」（选“存储图像”存相册），或长按上方图片保存',
-      warningHint: '微信发原图提示：若分享面板直接点微信变成文件，请先选“存储图像”存相册再去微信发图',
-    };
-  }
-  if (platform === 'android') {
-    return {
-      platform: 'android',
-      imageFirst: false,
-      showShareButton: true,
-      showDownloadButton: true,
-      shareButtonLabel: '发送给朋友 / 分享图片',
-      downloadButtonLabel: '保存图片到下载目录',
-      downloadButtonVariant: 'ghost',
-      highlightHint: '点「发送给朋友 / 分享图片」或长按上方图片选【保存图片】到相册，再去微信相册发送',
-      warningHint: '提示：部分安卓浏览器直接转发微信会变成 .jpg 文件，请优先存相册或复制图片后去微信发送',
-    };
-  }
   return {
-    platform: 'desktop',
-    imageFirst: false,
+    platform,
+    imageFirst: platform === 'wechat',
     showShareButton: true,
     showDownloadButton: true,
-    shareButtonLabel: '发送给朋友 / 分享图片',
-    downloadButtonLabel: '下载图片',
+    shareButtonLabel: '分享图片',
+    downloadButtonLabel: '保存到相册',
     downloadButtonVariant: 'secondary',
-    highlightHint: '可点下方按钮分享/复制/下载，或长按/右键上方图片保存',
+    highlightHint: '',
     warningHint: '',
   };
 }
@@ -391,23 +351,71 @@ async function tryCapacitorNativeShare({ blob, file, filename }) {
 }
 
 /**
- * Attempts to save the watermarked photo via the reserved Step 3 Capacitor native album hook.
- * On Web / iOS PWA (no native saver registered), cleanly reports { supported: false, saved: false }.
+ * Attempts to save the watermarked photo to the native system Photos/Gallery:
+ * 1. Registered custom hook (`registerNativePhotoSaver`)
+ * 2. Capacitor iOS / Android native shell (`Media.savePhoto` + `Filesystem` cache file)
+ * On pure Web / PWA, cleanly reports { supported: false, saved: false }.
  */
 export async function savePhotoToNativeAlbum({ blob, filename, workDate, purpose } = {}) {
-  if (!hasNativePhotoSaver()) {
+  if (hasNativePhotoSaver()) {
+    const res = await nativePhotoAlbumSaver({ blob, filename, workDate, purpose });
     return {
-      supported: false,
-      saved: false,
-      message: '当前为网页版，暂不支持自动写入系统相册',
+      supported: true,
+      saved: Boolean(res?.saved),
+      uri: res?.uri ?? null,
+      message: res?.message ?? (res?.saved ? '已保存到手机相册' : '保存相册失败'),
     };
   }
-  const res = await nativePhotoAlbumSaver({ blob, filename, workDate, purpose });
+
+  const cap = typeof globalThis !== 'undefined' ? globalThis.Capacitor : null;
+  if (cap && typeof cap.isNativePlatform === 'function' && cap.isNativePlatform()) {
+    const MediaPlugin = cap.Plugins?.Media;
+    const FilesystemPlugin = cap.Plugins?.Filesystem;
+    if (
+      blob &&
+      MediaPlugin &&
+      typeof MediaPlugin.savePhoto === 'function' &&
+      FilesystemPlugin &&
+      typeof FilesystemPlugin.writeFile === 'function'
+    ) {
+      try {
+        const jpgName = ensureJpegFilename(filename);
+        const cachePath = `album_${Date.now()}_${jpgName}`;
+        const base64Data = await blobToBase64Data(blob);
+        const written = await FilesystemPlugin.writeFile({
+          path: cachePath,
+          data: base64Data,
+          directory: 'CACHE',
+        });
+        let fileUri = written?.uri || '';
+        if (!fileUri && typeof FilesystemPlugin.getUri === 'function') {
+          const uriRes = await FilesystemPlugin.getUri({ path: cachePath, directory: 'CACHE' });
+          fileUri = uriRes?.uri || '';
+        }
+        if (fileUri) {
+          await MediaPlugin.savePhoto({ path: fileUri });
+          return {
+            supported: true,
+            saved: true,
+            uri: fileUri,
+            message: '已保存到手机相册',
+          };
+        }
+      } catch {
+        return {
+          supported: true,
+          saved: false,
+          uri: null,
+          message: '写入手机相册失败，请检查相册权限',
+        };
+      }
+    }
+  }
+
   return {
-    supported: true,
-    saved: Boolean(res?.saved),
-    uri: res?.uri ?? null,
-    message: res?.message ?? (res?.saved ? '已保存到系统相册' : '保存相册失败'),
+    supported: false,
+    saved: false,
+    message: '当前为网页版，暂不支持自动写入系统相册',
   };
 }
 
@@ -628,11 +636,11 @@ export async function copyPhotoBlobToClipboard(blob) {
 }
 
 /**
- * Layered repeatable "Send to Friend / Share Photo" pipeline:
- * 1. Registered Capacitor native sharer hook (`registerNativePhotoSharer`) / native Capacitor plugins
- * 2. Web Share API (`navigator.canShare({ files: [jpgFile] })`) with strictly `{ files: [jpgFile] }`
- * 3. Clipboard image copy (`ClipboardItem`) for WeChat WebView or desktop browsers lacking file share
- * 4. Unobstructed full-image long-press fallback (never permanently disables the button; AbortError silent)
+ * Direct repeatable "Share Photo" pipeline (never pops open lightbox, never nags to long-press):
+ * 1. Capacitor native share (`registerNativePhotoSharer` or `Capacitor.Plugins.Share` + `Filesystem`) — iOS & Android App
+ * 2. Web Share API (`navigator.share({ files: [jpgFile] })`) synchronously on click
+ * 3. Direct Clipboard image copy (`ClipboardItem` PNG) for environments without Web Share (e.g. WeChat WebView / desktop)
+ * 4. Honest unsupported response without hijacking the UI
  */
 export async function sendPhotoToFriend({
   blob,
@@ -659,7 +667,7 @@ export async function sendPhotoToFriend({
       ? preparedFile
       : createJpegShareFileSync(sourceBlob, jpgName);
 
-  // Layer 1: Native Capacitor bridge (registered sharer or Capacitor native shell)
+  // Layer 1: Native Capacitor bridge (iOS & Android native apps)
   if (hasNativePhotoSharer() || globalThis?.Capacitor?.isNativePlatform?.()) {
     const nativeRes = await tryCapacitorNativeShare({
       blob: sourceBlob,
@@ -671,14 +679,12 @@ export async function sendPhotoToFriend({
     }
   }
 
-  // Layer 2: Web Share API with file attachment (strictly { files: [jpgFile] } ONLY)
+  // Layer 2: Web Share API directly on user click (strictly { files: [jpgFile] } ONLY)
   if (
-    !isWeChatBrowser() &&
     jpgFile &&
     typeof navigator !== 'undefined' &&
     typeof navigator.share === 'function' &&
-    typeof navigator.canShare === 'function' &&
-    navigator.canShare({ files: [jpgFile] })
+    (typeof navigator.canShare !== 'function' || navigator.canShare({ files: [jpgFile] }))
   ) {
     try {
       await navigator.share({ files: [jpgFile] });
@@ -701,11 +707,11 @@ export async function sendPhotoToFriend({
           message: '',
         };
       }
-      // Non-cancel failure falls through to standard clipboard + full-size lightbox
+      // Fall through to direct clipboard image copy on non-cancel error
     }
   }
 
-  // Layer 3: WeChat / non-WebShare standard flow — fresh ClipboardItem copy + top HD lightbox
+  // Layer 3: Direct Clipboard image copy (pasting in WeChat sends a real image bubble, NOT a file card)
   const clipRes = await copyPhotoBlobToClipboard(sourceBlob);
   if (clipRes.ok) {
     return {
@@ -713,35 +719,39 @@ export async function sendPhotoToFriend({
       cancelled: false,
       method: 'clipboard',
       reason: 'copied',
-      showLightbox: true,
-      message: '已复制高清图片，去微信粘贴即可发图片气泡（也可长按上方大图发送）',
+      showLightbox: false,
+      message: '已复制图片，去微信粘贴即可直接发图',
     };
   }
 
-  // Layer 4: Unobstructed full-image lightbox long-press guidance (consistent every click)
+  // Layer 4: Clean unsupported response (NO lightbox popup, NO long-press nag)
   return {
     ok: false,
     cancelled: false,
-    method: 'longpress',
-    reason: 'fallback_longpress',
-    showLightbox: true,
-    message: isWeChatBrowser()
-      ? '已置顶高清大图，长按上方图片 → 点【发送给朋友】即可发图片气泡'
-      : '已置顶高清大图，请长按上方图片 → 点【发送给朋友】或【保存图片】',
+    method: 'unsupported',
+    reason: 'unsupported',
+    showLightbox: false,
+    message: '当前浏览器不支持网页直接分享，请打包 App 或使用系统浏览器打开后分享',
   };
 }
 
 /**
- * Unified device save helper (merged from legacy photo-save.js):
- * 1. Registered native album saver (`registerNativePhotoSaver`)
- * 2. Browser download fallback (`downloadPhotoBlob`)
+ * Unified device album save helper (restored iOS Photos support + Capacitor iOS/Android native support):
+ * 1. Capacitor native album saver (`registerNativePhotoSaver` or `Capacitor.Plugins.Media.savePhoto`)
+ * 2. iOS Safari / PWA: invokes native share sheet (`navigator.share({ files: [jpgFile] })`) so user taps「存储图像」directly into iPhone Photos
+ * 3. Android / Desktop Web: triggers `<a download>` file save
  */
-export async function savePhotoToDevice(blob, { filename, fileName, workDate, purpose } = {}) {
+export async function savePhotoToDevice(
+  blob,
+  { filename, fileName, preparedFile = null, workDate, purpose } = {},
+) {
   const targetName = ensureJpegFilename(filename || fileName || 'work_photo.jpg');
   if (!blob || typeof blob.size !== 'number' || blob.size <= 0) {
-    return { ok: false, method: 'none', reason: 'empty', message: '没有可保存的照片' };
+    return { ok: false, cancelled: false, method: 'none', reason: 'empty', message: '没有可保存的照片' };
   }
-  if (hasNativePhotoSaver()) {
+
+  // Layer 1: Native Capacitor iOS / Android album saver
+  if (hasNativePhotoSaver() || globalThis?.Capacitor?.isNativePlatform?.()) {
     try {
       const nativeRes = await savePhotoToNativeAlbum({
         blob,
@@ -750,15 +760,64 @@ export async function savePhotoToDevice(blob, { filename, fileName, workDate, pu
         purpose,
       });
       if (nativeRes.saved) {
-        return { ok: true, method: 'native', message: nativeRes.message || '已保存到系统相册' };
+        return {
+          ok: true,
+          cancelled: false,
+          method: 'native',
+          reason: 'saved',
+          message: nativeRes.message || '已保存到手机相册',
+        };
       }
     } catch {
-      // Fall back to browser download
+      // Fall through to platform web saver
     }
   }
+
+  // Layer 2: iOS Safari / PWA — directly open iOS native sheet so user taps「存储图像」into Photos app
+  if (
+    isIosDevice() &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function'
+  ) {
+    const jpgFile =
+      preparedFile instanceof File &&
+      preparedFile.type === 'image/jpeg' &&
+      /^[a-zA-Z0-9_-]+\.jpg$/.test(preparedFile.name)
+        ? preparedFile
+        : createJpegShareFileSync(blob, targetName);
+    const canShareFiles =
+      jpgFile &&
+      (typeof navigator.canShare !== 'function' || navigator.canShare({ files: [jpgFile] }));
+    if (canShareFiles) {
+      try {
+        await navigator.share({ files: [jpgFile] });
+        return {
+          ok: true,
+          cancelled: false,
+          method: 'share',
+          reason: 'shared',
+          message: '已打开保存面板，点「存储图像」即可存入手机相册',
+        };
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          return {
+            ok: false,
+            cancelled: true,
+            method: 'share',
+            reason: 'cancelled',
+            message: '',
+          };
+        }
+        // Non-cancel error falls through to browser download
+      }
+    }
+  }
+
+  // Layer 3: Browser file download fallback (Android / Desktop Web)
   const dl = downloadPhotoBlob({ blob, filename: targetName });
   return {
     ok: Boolean(dl.ok),
+    cancelled: false,
     method: dl.ok ? 'download' : 'none',
     reason: dl.ok ? 'downloaded' : 'error',
     message: dl.message,
@@ -769,7 +828,10 @@ export function describeSaveResult(result) {
   if (!result) return '';
   if (result.message) return result.message;
   if (result.ok) {
-    return result.method === 'native' ? '已保存到手机相册' : getPhotoDownloadHint();
+    if (result.method === 'native') return '已保存到手机相册';
+    if (result.method === 'share') return '已打开保存面板，点「存储图像」即可存入手机相册';
+    return getPhotoDownloadHint();
   }
-  return '保存未成功，请长按上方图片保存';
+  if (result.cancelled) return '';
+  return '保存未成功，请重试';
 }

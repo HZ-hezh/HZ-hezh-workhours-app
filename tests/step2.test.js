@@ -2157,11 +2157,13 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
     assert.equal(forceRes.items[0].fileName, '13.jpeg');
   });
 
-  it('Bug 3: repeatable Send-to-Friend guidance and layered execution (native -> Web Share -> clipboard -> longpress)', async () => {
+  it('Bug 3: direct Share (zero lightbox hijack/long-press nag) + restored iOS Photos save + Capacitor iOS/Android native bridge', async () => {
+    const { savePhotoToDevice } = await import('../src/core/media-share.js');
     const origNav = globalThis.navigator;
+    const origCap = globalThis.Capacitor;
     const blob = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' });
     try {
-      // WeChat on iOS classifies as 'wechat' with repeatable primary Send-to-Friend button & imageFirst
+      // WeChat on iOS classifies as 'wechat' with direct 分享图片 & 保存到相册 buttons and zero long-press nag prompts
       Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
         value: {
@@ -2175,14 +2177,21 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
       const wxGuide = getPhotoShareUiGuidance();
       assert.equal(wxGuide.imageFirst, true);
       assert.equal(wxGuide.showShareButton, true);
-      assert.ok(wxGuide.shareButtonLabel.includes('发送给朋友'));
+      assert.equal(wxGuide.showDownloadButton, true);
+      assert.equal(wxGuide.shareButtonLabel, '分享图片');
+      assert.equal(wxGuide.downloadButtonLabel, '保存到相册');
+      assert.equal(wxGuide.highlightHint, '');
+      assert.equal(wxGuide.warningHint, '');
 
-      // Without native/clipboard in WeChat, sendPhotoToFriend falls back cleanly to unobstructed long-press
-      const wxFallback = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
-      assert.equal(wxFallback.reason, 'fallback_longpress');
-      assert.ok(wxFallback.message.includes('发送给朋友'));
+      // Without native/WebShare/clipboard, sendPhotoToFriend NEVER opens lightbox or nags to long-press
+      for (let i = 0; i < 3; i += 1) {
+        const res = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
+        assert.equal(res.showLightbox, false);
+        assert.equal(res.reason, 'unsupported');
+        assert.equal(/长按/.test(res.message), false);
+      }
 
-      // Native sharer hook takes priority #1 even inside WeChat / WebView and is repeatable
+      // Native sharer hook takes priority #1 even inside WebView and is repeatable
       let nativeCalls = 0;
       registerNativePhotoSharer(async () => {
         nativeCalls += 1;
@@ -2192,11 +2201,12 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
       const n2 = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
       assert.equal(n1.ok, true);
       assert.equal(n1.method, 'native');
+      assert.equal(n1.showLightbox, false);
       assert.equal(n2.ok, true);
       assert.equal(nativeCalls, 2);
       registerNativePhotoSharer(null);
 
-      // iOS Safari with Web Share API: AbortError recovers silently and allows immediate retry
+      // iOS Safari with Web Share API: Share button & Save-to-Album button both invoke navigator.share({ files }) cleanly
       let shareCalls = 0;
       Object.defineProperty(globalThis, 'navigator', {
         configurable: true,
@@ -2218,27 +2228,40 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
       assert.equal(detectSharePlatform(), 'ios');
       const r1 = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
       assert.equal(r1.cancelled, true);
+      assert.equal(r1.showLightbox, false);
       const r2 = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
       assert.equal(r2.ok, true);
       assert.equal(r2.method, 'share');
-      assert.equal(shareCalls, 2);
+      assert.equal(r2.showLightbox, false);
 
-      // Android Chrome guidance keeps repeatable share + ghost download fallback
-      Object.defineProperty(globalThis, 'navigator', {
-        configurable: true,
-        value: {
-          userAgent:
-            'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
-          maxTouchPoints: 5,
+      // Restored iOS Save-to-Album invokes navigator.share so user can tap「存储图像」into iPhone Photos
+      const iosSaveRes = await savePhotoToDevice(blob, { filename: 'work_20261208_0800.jpg' });
+      assert.equal(iosSaveRes.ok, true);
+      assert.equal(iosSaveRes.method, 'share');
+      assert.equal(shareCalls, 3);
+
+      // Capacitor iOS/Android native Media.savePhoto writes directly to system Photos/Gallery
+      let savedNativePath = '';
+      globalThis.Capacitor = {
+        isNativePlatform: () => true,
+        Plugins: {
+          Filesystem: {
+            writeFile: async ({ path }) => ({ uri: `file:///cache/${path}` }),
+          },
+          Media: {
+            savePhoto: async ({ path }) => {
+              savedNativePath = path;
+            },
+          },
         },
-      });
-      assert.equal(detectSharePlatform(), 'android');
-      const andGuide = getPhotoShareUiGuidance();
-      assert.equal(andGuide.showShareButton, true);
-      assert.equal(andGuide.showDownloadButton, true);
-      assert.equal(andGuide.downloadButtonVariant, 'ghost');
+      };
+      const capSaveRes = await savePhotoToDevice(blob, { filename: 'work_20261208_0800.jpg' });
+      assert.equal(capSaveRes.ok, true);
+      assert.equal(capSaveRes.method, 'native');
+      assert.ok(savedNativePath.startsWith('file:///cache/album_'));
+      globalThis.Capacitor = origCap;
 
-      // 3 consecutive clicks in browser/PWA must invoke navigator.share identically 3 times
+      // 3 consecutive clicks in Android/PWA invoke navigator.share identically 3 times
       let tripleCalls = 0;
       const sharedFilenames = [];
       Object.defineProperty(globalThis, 'navigator', {
@@ -2254,10 +2277,12 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
           },
         },
       });
+      assert.equal(detectSharePlatform(), 'android');
       for (let i = 0; i < 3; i += 1) {
         const res = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
         assert.equal(res.ok, true);
         assert.equal(res.method, 'share');
+        assert.equal(res.showLightbox, false);
       }
       assert.equal(tripleCalls, 3);
       assert.deepEqual(sharedFilenames, [
@@ -2265,23 +2290,9 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
         'work_20261208_0800.jpg',
         'work_20261208_0800.jpg',
       ]);
-
-      // 3 consecutive clicks in WeChat (without navigator.share) must consistently set showLightbox: true
-      Object.defineProperty(globalThis, 'navigator', {
-        configurable: true,
-        value: {
-          userAgent:
-            'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0.48',
-          maxTouchPoints: 5,
-        },
-      });
-      for (let i = 0; i < 3; i += 1) {
-        const res = await sendPhotoToFriend({ blob, filename: 'work_20261208_0800.jpg' });
-        assert.equal(res.showLightbox, true);
-        assert.equal(res.method, 'longpress');
-      }
     } finally {
       registerNativePhotoSharer(null);
+      globalThis.Capacitor = origCap;
       if (origNav === undefined) {
         delete globalThis.navigator;
       } else {

@@ -922,9 +922,8 @@ export async function compressGalleryPhoto(fileOrBlob) {
 }
 
 /**
- * Captures the highest-resolution clean camera frame (zeroing temporary canvases in `finally`):
- * 1) When supported on the live video track, prefers `ImageCapture.takePhoto()` for full sensor resolution.
- * 2) Otherwise strictly reads `videoEl.videoWidth` / `videoEl.videoHeight` (never `clientWidth`).
+ * Captures the live HD camera frame instantaneously from `<video>` (`videoWidth` x `videoHeight`,
+ * never `clientWidth`), avoiding the ~1s refocus/shutter/decode lag of `ImageCapture.takePhoto()`.
  * When `mirrorHorizontal` is true, flips only the raw camera frame horizontally; watermark text
  * rendered afterward by `renderWatermarkedPreview` is ALWAYS drawn upright and un-mirrored.
  */
@@ -933,57 +932,6 @@ export async function captureVideoFrameAsCleanImage(videoEl, { mirrorHorizontal 
     throw new Error('未检测到相机画面');
   }
 
-  // 1. Prefer ImageCapture.takePhoto() for full camera sensor resolution when supported
-  const stream = videoEl.srcObject;
-  const videoTrack =
-    stream && typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks()[0] : null;
-  if (
-    videoTrack &&
-    videoTrack.readyState === 'live' &&
-    typeof globalThis.ImageCapture === 'function'
-  ) {
-    try {
-      const imageCapture = new globalThis.ImageCapture(videoTrack);
-      if (typeof imageCapture.takePhoto === 'function') {
-        const photoBlob = await imageCapture.takePhoto();
-        if (photoBlob && photoBlob.size > 0) {
-          const decoded = await decodeCleanImage(photoBlob);
-          if (!mirrorHorizontal) {
-            return decoded;
-          }
-          const mCanvas = createWorkingCanvas(decoded.width, decoded.height);
-          try {
-            const mCtx = mCanvas.getContext('2d');
-            if (mCtx) {
-              mCtx.translate(decoded.width, 0);
-              mCtx.scale(-1, 1);
-              mCtx.drawImage(decoded.bitmap, 0, 0, decoded.width, decoded.height);
-              if (typeof createImageBitmap === 'function') {
-                const flippedBitmap = await createImageBitmap(mCanvas);
-                decoded.release();
-                return makeCleanImageHandle(
-                  flippedBitmap,
-                  flippedBitmap.width,
-                  flippedBitmap.height,
-                );
-              }
-              const flippedBlob = await encodeCanvasToJpegBlob(mCanvas, 0.95);
-              decoded.release();
-              return await decodeCleanImage(flippedBlob);
-            }
-          } finally {
-            mCanvas.width = 0;
-            mCanvas.height = 0;
-          }
-          return decoded;
-        }
-      }
-    } catch {
-      // Fall back cleanly to videoEl.videoWidth x videoEl.videoHeight frame capture
-    }
-  }
-
-  // 2. Fallback: strictly use intrinsic videoWidth / videoHeight (never clientWidth / clientHeight)
   const width = videoEl.videoWidth || 0;
   const height = videoEl.videoHeight || 0;
   if (width <= 0 || height <= 0) {
