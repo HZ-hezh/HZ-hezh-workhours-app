@@ -2117,12 +2117,12 @@ export function renderCalendarTab(containerEl, store) {
 
   const resetSwipeOffset = () => {
     gridEl.style.transition =
-      'transform 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease-out';
+      'transform 200ms cubic-bezier(0.23, 1, 0.32, 1), opacity 200ms cubic-bezier(0.23, 1, 0.32, 1)';
     gridEl.style.transform = '';
     gridEl.style.opacity = '';
     window.setTimeout(() => {
       gridEl.style.transition = '';
-    }, 230);
+    }, 210);
   };
 
   const commitSwipeWithTransition = (dir) => {
@@ -2130,7 +2130,7 @@ export function renderCalendarTab(containerEl, store) {
     swipeAnimating = true;
     const outX = dir === 'next' ? '-48%' : '48%';
     gridEl.style.transition =
-      'transform 140ms cubic-bezier(0.4, 0, 1, 1), opacity 140ms ease-in';
+      'transform 140ms cubic-bezier(0.23, 1, 0.32, 1), opacity 140ms cubic-bezier(0.23, 1, 0.32, 1)';
     gridEl.style.transform = `translate3d(${outX}, 0, 0)`;
     gridEl.style.opacity = '0.2';
     window.setTimeout(() => {

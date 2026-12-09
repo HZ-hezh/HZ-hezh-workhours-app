@@ -111,8 +111,22 @@ let toastContainerEl = null;
 let activeToastEl = null;
 let toastHoldTimerId = null;
 let toastRemoveTimerId = null;
+let lastTriggerOriginX = null;
 
-const TOAST_FADE_MS = 1100;
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  document.addEventListener(
+    'pointerdown',
+    (ev) => {
+      if (typeof ev.clientX === 'number' && window.innerWidth > 0) {
+        const pct = Math.max(15, Math.min(85, Math.round((ev.clientX / window.innerWidth) * 100)));
+        lastTriggerOriginX = `${pct}%`;
+      }
+    },
+    { passive: true, capture: true },
+  );
+}
+
+const TOAST_FADE_MS = 240;
 
 function clearToastTimers() {
   if (toastHoldTimerId !== null) {
@@ -357,6 +371,9 @@ export function openSheet({ title = '', bodyEl = null, footerEl = null, onClose 
 
   const sheetEl = document.createElement('div');
   sheetEl.className = 'sheet';
+  if (lastTriggerOriginX) {
+    sheetEl.style.setProperty('--sheet-origin-x', lastTriggerOriginX);
+  }
   sheetEl.setAttribute('role', 'dialog');
   sheetEl.setAttribute('aria-modal', 'true');
 
