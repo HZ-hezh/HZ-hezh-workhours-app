@@ -378,9 +378,10 @@ export function renderHomeTab(containerEl, store) {
     }, 1000);
   }
 
-  // Primary & Secondary Action Stack inside Hero
-  const actionsWrap = document.createElement('div');
-  actionsWrap.className = 'home-hero-actions';
+  // Primary & Secondary Action Stack (placed in bottom thumb-zone dock for one-handed reach)
+  const actionsWrap = document.createElement('section');
+  actionsWrap.className = 'home-action-dock home-hero-actions';
+  actionsWrap.setAttribute('aria-label', '快捷打卡操作');
 
   if (hasConflict) {
     const repairBtn = document.createElement('button');
@@ -458,7 +459,6 @@ export function renderHomeTab(containerEl, store) {
     actionsWrap.appendChild(secondaryRow);
   }
 
-  heroCard.appendChild(actionsWrap);
   containerEl.appendChild(heroCard);
 
   // 3. Flat Ledger Metrics Strip (今日 / 本周 / 本月)
@@ -517,4 +517,7 @@ export function renderHomeTab(containerEl, store) {
   quickActions.appendChild(compOffBtn);
   quickActions.appendChild(batchBtn);
   containerEl.appendChild(quickActions);
+
+  // 5. Bottom Thumb-Zone Primary Punch Action Dock
+  containerEl.appendChild(actionsWrap);
 }
