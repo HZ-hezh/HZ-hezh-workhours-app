@@ -60,6 +60,132 @@ const SYSTEM_FONT_STACK =
 
 const WHMETA_PREFIX = 'WHMETA:';
 
+/**
+ * Shared low-intensity natural beauty CSS filter for live viewfinder `<video>`,
+ * matched by canvas capture processing so preview and captured image stay consistent
+ * without over-whitening or distorting facial features.
+ */
+export const BEAUTY_PREVIEW_CSS_FILTER = 'brightness(1.04) contrast(0.98) saturate(1.03)';
+
+function buildExifAsciiDateTime(workDate, timeStr) {
+  if (typeof workDate !== 'string' || !isValidDateString(workDate.trim())) {
+    return null;
+  }
+  const d = workDate.trim();
+  const tRaw = typeof timeStr === 'string' ? timeStr.trim() : '';
+  const m = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(tRaw);
+  if (!m) {
+    return null;
+  }
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ss = m[3] !== undefined ? Number(m[3]) : 0;
+  if (hh > 23 || mm > 59 || ss > 59) {
+    return null;
+  }
+  return `${d.slice(0, 4)}:${d.slice(5, 7)}:${d.slice(8, 10)} ${m[1]}:${m[2]}:${String(ss).padStart(2, '0')}\0`;
+}
+
+function hasExifApp1Segment(jpegBytes) {
+  let offset = 2;
+  while (offset + 4 < jpegBytes.length && jpegBytes[offset] === 0xff) {
+    while (offset < jpegBytes.length && jpegBytes[offset] === 0xff) offset += 1;
+    if (offset >= jpegBytes.length) break;
+    const marker = jpegBytes[offset];
+    offset += 1;
+    if (marker === 0xd9 || marker === 0xda) break;
+    if (marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > jpegBytes.length) break;
+    const segLen = (jpegBytes[offset] << 8) | jpegBytes[offset + 1];
+    if (segLen < 2 || offset + segLen > jpegBytes.length) break;
+    if (
+      marker === 0xe1 &&
+      segLen >= 8 &&
+      jpegBytes[offset + 2] === 0x45 && // 'E'
+      jpegBytes[offset + 3] === 0x78 && // 'x'
+      jpegBytes[offset + 4] === 0x69 && // 'i'
+      jpegBytes[offset + 5] === 0x66 && // 'f'
+      jpegBytes[offset + 6] === 0x00 &&
+      jpegBytes[offset + 7] === 0x00
+    ) {
+      return true;
+    }
+    offset += segLen;
+  }
+  return false;
+}
+
+/**
+ * Builds a minimal standards-compliant JPEG APP1 Exif segment (little-endian TIFF)
+ * carrying DateTime (0x0132), DateTimeOriginal (0x9003), and DateTimeDigitized (0x9004)
+ * with zero UTC conversion, so mobile albums stripping JPEG COM still preserve shooting time.
+ */
+function buildMinimalExifApp1Segment(workDate, timeStr) {
+  const dtStr = buildExifAsciiDateTime(workDate, timeStr);
+  if (!dtStr || dtStr.length !== 20) {
+    return null;
+  }
+  // TIFF header (8) + IFD0 (2 + 2*12 + 4 = 30) + ExifIFD (2 + 2*12 + 4 = 30) + 20-byte ASCII = 88 bytes
+  const tiff = new Uint8Array(88);
+  const view = new DataView(tiff.buffer);
+  // Little-endian 'II', TIFF magic 42, IFD0 offset 8
+  tiff[0] = 0x49;
+  tiff[1] = 0x49;
+  view.setUint16(2, 42, true);
+  view.setUint32(4, 8, true);
+
+  const exifIfdOffset = 38;
+  const dtValueOffset = 68;
+
+  // IFD0: 2 entries (0x0132 DateTime, 0x8769 ExifIFDPointer)
+  view.setUint16(8, 2, true);
+  // Entry 0: DateTime (0x0132), ASCII (2), count 20, offset 68
+  view.setUint16(10, 0x0132, true);
+  view.setUint16(12, 2, true);
+  view.setUint32(14, 20, true);
+  view.setUint32(18, dtValueOffset, true);
+  // Entry 1: ExifIFDPointer (0x8769), LONG (4), count 1, value exifIfdOffset
+  view.setUint16(22, 0x8769, true);
+  view.setUint16(24, 4, true);
+  view.setUint32(26, 1, true);
+  view.setUint32(30, exifIfdOffset, true);
+  // Next IFD = 0
+  view.setUint32(34, 0, true);
+
+  // ExifIFD at 38: 2 entries (0x9003 DateTimeOriginal, 0x9004 DateTimeDigitized)
+  view.setUint16(38, 2, true);
+  view.setUint16(40, 0x9003, true);
+  view.setUint16(42, 2, true);
+  view.setUint32(44, 20, true);
+  view.setUint32(48, dtValueOffset, true);
+
+  view.setUint16(52, 0x9004, true);
+  view.setUint16(54, 2, true);
+  view.setUint32(56, 20, true);
+  view.setUint32(60, dtValueOffset, true);
+  view.setUint32(64, 0, true);
+
+  for (let i = 0; i < 20; i += 1) {
+    tiff[dtValueOffset + i] = dtStr.charCodeAt(i);
+  }
+
+  // APP1 header: 0xFF 0xE1 + length (2 + 6 + 88 = 96) + "Exif\0\0" + tiff
+  const app1 = new Uint8Array(4 + 6 + tiff.length);
+  app1[0] = 0xff;
+  app1[1] = 0xe1;
+  const segLen = 2 + 6 + tiff.length;
+  app1[2] = (segLen >> 8) & 0xff;
+  app1[3] = segLen & 0xff;
+  app1[4] = 0x45; // E
+  app1[5] = 0x78; // x
+  app1[6] = 0x69; // i
+  app1[7] = 0x66; // f
+  app1[8] = 0x00;
+  app1[9] = 0x00;
+  app1.set(tiff, 10);
+  return app1;
+}
+
 // RFC 6234 / FIPS 180-4 SHA-256 initial hash values and round constants
 const SHA256_INIT = new Uint32Array([
   0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -241,8 +367,10 @@ export async function computeBlobHash(blobOrBuffer) {
 }
 
 /**
- * Embeds a standard JPEG COM marker (0xFF 0xFE) right after SOI (0xFF 0xD8) carrying
- * UTF-8 'WHMETA:' + JSON({ v: 1, workDate, time, locationName, workerName, purpose }).
+ * Embeds a standard JPEG COM marker (0xFF 0xFE) carrying UTF-8 'WHMETA:' + JSON
+ * AND (when valid workDate + time exist and no EXIF APP1 is present) a minimal standard
+ * EXIF APP1 segment (DateTimeOriginal / DateTimeDigitized / DateTime) right after SOI
+ * so mobile albums that strip COM segments still preserve exact shooting date & time.
  * Non-JPEG inputs are returned safely untouched.
  */
 export async function embedJpegCommentMeta(jpegBlob, metaObj = {}) {
@@ -286,15 +414,26 @@ export async function embedJpegCommentMeta(jpegBlob, metaObj = {}) {
     return jpegBlob;
   }
 
-  const out = new Uint8Array(bytes.length + 4 + payloadBytes.length);
-  out[0] = 0xff;
-  out[1] = 0xd8;
-  out[2] = 0xff;
-  out[3] = 0xfe;
-  out[4] = (segLen >> 8) & 0xff;
-  out[5] = segLen & 0xff;
-  out.set(payloadBytes, 6);
-  out.set(bytes.subarray(2), 6 + payloadBytes.length);
+  const exifApp1 = !hasExifApp1Segment(bytes)
+    ? buildMinimalExifApp1Segment(payload.workDate, payload.time)
+    : null;
+  const exifLen = exifApp1 ? exifApp1.length : 0;
+
+  const out = new Uint8Array(bytes.length + exifLen + 4 + payloadBytes.length);
+  let pos = 0;
+  out[pos++] = 0xff;
+  out[pos++] = 0xd8;
+  if (exifApp1) {
+    out.set(exifApp1, pos);
+    pos += exifLen;
+  }
+  out[pos++] = 0xff;
+  out[pos++] = 0xfe;
+  out[pos++] = (segLen >> 8) & 0xff;
+  out[pos++] = segLen & 0xff;
+  out.set(payloadBytes, pos);
+  pos += payloadBytes.length;
+  out.set(bytes.subarray(2), pos);
 
   return new Blob([out], { type: 'image/jpeg' });
 }
@@ -922,12 +1061,57 @@ export async function compressGalleryPhoto(fileOrBlob) {
 }
 
 /**
+ * Applies a fixed low-intensity natural portrait beauty pass ONLY to the raw camera frame:
+ * 1. Subtle lift & soft contrast matching BEAUTY_PREVIEW_CSS_FILTER (never over-bright/washed out).
+ * 2. Gentle 16% opacity soft-skin blur overlay preserving sharp eyes/edges and facial geometry.
+ * Runs strictly BEFORE watermark drawing so watermark text, WHMETA, and OCR are 100% unaffected.
+ */
+function applySubtleBeautyToCanvas(canvas, ctx, width, height) {
+  const blurCanvas = createWorkingCanvas(width, height);
+  try {
+    const blurCtx = blurCanvas.getContext('2d');
+    if (!blurCtx) return;
+
+    // Step 1: Draw a mildly lifted copy onto temp canvas
+    blurCtx.save();
+    if ('filter' in blurCtx) {
+      blurCtx.filter = BEAUTY_PREVIEW_CSS_FILTER;
+    }
+    blurCtx.drawImage(canvas, 0, 0, width, height);
+    blurCtx.restore();
+
+    // Copy tone-balanced base back to main canvas
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.drawImage(blurCanvas, 0, 0, width, height);
+
+    // Step 2: Light soft-skin micro-smoothing blend (16% alpha, tiny blur radius scaled to frame)
+    if ('filter' in ctx) {
+      const blurPx = Math.max(1.2, Math.min(2.6, Math.min(width, height) * 0.002));
+      ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+      ctx.globalAlpha = 0.16;
+      ctx.drawImage(blurCanvas, 0, 0, width, height);
+    }
+    ctx.restore();
+  } catch {
+    // Graceful no-op if canvas filter is unsupported on legacy browsers
+  } finally {
+    blurCanvas.width = 0;
+    blurCanvas.height = 0;
+  }
+}
+
+/**
  * Captures the live HD camera frame instantaneously from `<video>` (`videoWidth` x `videoHeight`,
  * never `clientWidth`), avoiding the ~1s refocus/shutter/decode lag of `ImageCapture.takePhoto()`.
  * When `mirrorHorizontal` is true, flips only the raw camera frame horizontally; watermark text
  * rendered afterward by `renderWatermarkedPreview` is ALWAYS drawn upright and un-mirrored.
+ * When `beauty` is true, applies a fixed low-intensity natural beauty pass strictly to the scene frame.
  */
-export async function captureVideoFrameAsCleanImage(videoEl, { mirrorHorizontal = false } = {}) {
+export async function captureVideoFrameAsCleanImage(
+  videoEl,
+  { mirrorHorizontal = false, beauty = false } = {},
+) {
   if (!videoEl) {
     throw new Error('未检测到相机画面');
   }
@@ -952,6 +1136,10 @@ export async function captureVideoFrameAsCleanImage(videoEl, { mirrorHorizontal 
       ctx.restore();
     } else {
       ctx.drawImage(videoEl, 0, 0, width, height);
+    }
+
+    if (beauty) {
+      applySubtleBeautyToCanvas(canvas, ctx, width, height);
     }
 
     if (typeof createImageBitmap === 'function') {

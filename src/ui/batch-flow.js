@@ -27,7 +27,11 @@ import {
   UNRECOGNIZED_TIME_MESSAGE,
 } from '../core/photo-parse.js';
 import { purgeOrphanPhotos } from '../core/storage.js';
-import { buildWatermarkPhotoFilename } from '../core/media-share.js';
+import {
+  buildWatermarkPhotoFilename,
+  savePhotoToDevice,
+  getPhotoSavePathLabel,
+} from '../core/media-share.js';
 import {
   escapeHtml,
   showToast,
@@ -458,6 +462,11 @@ export function openBatchImportFlow(store) {
                 ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" />`
                 : `<div class="photo-placeholder" style="min-height:0;padding:4px;">无图</div>`
             }
+            ${
+              itemBlob
+                ? `<button type="button" class="photo-direct-save-btn" data-action="save-batch-photo" data-testid="btn-save-batch-photo" title="${escapeHtml(getPhotoSavePathLabel())}" aria-label="保存到相册">存相册</button>`
+                : ''
+            }
             <button type="button" class="photo-delete-btn" data-action="delete-batch-photo" data-testid="delete-batch-photo" aria-label="删除照片">×</button>
           </div>
           <div class="batch-pending-meta">
@@ -488,6 +497,28 @@ export function openBatchImportFlow(store) {
               }),
               title: item.fileName || '照片预览',
             });
+          });
+        }
+
+        const pendingSaveBtn = header.querySelector('[data-action="save-batch-photo"]');
+        if (pendingSaveBtn && itemBlob) {
+          pendingSaveBtn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            if (pendingSaveBtn.disabled) return;
+            pendingSaveBtn.disabled = true;
+            try {
+              const targetDate = currentDateVal || item.workDate || '';
+              const targetTime = currentTimeVal || defaultTimeVal || '';
+              const res = await savePhotoToDevice(itemBlob, {
+                filename: buildWatermarkPhotoFilename({ workDate: targetDate, timeStr: targetTime }),
+                workDate: targetDate,
+              });
+              if (!closed && !res.cancelled && res.message) {
+                showToast(res.message, res.ok ? 'success' : 'error', 3400);
+              }
+            } finally {
+              pendingSaveBtn.disabled = false;
+            }
           });
         }
 
@@ -890,6 +921,11 @@ export function openBatchImportFlow(store) {
                   ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" />`
                   : `<div class="photo-placeholder" style="min-height:0;padding:4px;">无图</div>`
               }
+              ${
+                itemBlob
+                  ? `<button type="button" class="photo-direct-save-btn" data-action="save-batch-photo" data-testid="btn-save-batch-photo" title="${escapeHtml(getPhotoSavePathLabel())}" aria-label="保存到相册">存相册</button>`
+                  : ''
+              }
               <button type="button" class="photo-delete-btn" data-action="delete-batch-photo" data-testid="delete-batch-photo" aria-label="删除照片">×</button>
             </div>
             <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
@@ -948,6 +984,29 @@ export function openBatchImportFlow(store) {
                 }),
                 title: `${group.workDate} ${item.time || ''}`,
               });
+            });
+          }
+
+          const groupSaveBtn = row.querySelector('[data-action="save-batch-photo"]');
+          if (groupSaveBtn && itemBlob) {
+            groupSaveBtn.addEventListener('click', async (ev) => {
+              ev.stopPropagation();
+              if (groupSaveBtn.disabled) return;
+              groupSaveBtn.disabled = true;
+              try {
+                const res = await savePhotoToDevice(itemBlob, {
+                  filename: buildWatermarkPhotoFilename({
+                    workDate: group.workDate,
+                    timeStr: item.time || '',
+                  }),
+                  workDate: group.workDate,
+                });
+                if (!closed && !res.cancelled && res.message) {
+                  showToast(res.message, res.ok ? 'success' : 'error', 3400);
+                }
+              } finally {
+                groupSaveBtn.disabled = false;
+              }
             });
           }
 

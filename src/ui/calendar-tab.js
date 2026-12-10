@@ -37,7 +37,11 @@ import {
 } from '../core/watermark.js';
 import { parseSinglePhoto, UNRECOGNIZED_TIME_MESSAGE } from '../core/photo-parse.js';
 import { resolveLiveLocationWithAddress } from '../core/location.js';
-import { buildWatermarkPhotoFilename } from '../core/media-share.js';
+import {
+  buildWatermarkPhotoFilename,
+  savePhotoToDevice,
+  getPhotoSavePathLabel,
+} from '../core/media-share.js';
 import { openPostCaptureShareSheet } from './clock-flow.js';
 import {
   escapeHtml,
@@ -240,7 +244,8 @@ export function openDayDetailDrawer(store, workDate) {
   let saving = false;
   let photoRevokers = [];
   let dayMediaStream = null;
-  let dayFacingMode = 'environment';
+  let dayFacingMode = 'user';
+  let dayBeautyEnabled = true;
   let daySwitchingCamera = false;
   let dayCameraTimerId = null;
   let dayLocating = false;
@@ -260,7 +265,7 @@ export function openDayDetailDrawer(store, workDate) {
       <button type="button" class="camera-fs-btn" data-role="day-flip-camera" data-testid="btn-day-flip-camera">翻转镜头</button>
     </div>
     <div class="camera-fs-viewport">
-      <video class="camera-video" data-role="day-camera-video" autoplay playsinline muted></video>
+      <video class="camera-video camera-video-beauty" data-role="day-camera-video" autoplay playsinline muted></video>
       <div class="camera-watermark-overlay" data-testid="day-camera-live-watermark">
         <div class="camera-wm-bar"></div>
         <div class="camera-wm-content">
@@ -278,7 +283,7 @@ export function openDayDetailDrawer(store, workDate) {
       <div class="camera-fs-controls">
         <button type="button" class="camera-fs-btn" data-role="day-refresh-loc">刷新定位</button>
         <button type="button" class="camera-fs-shutter" data-role="day-snap-photo" data-testid="btn-day-snap-photo">拍照</button>
-        <span></span>
+        <button type="button" class="camera-fs-btn active" data-role="day-toggle-beauty" data-testid="btn-day-toggle-beauty" aria-pressed="true">美颜：开</button>
       </div>
     </div>
   `;
@@ -414,7 +419,10 @@ export function openDayDetailDrawer(store, workDate) {
   const photoCard = document.createElement('div');
   photoCard.className = 'settings-card';
   photoCard.innerHTML = `
-    <div class="form-label">当日照片</div>
+    <div class="form-label">
+      <span>当日照片</span>
+      <span class="photo-save-path-hint" data-testid="day-photo-save-path">${escapeHtml(getPhotoSavePathLabel())}</span>
+    </div>
     <div class="photo-grid" data-role="day-photo-grid"></div>
     <div data-role="day-photo-parse-box" data-testid="day-photo-parse-box" hidden style="display:none;flex-direction:column;gap:6px;margin-top:4px;"></div>
     <div class="form-row" style="margin-top:6px;">
@@ -441,6 +449,7 @@ export function openDayDetailDrawer(store, workDate) {
   const dayCloseCameraBtn = dayCameraStageEl.querySelector('[data-role="day-close-camera"]');
   const dayFlipCameraBtn = dayCameraStageEl.querySelector('[data-role="day-flip-camera"]');
   const dayRefreshLocBtn = dayCameraStageEl.querySelector('[data-role="day-refresh-loc"]');
+  const dayToggleBeautyBtn = dayCameraStageEl.querySelector('[data-role="day-toggle-beauty"]');
   const dayWmBadgeEl = dayCameraStageEl.querySelector('[data-role="day-live-wm-badge"]');
   const dayWmTimeEl = dayCameraStageEl.querySelector('[data-role="day-live-wm-time"]');
   const dayWmDateEl = dayCameraStageEl.querySelector('[data-role="day-live-wm-date"]');
@@ -1320,9 +1329,31 @@ export function openDayDetailDrawer(store, workDate) {
       } else {
         thumbWrap.innerHTML = `
           <img src="${escapeHtml(handle.url)}" alt="${escapeHtml(purposeLabel)}" />
+          <button type="button" class="photo-direct-save-btn" data-action="save-day-photo" data-testid="btn-save-day-photo" title="${escapeHtml(getPhotoSavePathLabel())}" aria-label="保存到相册">存相册</button>
           <button type="button" class="photo-purpose-btn" data-action="change-photo-purpose" data-testid="btn-change-photo-purpose" aria-label="修改照片类型">${escapeHtml(purposeLabel)}${meta.takenTime ? ` ${escapeHtml(meta.takenTime)}` : ''} ▾</button>
           <button type="button" class="photo-delete-btn" data-action="delete-day-photo" data-testid="delete-day-photo" aria-label="删除照片">×</button>
         `;
+      }
+
+      const directSaveBtn = thumbWrap.querySelector('[data-action="save-day-photo"]');
+      if (directSaveBtn && handle.blob) {
+        directSaveBtn.addEventListener('click', async (ev) => {
+          ev.stopPropagation();
+          if (directSaveBtn.disabled) return;
+          directSaveBtn.disabled = true;
+          try {
+            const res = await savePhotoToDevice(handle.blob, {
+              filename: buildWatermarkPhotoFilename({ workDate, timeStr: meta.takenTime || '' }),
+              workDate,
+              purpose: meta.purpose,
+            });
+            if (!closed && !res.cancelled && res.message) {
+              showToast(res.message, res.ok ? 'success' : 'error', 3400);
+            }
+          } finally {
+            directSaveBtn.disabled = false;
+          }
+        });
       }
 
       thumbWrap.querySelector('[data-action="change-photo-purpose"]').addEventListener('click', (ev) => {
@@ -1448,8 +1479,8 @@ export function openDayDetailDrawer(store, workDate) {
       stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: requestedFacingMode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
+          width: { ideal: 1920, min: 1280 },
+          height: { ideal: 1080, min: 720 },
         },
         audio: false,
       });
@@ -1484,6 +1515,7 @@ export function openDayDetailDrawer(store, workDate) {
     dayMediaStream = stream;
     dayFacingMode = requestedFacingMode;
     dayVideoEl.classList.toggle('camera-video-mirrored', dayFacingMode === 'user');
+    dayVideoEl.classList.toggle('camera-video-beauty', dayBeautyEnabled);
     dayVideoEl.srcObject = dayMediaStream;
     await dayVideoEl.play().catch(() => {});
     if (!dayCameraStageEl.parentNode) {
@@ -1496,9 +1528,17 @@ export function openDayDetailDrawer(store, workDate) {
     return true;
   }
 
-  // Fullscreen live camera with ticking watermark overlay, flip camera & live address for Day Detail attachments
+  // Fullscreen live camera with ticking watermark overlay, flip camera, beauty toggle & live address for Day Detail attachments
   dayOpenCameraBtn.addEventListener('click', async () => {
     refreshDayLiveLocation();
+    if (navigator.mediaDevices?.getUserMedia) {
+      dayVideoEl.classList.toggle('camera-video-mirrored', dayFacingMode === 'user');
+      dayVideoEl.classList.toggle('camera-video-beauty', dayBeautyEnabled);
+      if (!dayCameraStageEl.parentNode) {
+        document.body.appendChild(dayCameraStageEl);
+      }
+      updateDayLiveWatermarkOverlay();
+    }
     try {
       await startDayCameraStream(dayFacingMode);
     } catch (err) {
@@ -1534,6 +1574,14 @@ export function openDayDetailDrawer(store, workDate) {
     }
   });
 
+  dayToggleBeautyBtn?.addEventListener('click', () => {
+    dayBeautyEnabled = !dayBeautyEnabled;
+    dayVideoEl.classList.toggle('camera-video-beauty', dayBeautyEnabled);
+    dayToggleBeautyBtn.classList.toggle('active', dayBeautyEnabled);
+    dayToggleBeautyBtn.setAttribute('aria-pressed', dayBeautyEnabled ? 'true' : 'false');
+    dayToggleBeautyBtn.textContent = dayBeautyEnabled ? '美颜：开' : '美颜：关';
+  });
+
   dayRefreshLocBtn?.addEventListener('click', () => {
     refreshDayLiveLocation();
   });
@@ -1547,7 +1595,10 @@ export function openDayDetailDrawer(store, workDate) {
     let rendered = null;
     try {
       const mirrorFront = dayFacingMode === 'user';
-      cleanImg = await captureVideoFrameAsCleanImage(dayVideoEl, { mirrorHorizontal: mirrorFront });
+      cleanImg = await captureVideoFrameAsCleanImage(dayVideoEl, {
+        mirrorHorizontal: mirrorFront,
+        beauty: dayBeautyEnabled,
+      });
       stopDayCamera();
       if (closed) return;
 

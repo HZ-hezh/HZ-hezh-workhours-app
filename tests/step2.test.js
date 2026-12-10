@@ -2252,10 +2252,13 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
       assert.equal(r2.method, 'share');
       assert.equal(r2.showLightbox, false);
 
-      // Save-to-Album on Web NEVER duplicates navigator.share (distinct from Share button)
+      // Save-to-Album on mobile PWA with Web Share API uses system share（「存储图像」）so iOS users can save straight to Photos
+      const { getPhotoSavePathLabel } = await import('../src/core/media-share.js');
+      assert.equal(getPhotoSavePathLabel(), '系统分享 → 存储图像');
       const webSaveRes = await savePhotoToDevice(blob, { filename: 'work_20261208_0800.jpg' });
-      assert.equal(shareCalls, 2, 'savePhotoToDevice on Web must NOT call navigator.share');
-      assert.notEqual(webSaveRes.method, 'share');
+      assert.equal(shareCalls, 3);
+      assert.equal(webSaveRes.ok, true);
+      assert.equal(webSaveRes.method, 'share');
 
       // Capacitor iOS/Android native Media.savePhoto writes directly to system Photos/Gallery
       let savedNativePath = '';
@@ -2272,10 +2275,22 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
           },
         },
       };
+      assert.equal(getPhotoSavePathLabel(), '直存系统相册');
       const capSaveRes = await savePhotoToDevice(blob, { filename: 'work_20261208_0800.jpg' });
       assert.equal(capSaveRes.ok, true);
       assert.equal(capSaveRes.method, 'native');
+      assert.equal(capSaveRes.message, '已保存到相册');
       assert.ok(savedNativePath.startsWith('file:///cache/album_'));
+
+      // Native album permission error MUST report explicit failure reason (never fake success)
+      globalThis.Capacitor.Plugins.Media.savePhoto = async () => {
+        throw new Error('Photo library permission denied');
+      };
+      const capFailRes = await savePhotoToDevice(blob, { filename: 'work_20261208_0800.jpg' });
+      assert.equal(capFailRes.ok, false);
+      assert.equal(capFailRes.method, 'native');
+      assert.ok(capFailRes.message.includes('保存失败'));
+      assert.ok(capFailRes.message.includes('Photo library permission denied'));
       globalThis.Capacitor = origCap;
 
       // 3 consecutive clicks in Android/PWA invoke navigator.share identically 3 times
@@ -2586,6 +2601,186 @@ describe('27. PWA install controller & Task 2 calibrated clock/watermark single 
     assert.equal(mockDb.stores.photos.get('photo_extra_1').purpose, 'midway');
   });
 });
+
+describe('28. Bug #3 regression: delete today photo & record -> re-import today photo recognizes exact watermark time + dual WHMETA/EXIF + beauty', () => {
+  function stripJpegComSegments(bytes) {
+    const u8 = new Uint8Array(bytes);
+    const out = [u8[0], u8[1]];
+    let pos = 2;
+    while (pos + 1 < u8.length) {
+      if (u8[pos] !== 0xff) {
+        for (let i = pos; i < u8.length; i += 1) out.push(u8[i]);
+        break;
+      }
+      const marker = u8[pos + 1];
+      if (marker === 0xda || marker === 0xd9 || pos + 3 >= u8.length) {
+        for (let i = pos; i < u8.length; i += 1) out.push(u8[i]);
+        break;
+      }
+      const len = (u8[pos + 2] << 8) | u8[pos + 3];
+      if (len < 2 || pos + 2 + len > u8.length) {
+        for (let i = pos; i < u8.length; i += 1) out.push(u8[i]);
+        break;
+      }
+      if (marker !== 0xfe) {
+        for (let i = pos; i < pos + 2 + len; i += 1) out.push(u8[i]);
+      }
+      pos += 2 + len;
+    }
+    return new Uint8Array(out);
+  }
+
+  it('Deleting today photo & record clears active hashes and re-importing same today photo (intact WHMETA or COM-stripped EXIF) recovers exact original watermark time', async () => {
+    const {
+      embedJpegCommentMeta,
+      extractEmbeddedPhotoMeta,
+      computeBlobHash,
+      BEAUTY_PREVIEW_CSS_FILTER,
+    } = await import('../src/core/watermark.js');
+    const {
+      extractExifLocalDateTime,
+      parseBatchPhotosSerial,
+      extractTimeCandidatesFromText,
+      buildParsedPhotoResult,
+    } = await import('../src/core/photo-parse.js');
+    const { buildWatermarkPhotoFilename } = await import('../src/core/media-share.js');
+    const { formatLocalDate } = await import('../src/core/date.js');
+
+    assert.equal(typeof BEAUTY_PREVIEW_CSS_FILTER, 'string');
+    assert.ok(BEAUTY_PREVIEW_CSS_FILTER.includes('brightness('));
+
+    const today = formatLocalDate(new Date());
+    const originalTime = '09:18';
+    const expectedFilename = buildWatermarkPhotoFilename({ workDate: today, timeStr: originalTime });
+    assert.match(expectedFilename, /^work_\d{8}_0918\.jpg$/);
+
+    // 1. Create today's watermarked JPEG (embeds BOTH WHMETA COM + standard EXIF APP1 DateTimeOriginal)
+    const minimalJpeg = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' });
+    const watermarkedBlob = await embedJpegCommentMeta(minimalJpeg, {
+      workDate: today,
+      time: originalTime,
+      locationName: '高新园区A座',
+      workerName: '张三',
+      purpose: 'clock_in',
+    });
+
+    const embeddedMeta = await extractEmbeddedPhotoMeta(watermarkedBlob);
+    assert.equal(embeddedMeta?.workDate, today);
+    assert.equal(embeddedMeta?.time, originalTime);
+    assert.equal(embeddedMeta?.locationName, '高新园区A座');
+
+    const exifMeta = await extractExifLocalDateTime(watermarkedBlob);
+    assert.equal(exifMeta?.workDate, today);
+    assert.equal(exifMeta?.time, originalTime);
+
+    const hashHex = await computeBlobHash(watermarkedBlob);
+    assert.ok(hashHex && hashHex.length === 64);
+
+    // 2. Simulate saving today's record + photo -> active hashes contains hashHex
+    const db = createMockAppDb({
+      records: [
+        {
+          workDate: today,
+          clockIn: originalTime,
+          clockOut: null,
+          segments: [{ id: 'seg_1', clockIn: originalTime, clockOut: null, inPhotoId: 'p_today_1', outPhotoId: null }],
+        },
+      ],
+      photos: [
+        {
+          id: 'p_today_1',
+          workDate: today,
+          purpose: 'clock_in',
+          contentHash: hashHex,
+          blobHash: hashHex,
+          cleaned: false,
+          missingFile: false,
+        },
+      ],
+      photoBlobs: [{ id: 'p_today_1', blob: watermarkedBlob }],
+    });
+    const beforeDel = await getActivePhotoHashes(db);
+    assert.equal(beforeDel.hashes.has(hashHex), true);
+
+    // 3. Delete today's photo & today's record -> active hashes MUST be completely empty
+    db.stores.photos.delete('p_today_1');
+    db.stores.photo_blobs.delete('p_today_1');
+    db.stores.records.delete(today);
+    await purgeOrphanPhotos(db);
+    const afterDel = await getActivePhotoHashes(db);
+    assert.equal(afterDel.hashes.size, 0);
+
+    // 4. Re-import exact same today photo with bogus file.lastModified (must be permanently ignored!)
+    const bogusLastModified = new Date('2025-01-02T23:59:00').getTime();
+    const reimportFile = new File([watermarkedBlob], expectedFilename, {
+      type: 'image/jpeg',
+      lastModified: bogusLastModified,
+    });
+    const batchRes = await parseBatchPhotosSerial([reimportFile], {
+      existingHashes: afterDel.hashes,
+      existingHashSources: afterDel.hashSources,
+      ocrSession: { recognize: async () => '' },
+      compressFn: async (f) => ({
+        blob: f,
+        mime: 'image/jpeg',
+        ext: 'jpg',
+        byteSize: f.size,
+        width: 1200,
+        height: 1600,
+        blobHash: hashHex,
+      }),
+    });
+    assert.equal(batchRes.duplicates.length, 0);
+    assert.equal(batchRes.items.length, 1);
+    assert.equal(batchRes.items[0].workDate, today);
+    assert.equal(batchRes.items[0].time, originalTime);
+    assert.equal(batchRes.items[0].locationName, '高新园区A座');
+    assert.equal(batchRes.items[0].workerName, '张三');
+
+    // 5. Simulate mobile gallery / WeChat stripping JPEG COM (WHMETA lost) -> EXIF APP1 still recovers today + 09:18!
+    const strippedBytes = stripJpegComSegments(await watermarkedBlob.arrayBuffer());
+    const strippedBlob = new Blob([strippedBytes], { type: 'image/jpeg' });
+    assert.equal(await extractEmbeddedPhotoMeta(strippedBlob), null);
+    const strippedExif = await extractExifLocalDateTime(strippedBlob);
+    assert.equal(strippedExif?.workDate, today);
+    assert.equal(strippedExif?.time, originalTime);
+
+    const strippedFile = new File([strippedBlob], 'IMG_0001.jpg', {
+      type: 'image/jpeg',
+      lastModified: bogusLastModified,
+    });
+    const strippedBatchRes = await parseBatchPhotosSerial([strippedFile], {
+      existingHashes: afterDel.hashes,
+      existingHashSources: afterDel.hashSources,
+      ocrSession: { recognize: async () => '' },
+      compressFn: async (f) => ({
+        blob: f,
+        mime: 'image/jpeg',
+        ext: 'jpg',
+        byteSize: f.size,
+        width: 1200,
+        height: 1600,
+        blobHash: 'stripped_hash',
+      }),
+    });
+    assert.equal(strippedBatchRes.duplicates.length, 0);
+    assert.equal(strippedBatchRes.items.length, 1);
+    assert.equal(strippedBatchRes.items[0].workDate, today);
+    assert.equal(strippedBatchRes.items[0].time, originalTime);
+
+    // 6. Full-width colon & 1-digit hour OCR parsing + EXIF-corroborated OCR consensus
+    assert.deepEqual(extractTimeCandidatesFromText('上班 8：05 打卡'), ['08:05']);
+    const consensusRes = buildParsedPhotoResult({
+      exif: { workDate: today, time: originalTime },
+      embeddedMeta: null,
+      ocrText: `${today} ${originalTime} 18:00`,
+    });
+    assert.equal(consensusRes.workDate, today);
+    assert.equal(consensusRes.time, originalTime);
+    assert.equal(consensusRes.timeUnrecognized, false);
+  });
+});
+
 
 
 

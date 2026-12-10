@@ -1,62 +1,62 @@
 /* ==========================================================================
-   打卡记工时 App — High-Contrast Industrial Minimalism
-   Crafted with unslop (CJK) + iOS HIG + Material Design 3 mobile ergonomics.
-   Canvas: #F5F6F8 | Card: #FFFFFF + 1px #E2E5EC | Accent: #F97316 Safety Orange
-   Ink: #111827 / #374151 / #6B7280 | Zero heavy shadows, zero gradients.
+   打卡记工时 App — Warm Studio Paper & Moss Teal (温润纸墨·苔青工作台)
+   Palette: Canvas #F7F5F0 | Card #FFFFFF + 1px #E5DFD5 | Primary #0F5C4D
+   Ink: #1C1917 / #44403C / #6E6861 | Motion: Emil Kowalski ease-out <= 300ms
    ========================================================================== */
 
 :root {
   color-scheme: light;
 
-  /* Industrial Neutral Ramp */
-  --bg-outer: #eceef2;
-  --bg-canvas: #f5f6f8;
+  /* Warm Studio Paper Neutral Ramp */
+  --bg-outer: #eae6dd;
+  --bg-canvas: #f7f5f0;
   --bg-card: #ffffff;
-  --bg-subtle: #f0f2f5;
-  --bg-hover: #f8f9fb;
+  --bg-subtle: #efece5;
+  --bg-hover: #f3f0e9;
   --bg-input: #ffffff;
 
-  /* High-Visibility Safety Orange Primary */
-  --primary: #f97316;
-  --primary-hover: #ea580c;
-  --primary-active: #c2410c;
+  /* Deep Moss Teal Primary (WCAG AA >= 7:1 with white ink) */
+  --primary: #0f5c4d;
+  --primary-hover: #0b4a3e;
   --primary-ink: #ffffff;
-  --primary-text: #c2410c;
-  --primary-soft: #fff7ed;
-  --primary-border: #fdba74;
+  --primary-text: #0d5244;
+  --primary-soft: #e8f3ef;
+  --primary-border: #b7d8ce;
 
-  /* 3-Tier High-Contrast Ink Ramp (WCAG AA >= 4.5:1) */
-  --ink: #111827;
-  --ink-secondary: #374151;
-  --ink-muted: #6b7280;
-  --ink-faint: #6b7280;
+  /* 3-Tier Warm Ink Ramp (WCAG AA >= 4.5:1) */
+  --ink: #1c1917;
+  --ink-secondary: #44403c;
+  --ink-muted: #6e6861;
 
-  /* Crisp 1px Architectural Hairlines */
-  --border: #e2e5ec;
-  --border-card: #e2e5ec;
-  --border-strong: #cbd2df;
+  /* Crisp 1px Warm Paper Hairlines */
+  --border: #e5dfd5;
+  --border-card: #e5dfd5;
+  --border-strong: #d1c9bc;
 
-  /* Semantic Industrial Status Palette (Always Paired With Labels/Badges) */
-  --red: #dc2626;
-  --red-hover: #b91c1c;
-  --red-soft: #fef2f2;
-  --red-border: #fecaca;
+  /* Semantic Status Palette (Always Paired With Text Labels/Badges) */
+  --red: #c23b2b;
+  --red-hover: #a12e20;
+  --red-soft: #fdf2f0;
+  --red-border: #f5c7c0;
 
-  --amber: #c2410c;
-  --amber-soft: #fff7ed;
-  --amber-border: #fdba74;
+  --amber: #b45309;
+  --amber-soft: #fef7ec;
+  --amber-border: #f4d09b;
 
-  --green: #15803d;
-  --green-soft: #f0fdf4;
-  --green-border: #bbf7d0;
+  --green: #0f5c4d;
+  --green-soft: #e8f3ef;
+  --green-border: #b7d8ce;
 
-  --indigo: #1e3a8a;
-  --indigo-soft: #eff6ff;
-  --indigo-border: #bfdbfe;
+  --indigo: #314e7a;
+  --indigo-soft: #eff4fa;
+  --indigo-border: #c3d4ec;
 
-  --rest: #6b7280;
-  --rest-soft: #f3f4f6;
-  --rest-border: #e2e5ec;
+  --rest: #6e6861;
+  --rest-soft: #f1efe9;
+  --rest-border: #e2ddd3;
+
+  /* Subtle Warm Surface Elevation */
+  --card-shadow: 0 1px 2px rgba(28, 25, 23, 0.04);
 
   /* Strict 4/8px Spacing Scale */
   --space-1: 4px;
@@ -67,30 +67,29 @@
   --space-6: 24px;
   --space-8: 32px;
 
-  /* Layout & Nested Radii (Industrial Precision) */
+  /* Layout & Nested Radii */
   --app-max-width: 480px;
-  --radius-xs: 4px;
-  --radius-sm: 8px;
-  --radius-md: 10px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 12px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
   --radius-pill: 999px;
 
-  /* Minimal Crisp Motion (Transform & Opacity Only, Ease-Out <= 300ms) */
+  /* Emil Kowalski Motion Tokens (Transform & Opacity Only, Ease-Out <= 300ms) */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --dur-quick: 100ms;
+  --dur-quick: 90ms;
   --dur-press: 120ms;
   --dur-modal: 180ms;
-  --dur-dropdown: 200ms;
+  --dur-dropdown: 190ms;
   --dur-sheet: 240ms;
 
   /* Native Offline CJK Typography */
   --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
     "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue",
     Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  /* Mobile Safe Areas (iPhone Notch/Dynamic Island/Home Bar + Android Gesture Bar) */
+  /* Mobile Safe Areas */
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
@@ -192,7 +191,6 @@ i {
 .home-hero-date,
 .home-hero-meta,
 .stat-value,
-.active-preview,
 .cal-month-title,
 .cal-day-num,
 .cal-hours,
@@ -215,7 +213,7 @@ input[type="number"] {
 }
 
 /* ==========================================================================
-   1. App Shell, Crisp Industrial Header, Main, Bottom Tab Bar & Toasts
+   1. App Shell, Header, Main, Bottom Tab Bar & Toasts
    ========================================================================== */
 
 html,
@@ -253,7 +251,9 @@ body,
   gap: var(--space-3);
   padding: calc(var(--space-3) + var(--safe-top)) calc(var(--space-4) + var(--safe-right))
     var(--space-3) calc(var(--space-4) + var(--safe-left));
-  background: var(--bg-card);
+  background: rgba(247, 245, 240, 0.94);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border-card);
 }
 
@@ -290,7 +290,7 @@ body,
   min-height: 44px;
   padding: var(--space-2) var(--space-3);
   border: 1px solid var(--border-card);
-  background: var(--bg-canvas);
+  background: var(--bg-card);
   color: var(--ink);
   font-size: 13px;
   font-weight: 600;
@@ -328,7 +328,7 @@ body,
   gap: var(--space-3);
 }
 
-/* Flush Industrial 3-Tab Bottom Bar with Safe-Area Clearance */
+/* Warm Paper 3-Tab Bottom Bar with Safe-Area Clearance */
 .tab-bar {
   position: fixed;
   left: 50%;
@@ -341,7 +341,9 @@ body,
   grid-template-columns: repeat(3, 1fr);
   align-items: stretch;
   gap: var(--space-1);
-  background: var(--bg-card);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
   border-top: 1px solid var(--border-card);
   padding: 6px calc(var(--space-2) + var(--safe-right))
     max(10px, calc(var(--space-2) + var(--safe-bottom)))
@@ -450,7 +452,7 @@ body,
   color: #ffffff;
 }
 
-/* Crisp High-Contrast Toasts */
+/* Crisp Non-Stacking Toasts */
 .toast-container {
   position: fixed;
   top: calc(var(--space-4) + var(--safe-top));
@@ -482,7 +484,7 @@ body,
   transform-origin: top center;
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
-  transition: opacity 240ms var(--ease-out), transform 240ms var(--ease-out);
+  transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out);
 }
 
 .toast.toast-replay {
@@ -522,7 +524,7 @@ body,
 }
 
 /* ==========================================================================
-   2. Home Tab — Industrial Timeclock Desk, Focal Tabular Ledger & Thumb Dock
+   2. Home Tab — Warm Paper Timeclock Desk, Tabular Ledger & Thumb Dock
    ========================================================================== */
 
 .home-hero {
@@ -531,6 +533,7 @@ body,
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   padding: var(--space-5);
   display: flex;
   flex-direction: column;
@@ -571,7 +574,7 @@ body,
   align-items: center;
   gap: 6px;
   padding: 3px 10px;
-  border-radius: var(--radius-xs);
+  border-radius: var(--radius-pill);
   font-size: 12px;
   font-weight: 700;
   line-height: 1.3;
@@ -643,13 +646,14 @@ body,
   color: var(--ink-muted);
 }
 
-/* Flat Architectural 3-Column Metrics Strip (Enlarged Tabular Focal Figures) */
+/* 3-Column Metrics Strip */
 .stats-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   padding: var(--space-4) var(--space-2);
 }
 
@@ -721,6 +725,7 @@ body,
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   overflow: hidden;
 }
 
@@ -755,7 +760,7 @@ body,
 .home-tool-btn svg {
   width: 18px;
   height: 18px;
-  color: var(--ink-muted);
+  color: var(--primary);
   flex: 0 0 18px;
 }
 
@@ -763,13 +768,14 @@ body,
   transform: scale(0.97);
 }
 
-/* Bottom Thumb-Zone Primary Action Dock (Single-Hand Ergonomics) */
+/* Bottom Thumb-Zone Primary Action Dock */
 .home-action-dock {
   margin-top: auto;
   padding: var(--space-4);
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -781,6 +787,8 @@ body,
   font-weight: 700;
   letter-spacing: 0.02em;
   border-radius: var(--radius-md);
+  transition: transform var(--dur-quick) var(--ease-out),
+    opacity var(--dur-quick) var(--ease-out);
 }
 
 .home-cta-secondary-row {
@@ -872,7 +880,7 @@ body,
   width: 100%;
 }
 
-/* Industrial Segmented Control */
+/* Warm Segmented Control */
 .lunch-bar {
   display: flex;
   flex-direction: column;
@@ -905,7 +913,7 @@ body,
   justify-content: center;
   min-height: 44px;
   padding: 6px 10px;
-  border-radius: 7px;
+  border-radius: 9px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-secondary);
@@ -935,6 +943,7 @@ body,
   background: var(--bg-card);
   border-color: var(--border-strong);
   color: var(--primary-text);
+  box-shadow: var(--card-shadow);
 }
 
 /* Candidate chips */
@@ -982,9 +991,9 @@ body,
 }
 
 .tag-last {
-  background: var(--primary-soft);
-  border-color: var(--primary-border);
-  color: var(--primary-text);
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber);
 }
 
 .tag-manual {
@@ -1000,7 +1009,7 @@ body,
 }
 
 /* ==========================================================================
-   4. Sheets, Modals, Forms & Collapsibles (Flat White + 1px #E2E5EC Borders)
+   4. Sheets, Modals, Forms & Collapsibles
    ========================================================================== */
 
 .sheet-backdrop {
@@ -1010,7 +1019,7 @@ body,
   width: 100%;
   max-width: 100vw;
   overflow: hidden;
-  background: rgba(17, 24, 39, 0.48);
+  background: rgba(28, 25, 23, 0.46);
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
@@ -1116,12 +1125,12 @@ body,
   min-height: 52px;
 }
 
-/* Center Modals (Flat Crisp Card + 1px Border) */
+/* Center Modals */
 .modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 140;
-  background: rgba(17, 24, 39, 0.52);
+  background: rgba(28, 25, 23, 0.5);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1188,7 +1197,7 @@ body,
 @keyframes sheet-up {
   from {
     opacity: 0;
-    transform: translate3d(0, 20px, 0) scale(0.95);
+    transform: translate3d(0, 18px, 0) scale(0.95);
   }
   to {
     opacity: 1;
@@ -1218,7 +1227,7 @@ body,
   }
 }
 
-/* Forms — Inputs >= 16px (prevents iOS Safari auto-zoom) & >= 48px touch target */
+/* Forms — Inputs >= 16px (prevents iOS Safari auto-zoom) & >= 46px touch target */
 .form-row {
   display: flex;
   flex-direction: column;
@@ -1304,7 +1313,7 @@ input[type="month"].input::-webkit-date-and-time-value {
 .textarea:focus {
   outline: none;
   border-color: var(--primary);
-  box-shadow: 0 0 0 2px rgba(249, 115, 22, 0.18);
+  box-shadow: 0 0 0 2px rgba(15, 92, 77, 0.16);
 }
 
 /* Collapsible Sections */
@@ -1353,26 +1362,19 @@ input[type="month"].input::-webkit-date-and-time-value {
 }
 
 /* ==========================================================================
-   5. Watermark Camera Stage, Fullscreen Overlay, Compact Preview & Photos
+   5. Watermark Camera Overlay, Subtle Beauty Preview, Direct Save & Photos
    ========================================================================== */
-
-.camera-stage {
-  position: relative;
-  width: 100%;
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  background: #111827;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-}
 
 .camera-video {
   width: 100%;
   max-height: 320px;
   object-fit: cover;
-  background: #111827;
+  background: #141210;
+}
+
+/* Subtle natural beauty preview (matches canvas capture; NEVER affects watermark overlay) */
+.camera-video-beauty {
+  filter: brightness(1.04) contrast(0.98) saturate(1.03);
 }
 
 .camera-watermark-overlay {
@@ -1387,7 +1389,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3) var(--space-2) var(--space-2);
   border-radius: var(--radius-sm);
-  background: rgba(17, 24, 39, 0.84);
+  background: rgba(20, 18, 16, 0.84);
   color: #ffffff;
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
@@ -1396,7 +1398,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   width: 3px;
   flex: 0 0 3px;
   border-radius: var(--radius-pill);
-  background: var(--primary);
+  background: #14b8a6;
 }
 
 .camera-wm-content {
@@ -1480,7 +1482,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   width: 100vw;
   height: 100dvh;
   z-index: 2000;
-  background: #000000;
+  background: #0d0c0b;
   color: #ffffff;
   display: flex;
   flex-direction: column;
@@ -1496,8 +1498,8 @@ input[type="month"].input::-webkit-date-and-time-value {
   gap: var(--space-2);
   padding: max(12px, var(--safe-top)) calc(12px + var(--safe-right)) 10px
     calc(12px + var(--safe-left));
-  background: #111827;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+  background: #171513;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 .camera-fs-status {
@@ -1517,13 +1519,20 @@ input[type="month"].input::-webkit-date-and-time-value {
   background: rgba(255, 255, 255, 0.12);
   color: #ffffff;
   min-height: 44px;
-  padding: 6px 14px;
+  padding: 6px 12px;
   border-radius: var(--radius-sm);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   white-space: nowrap;
   flex: 0 0 auto;
-  transition: transform var(--dur-press) var(--ease-out);
+  transition: transform var(--dur-press) var(--ease-out),
+    opacity var(--dur-press) var(--ease-out);
+}
+
+.camera-fs-btn.active {
+  background: rgba(15, 92, 77, 0.9);
+  border-color: #6ee7b7;
+  color: #ffffff;
 }
 
 .camera-fs-btn:active:not(:disabled) {
@@ -1535,7 +1544,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   position: relative;
   width: 100%;
   min-height: 0;
-  background: #000000;
+  background: #0d0c0b;
   overflow: hidden;
 }
 
@@ -1544,7 +1553,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   height: 100%;
   max-height: none;
   object-fit: cover;
-  background: #000000;
+  background: #0d0c0b;
 }
 
 .camera-video-mirrored {
@@ -1558,8 +1567,8 @@ input[type="month"].input::-webkit-date-and-time-value {
   gap: var(--space-3);
   padding: 14px calc(16px + var(--safe-right)) max(20px, calc(14px + var(--safe-bottom)))
     calc(16px + var(--safe-left));
-  background: #111827;
-  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  background: #171513;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 .camera-fs-controls {
@@ -1568,6 +1577,14 @@ input[type="month"].input::-webkit-date-and-time-value {
   align-items: center;
   gap: var(--space-3);
   width: 100%;
+}
+
+.camera-fs-controls > :first-child {
+  justify-self: start;
+}
+
+.camera-fs-controls > :last-child {
+  justify-self: end;
 }
 
 .camera-fs-shutter {
@@ -1587,7 +1604,7 @@ input[type="month"].input::-webkit-date-and-time-value {
 }
 
 .camera-fs-shutter:active:not(:disabled) {
-  transform: scale(0.94);
+  transform: scale(0.97);
 }
 
 /* Compact post-capture / gallery thumbnail preview card */
@@ -1609,7 +1626,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   border-radius: var(--radius-sm);
   overflow: hidden;
   border: 1px solid var(--border-card);
-  background: #111827;
+  background: #1c1917;
   cursor: pointer;
 }
 
@@ -1658,6 +1675,43 @@ input[type="month"].input::-webkit-date-and-time-value {
   line-height: 1.4;
 }
 
+/* Direct One-Tap Save-to-Album Button on Photo Thumbnails */
+.photo-direct-save-btn {
+  appearance: none;
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  z-index: 3;
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  background: rgba(15, 92, 77, 0.92);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.25;
+  padding: 4px 7px;
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: transform var(--dur-quick) var(--ease-out),
+    opacity var(--dur-quick) var(--ease-out);
+}
+
+.photo-direct-save-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.photo-save-path-hint {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  text-align: center;
+  line-height: 1.35;
+}
+
+.form-label .photo-save-path-hint {
+  text-align: right;
+}
+
 /* Crisp corner delete button with >= 44px touch halo */
 .photo-delete-btn {
   position: absolute;
@@ -1669,7 +1723,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   padding: 0;
   border-radius: 50%;
   border: 1px solid rgba(255, 255, 255, 0.36);
-  background: rgba(17, 24, 39, 0.84);
+  background: rgba(28, 25, 23, 0.84);
   color: #ffffff;
   font-size: 16px;
   font-weight: 700;
@@ -1688,7 +1742,7 @@ input[type="month"].input::-webkit-date-and-time-value {
 }
 
 .photo-delete-btn:active {
-  transform: scale(0.92);
+  transform: scale(0.97);
 }
 
 .photo-dup-warning {
@@ -1756,7 +1810,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   width: 100%;
   max-height: 300px;
   object-fit: contain;
-  background: #111827;
+  background: #141210;
   border-radius: var(--radius-md);
   -webkit-touch-callout: default !important;
   -webkit-user-select: auto !important;
@@ -1767,7 +1821,7 @@ input[type="month"].input::-webkit-date-and-time-value {
 .photo-viewer-stage {
   position: relative;
   width: 100%;
-  background: #111827;
+  background: #141210;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-card);
   overflow: hidden;
@@ -1779,7 +1833,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   width: 100%;
   max-height: 60dvh;
   object-fit: contain;
-  background: #111827;
+  background: #141210;
   border-radius: var(--radius-md);
   -webkit-touch-callout: default !important;
   -webkit-user-select: auto !important;
@@ -1882,7 +1936,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   max-width: calc(100% - 8px);
   z-index: 2;
   border: 1px solid rgba(255, 255, 255, 0.24);
-  background: rgba(17, 24, 39, 0.84);
+  background: rgba(28, 25, 23, 0.84);
   color: #ffffff;
   font-size: 11px;
   font-weight: 600;
@@ -1964,6 +2018,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   padding: var(--space-4);
   display: flex;
   flex-direction: column;
@@ -1975,7 +2030,7 @@ input[type="month"].input::-webkit-date-and-time-value {
 .batch-pending-card {
   background: var(--amber-soft);
   border: 1px solid var(--amber-border);
-  border-left: 4px solid var(--primary);
+  border-left: 4px solid var(--amber);
   border-radius: var(--radius-lg);
   padding: var(--space-4);
   display: flex;
@@ -2094,6 +2149,14 @@ input[type="month"].input::-webkit-date-and-time-value {
   flex: 0 0 72px;
 }
 
+.batch-item-row .photo-thumb .photo-direct-save-btn {
+  top: auto;
+  bottom: 4px;
+  left: 4px;
+  padding: 2px 5px;
+  font-size: 10.5px;
+}
+
 .batch-item-row .photo-thumb .photo-delete-btn {
   top: var(--space-1);
   right: var(--space-1);
@@ -2109,7 +2172,7 @@ input[type="month"].input::-webkit-date-and-time-value {
 .batch-overnight-banner {
   background: var(--amber-soft);
   border: 1px solid var(--amber-border);
-  border-left: 3px solid var(--primary);
+  border-left: 3px solid var(--amber);
   border-radius: var(--radius-sm);
   padding: var(--space-3);
   display: flex;
@@ -2120,7 +2183,7 @@ input[type="month"].input::-webkit-date-and-time-value {
 }
 
 /* ==========================================================================
-   7. Calendar Tab — Architectural Grid, Focal Tabular Summary & Clear Badges
+   7. Calendar Tab — Warm Paper Grid, Focal Tabular Summary & Clear Badges
    ========================================================================== */
 
 .cal-header {
@@ -2131,6 +2194,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   padding: var(--space-2);
 }
 
@@ -2148,6 +2212,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   padding: var(--space-3) var(--space-1);
   text-align: center;
   width: 100%;
@@ -2197,6 +2262,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   padding: var(--space-2);
   width: 100%;
   max-width: 100%;
@@ -2205,32 +2271,32 @@ input[type="month"].input::-webkit-date-and-time-value {
 }
 
 .cal-slide-from-right {
-  animation: cal-slide-in-right 220ms var(--ease-out);
+  animation: cal-slide-in-right 210ms var(--ease-out);
 }
 
 .cal-slide-from-left {
-  animation: cal-slide-in-left 220ms var(--ease-out);
+  animation: cal-slide-in-left 210ms var(--ease-out);
 }
 
 @keyframes cal-slide-in-right {
   from {
     opacity: 0;
-    transform: translate3d(32%, 0, 0);
+    transform: translate3d(28%, 0, 0) scale(0.95);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
 @keyframes cal-slide-in-left {
   from {
     opacity: 0;
-    transform: translate3d(-32%, 0, 0);
+    transform: translate3d(-28%, 0, 0) scale(0.95);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0);
+    transform: translate3d(0, 0, 0) scale(1);
   }
 }
 
@@ -2310,7 +2376,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   text-overflow: ellipsis;
 }
 
-/* Priority Semantic Badges: 缺(red) > 加(orange) > 班(green) > 调(indigo) > 休(neutral) */
+/* Priority Semantic Badges: 缺(red) > 加(amber) > 班(moss-teal) > 调(indigo) > 休(stone) */
 .badge-red {
   background: var(--red-soft);
   border-color: var(--red-border);
@@ -2368,7 +2434,7 @@ input[type="month"].input::-webkit-date-and-time-value {
 }
 
 /* ==========================================================================
-   8. Settings Tab — Uniform Rhythm White Cards, 1px Borders & Clean Lists
+   8. Settings Tab — Uniform Rhythm Cards, 1px Warm Borders & Clean Lists
    ========================================================================== */
 
 .settings-section {
@@ -2389,6 +2455,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   padding: var(--space-4);
   display: flex;
   flex-direction: column;
@@ -2473,6 +2540,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   padding: var(--space-4);
   font-size: 13px;
   line-height: 1.6;
@@ -2614,7 +2682,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   z-index: 220;
   width: 100vw;
   height: 100dvh;
-  background: #111827;
+  background: #141210;
   color: #ffffff;
   display: flex;
   flex-direction: column;
@@ -2633,7 +2701,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: #111827;
+  background: #141210;
   touch-action: manipulation;
   user-select: none;
   cursor: pointer;
@@ -2674,12 +2742,8 @@ input[type="month"].input::-webkit-date-and-time-value {
   flex-direction: column;
   gap: var(--space-2);
   padding: 12px 16px max(16px, calc(12px + var(--safe-bottom)));
-  background: #111827;
+  background: #171513;
   border-top: 1px solid rgba(255, 255, 255, 0.14);
-}
-
-.photo-lightbox-bottom .photo-spec-meta {
-  color: rgba(255, 255, 255, 0.78);
 }
 
 .photo-lightbox-actions {
@@ -2698,6 +2762,13 @@ input[type="month"].input::-webkit-date-and-time-value {
   background: rgba(255, 255, 255, 0.12);
   border-color: rgba(255, 255, 255, 0.2);
   color: #ffffff;
+}
+
+.photo-lightbox-path-hint {
+  font-size: 11.5px;
+  color: rgba(255, 255, 255, 0.72);
+  text-align: center;
+  line-height: 1.35;
 }
 
 /* PWA Install Card in Settings */
@@ -2802,7 +2873,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   }
 
   .header-refresh-btn:hover:not(:disabled) {
-    background: #ffedd5;
+    background: #d7ebe4;
   }
 
   .home-tool-btn:hover:not(:disabled) {
@@ -2811,6 +2882,10 @@ input[type="month"].input::-webkit-date-and-time-value {
 
   .photo-delete-btn:hover {
     background: var(--red);
+  }
+
+  .photo-direct-save-btn:hover:not(:disabled) {
+    background: var(--primary-hover);
   }
 }
 
@@ -2829,6 +2904,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   .header-refresh-btn:active:not(:disabled),
   .header-profile-btn:active:not(:disabled),
   .photo-patch-btn:active:not(:disabled),
+  .photo-direct-save-btn:active:not(:disabled),
   .photo-purpose-btn:active,
   .pill:active:not(:disabled),
   .cal-cell:active,

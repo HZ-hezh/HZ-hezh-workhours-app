@@ -15,6 +15,7 @@ import {
   hasNativePhotoSaver,
   ensureJpegFilename,
   getPhotoShareUiGuidance,
+  getPhotoSavePathLabel,
 } from '../core/media-share.js';
 
 const WEEKDAY_NAMES_SHORT = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
@@ -876,6 +877,7 @@ export function openPhotoViewer({
               <button type="button" class="btn btn-secondary btn-sm" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(guidance.downloadButtonLabel || '保存到相册')}</button>
               ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除</button>' : ''}
             </div>
+            <div class="photo-lightbox-path-hint" data-testid="photo-viewer-save-path">当前保存路径：${escapeHtml(getPhotoSavePathLabel())}</div>
           `
           : `
             <div class="photo-lightbox-actions">

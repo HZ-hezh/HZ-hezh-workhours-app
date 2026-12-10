@@ -24,7 +24,7 @@ export const OCR_INIT_FAILED_MESSAGE = '本地时间识别启动失败，请手�
 export const UNRECOGNIZED_TIME_MESSAGE = '未识别到拍摄时间，请手动选择';
 
 const DATE_CANDIDATE_RE = /(?<!\d)(\d{4})\s*([-./:])\s*(\d{1,2})\s*\2\s*(\d{1,2})(?!\d)/g;
-const TIME_CANDIDATE_RE = /(?<!\d)(?<!\d:)(\d{2})\s*:\s*(\d{2})(?::(\d{2}))?(?!\d)(?!:\d)/g;
+const TIME_CANDIDATE_RE = /(?<!\d)(?<!\d[:：])(\d{1,2})\s*[:：]\s*(\d{2})(?::(\d{2}))?(?!\d)(?!:\d)/g;
 const EXIF_RAW_DATETIME_RE =
   /^(\d{4})[-./:](\d{2})[-./:](\d{2})(?:[T\s]+(\d{2}):(\d{2})(?::(\d{2}))?)?/;
 const LOCATION_LABEL_RE =
@@ -138,7 +138,10 @@ function cleanLocationCandidate(raw) {
   if (!cleaned || cleaned.length < 2 || cleaned.length > 48) {
     return '';
   }
-  if (IGNORED_LOCATION_VALUES.has(cleaned.toLowerCase())) {
+  if (
+    IGNORED_LOCATION_VALUES.has(cleaned.toLowerCase()) ||
+    /^(?:未填写|未获取|定位中|暂未获取|定位失败|定位超时|当前离线)/.test(cleaned)
+  ) {
     return '';
   }
   return cleaned;
@@ -189,7 +192,7 @@ export function extractTimeCandidatesFromText(text) {
         continue;
       }
     }
-    const hhmm = `${match[1]}:${match[2]}`;
+    const hhmm = `${pad2(match[1])}:${match[2]}`;
     if (parseTimeToMinutes(hhmm) !== null && !seen.has(hhmm)) {
       seen.add(hhmm);
       results.push(hhmm);
@@ -1009,8 +1012,23 @@ export async function createLocalChiOcrSession(options = {}) {
 
 function resolvePrioritizedDateOrTime(watermarkValues, exifValues, embeddedValues) {
   // Build unified candidate list in strict priority order: PHOTO_META > OCR > EXIF
+  const embeddedMerged = mergeCandidates([], [], embeddedValues);
   const watermarkMerged = mergeCandidates([], watermarkValues, embeddedValues);
   const allMerged = mergeCandidates(exifValues, watermarkValues, embeddedValues);
+
+  // Case 0: Authoritative WHMETA (PHOTO_META) produced 1 exact value -> ALWAYS wins!
+  if (embeddedMerged.length === 1) {
+    const primaryValue = embeddedMerged[0].value;
+    const candidates = allMerged.map((c) =>
+      c.value === primaryValue ? c : { ...c, isSecondary: true },
+    );
+    return {
+      value: primaryValue,
+      candidates,
+      hasConflict: false,
+      hasSecondaryExif: candidates.some((c) => c.isSecondary && c.sources.includes('EXIF')),
+    };
+  }
 
   // Case 1: Embedded WHMETA + OCR watermark produced exactly 1 unique value -> Watermark wins!
   // EXIF (if different) stays in candidates as a secondary chip and NEVER overrides watermark.
@@ -1027,8 +1045,23 @@ function resolvePrioritizedDateOrTime(watermarkValues, exifValues, embeddedValue
     };
   }
 
-  // Case 2: Multiple distinct watermark values detected -> genuine watermark conflict -> leave empty
+  // Case 2: Multiple OCR values detected; if unambiguous EXIF corroborates exactly one of them, adopt that consensus
   if (watermarkMerged.length > 1) {
+    const exifMerged = mergeCandidates(exifValues, [], []);
+    if (exifMerged.length === 1) {
+      const corroborated = watermarkMerged.find((c) => c.value === exifMerged[0].value);
+      if (corroborated) {
+        const candidates = allMerged.map((c) =>
+          c.value === corroborated.value ? c : { ...c, isSecondary: true },
+        );
+        return {
+          value: corroborated.value,
+          candidates,
+          hasConflict: false,
+          hasSecondaryExif: false,
+        };
+      }
+    }
     return {
       value: null,
       candidates: allMerged,
@@ -1151,6 +1184,10 @@ export function buildParsedPhotoResult({
       : 'manual'
     : 'empty';
   const exifCoords = exifLocation?.exifCoords ? { ...exifLocation.exifCoords } : null;
+  const workerName =
+    typeof embeddedMeta?.workerName === 'string' ? embeddedMeta.workerName.trim() : '';
+  const embeddedPurpose =
+    typeof embeddedMeta?.purpose === 'string' ? embeddedMeta.purpose.trim() : '';
 
   return {
     workDate,
@@ -1166,6 +1203,8 @@ export function buildParsedPhotoResult({
     locationName,
     locationSource,
     locationCandidates,
+    workerName,
+    embeddedPurpose,
     exifCoords,
     ocrFailed: Boolean(ocrFailed),
     errorMessage: errorMessage ?? null,
@@ -1570,7 +1609,7 @@ async function acquireSharedOcrSession(lang, { baseUrl, initTimeoutMs } = {}) {
  */
 async function parsePhotoWithSession(
   fileOrBlob,
-  session,
+  sessionOrGetter,
   { savedLocations = [], getChiSession = null, signal = null } = {},
 ) {
   const embeddedMeta = await extractEmbeddedPhotoMeta(fileOrBlob);
@@ -1578,8 +1617,8 @@ async function parsePhotoWithSession(
   const exifLocation = await extractExifLocationData(fileOrBlob, savedLocations);
 
   let ocrText = '';
-  let ocrFailed = Boolean(session?.failed);
-  let errorMessage = session?.errorMessage ?? null;
+  let ocrFailed = false;
+  let errorMessage = null;
 
   const hasExactEmbeddedDateTime = Boolean(
     embeddedMeta &&
@@ -1588,25 +1627,29 @@ async function parsePhotoWithSession(
       normalizeTimeCandidate(embeddedMeta.time) !== null,
   );
 
-  if (session && !session.failed && !hasExactEmbeddedDateTime && !signal?.aborted) {
-    const ocrRes = await runMultiRegionWatermarkOcr(fileOrBlob, session, { signal });
-    if (ocrRes.error) {
+  if (!hasExactEmbeddedDateTime && !signal?.aborted) {
+    const session =
+      typeof sessionOrGetter === 'function' ? await sessionOrGetter() : sessionOrGetter;
+    if (session?.failed) {
       ocrFailed = true;
-      errorMessage = errorMessage || OCR_INIT_FAILED_MESSAGE;
-    } else {
-      ocrText = ocrRes.text;
+      errorMessage = session.errorMessage ?? OCR_INIT_FAILED_MESSAGE;
+    } else if (session && !signal?.aborted) {
+      const ocrRes = await runMultiRegionWatermarkOcr(fileOrBlob, session, { signal });
+      if (ocrRes.error) {
+        ocrFailed = true;
+        errorMessage = errorMessage || OCR_INIT_FAILED_MESSAGE;
+      } else {
+        ocrText = ocrRes.text;
+      }
     }
   }
 
-  // Run cropped-watermark Chinese location OCR (`chi_sim_fast`) ONLY when embedded WHMETA
-  // did not already provide a location and the environment supports canvas + worker.
+  // Run cropped-watermark Chinese location OCR (`chi_sim_fast`) ONLY when the photo is NOT
+  // an authoritative WHMETA watermark image (our own WHMETA already carries exact locationName,
+  // including empty '' when user left location blank, preventing OCR from misreading "地点：未填写").
   let watermarkLocationText = '';
-  const hasEmbeddedLocation = Boolean(
-    embeddedMeta &&
-      typeof embeddedMeta.locationName === 'string' &&
-      embeddedMeta.locationName.trim().length > 0,
-  );
-  if (!hasEmbeddedLocation && !signal?.aborted && typeof getChiSession === 'function') {
+  const hasAuthoritativeEmbeddedMeta = Boolean(embeddedMeta);
+  if (!hasAuthoritativeEmbeddedMeta && !signal?.aborted && typeof getChiSession === 'function') {
     const chiSession = await getChiSession();
     if (chiSession && !chiSession.failed) {
       watermarkLocationText = await runWatermarkLocationChiOcr(
@@ -1644,8 +1687,15 @@ async function parsePhotoWithSession(
 export async function parseSinglePhoto(fileOrBlob, options = {}) {
   const { savedLocations = [], baseUrl, initTimeoutMs, signal = null } = options ?? {};
   const contentHash = fileOrBlob ? await computeBlobHash(fileOrBlob) : null;
-  const session = await createLocalOcrSession({ baseUrl, initTimeoutMs, lang: 'eng' });
+  let session = null;
   let chiSession = null;
+
+  const getEngSession = async () => {
+    if (!session) {
+      session = await createLocalOcrSession({ baseUrl, initTimeoutMs, lang: 'eng' });
+    }
+    return session;
+  };
 
   const getChiSession = async () => {
     if (!chiSession) {
@@ -1655,7 +1705,7 @@ export async function parseSinglePhoto(fileOrBlob, options = {}) {
   };
 
   try {
-    const parsed = await parsePhotoWithSession(fileOrBlob, session, {
+    const parsed = await parsePhotoWithSession(fileOrBlob, getEngSession, {
       savedLocations,
       getChiSession,
       signal,
@@ -1665,7 +1715,9 @@ export async function parseSinglePhoto(fileOrBlob, options = {}) {
       contentHash,
     };
   } finally {
-    await session.terminate();
+    if (session) {
+      await session.terminate();
+    }
     if (chiSession) {
       await chiSession.terminate();
     }
@@ -1890,11 +1942,17 @@ export async function parseBatchPhotosSerial(
         batchSeenFiles.set(contentHash, fileName);
       }
 
-      if (!session) {
-        session = reuseWorkers
-          ? await acquireSharedOcrSession('eng', { baseUrl })
-          : await createLocalOcrSession({ baseUrl, lang: 'eng' });
-      }
+      const getEngSession = async () => {
+        if (signal?.aborted) {
+          return null;
+        }
+        if (!session) {
+          session = reuseWorkers
+            ? await acquireSharedOcrSession('eng', { baseUrl })
+            : await createLocalOcrSession({ baseUrl, lang: 'eng' });
+        }
+        return session;
+      };
 
       if (signal?.aborted) {
         cancelled = true;
@@ -1902,7 +1960,7 @@ export async function parseBatchPhotosSerial(
       }
 
       // Run the EXACT SAME offline recognition pipeline on the original file as parseSinglePhoto
-      const parsed = await parsePhotoWithSession(file, session, {
+      const parsed = await parsePhotoWithSession(file, getEngSession, {
         savedLocations,
         getChiSession,
         signal,

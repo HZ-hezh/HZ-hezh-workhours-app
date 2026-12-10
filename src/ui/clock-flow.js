@@ -47,6 +47,7 @@ import {
   blobToJpegDataUrl,
   buildWatermarkPhotoFilename,
   getPhotoShareUiGuidance,
+  getPhotoSavePathLabel,
 } from '../core/media-share.js';
 import {
   escapeHtml,
@@ -248,7 +249,7 @@ export function openPostCaptureShareSheet({
   });
   footerEl.appendChild(shareBtn);
 
-  // Direct Save-to-Album CTA (Capacitor native album -> iOS native share 存储图像 -> browser download)
+  // Direct Save-to-Album CTA (Capacitor native album -> Mobile PWA share 存储图像 -> pure ASCII download)
   const saveBtn = document.createElement('button');
   saveBtn.type = 'button';
   saveBtn.className = 'btn btn-secondary btn-block';
@@ -272,6 +273,12 @@ export function openPostCaptureShareSheet({
     }
   });
   footerEl.appendChild(saveBtn);
+
+  const savePathHint = document.createElement('div');
+  savePathHint.className = 'photo-save-path-hint';
+  savePathHint.dataset.testid = 'post-capture-save-path';
+  savePathHint.textContent = `当前保存路径：${getPhotoSavePathLabel()}`;
+  footerEl.appendChild(savePathHint);
 
   const doneBtn = document.createElement('button');
   doneBtn.type = 'button';
@@ -397,6 +404,7 @@ function openClockCaptureSheet(store, config) {
   let currentRawPhotoHash = null;
   let mediaStream = null;
   let currentFacingMode = 'user'; // 默认前置摄像头 ('user' | 'environment')
+  let beautyEnabled = true; // 轻度自然美颜（默认开启，可关，仅作用于画面不影响水印/OCR）
   let switchingCamera = false;
   let redrawSeq = 0;
   let closed = false;
@@ -420,7 +428,7 @@ function openClockCaptureSheet(store, config) {
       <button type="button" class="camera-fs-btn" data-role="flip-camera" data-testid="btn-flip-camera">翻转镜头</button>
     </div>
     <div class="camera-fs-viewport">
-      <video class="camera-video" autoplay playsinline muted></video>
+      <video class="camera-video camera-video-beauty" autoplay playsinline muted></video>
       <div class="camera-watermark-overlay" data-testid="camera-live-watermark">
         <div class="camera-wm-bar"></div>
         <div class="camera-wm-content">
@@ -445,7 +453,7 @@ function openClockCaptureSheet(store, config) {
       <div class="camera-fs-controls">
         <button type="button" class="camera-fs-btn" data-role="refresh-live-loc">刷新定位</button>
         <button type="button" class="camera-fs-shutter" data-role="snap-photo" data-testid="btn-snap-photo">拍照</button>
-        <span></span>
+        <button type="button" class="camera-fs-btn active" data-role="toggle-beauty" data-testid="btn-toggle-beauty" aria-pressed="true">美颜：开</button>
       </div>
     </div>
   `;
@@ -767,6 +775,7 @@ function openClockCaptureSheet(store, config) {
   const cameraLocStatusEl = cameraStageEl.querySelector('[data-role="camera-loc-status"]');
   const refreshLiveLocBtn = cameraStageEl.querySelector('[data-role="refresh-live-loc"]');
   const flipCameraBtn = cameraStageEl.querySelector('[data-role="flip-camera"]');
+  const toggleBeautyBtn = cameraStageEl.querySelector('[data-role="toggle-beauty"]');
   const cameraCalibrateTimeInput = cameraStageEl.querySelector('[data-role="camera-calibrate-time"]');
   const snapPhotoBtn = cameraStageEl.querySelector('[data-role="snap-photo"]');
   const closeCameraEditTimeBtn = cameraStageEl.querySelector('[data-role="close-camera-edit-time"]');
@@ -1558,8 +1567,8 @@ function openClockCaptureSheet(store, config) {
       stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: { ideal: facingMode },
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
+          width: { ideal: 1920, min: 1280 },
+          height: { ideal: 1080, min: 720 },
         },
         audio: false,
       });
@@ -1588,6 +1597,7 @@ function openClockCaptureSheet(store, config) {
     videoEl.srcObject = mediaStream;
     // Mirror front camera preview ONLY on <video>; watermark overlay stays upright & un-mirrored
     videoEl.classList.toggle('camera-video-mirrored', currentFacingMode === 'user');
+    videoEl.classList.toggle('camera-video-beauty', beautyEnabled);
     await videoEl.play().catch(() => {});
     return true;
   }
@@ -1601,7 +1611,7 @@ function openClockCaptureSheet(store, config) {
       syncTimeUnrecognizedHint();
     }
 
-    // Start live geolocation + reverse geocoding immediately in parallel with camera open
+    // Start live geolocation + reverse geocoding immediately in parallel (non-blocking)
     refreshLiveLocation({ force: !silentIfUnavailable });
 
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -1614,12 +1624,21 @@ function openClockCaptureSheet(store, config) {
       return false;
     }
 
+    // Mount fullscreen camera viewfinder IMMEDIATELY ("秒开") while camera stream & GPS warm up in background
+    cameraOpen = true;
+    videoEl.classList.toggle('camera-video-mirrored', currentFacingMode === 'user');
+    videoEl.classList.toggle('camera-video-beauty', beautyEnabled);
+    if (!cameraStageEl.parentNode) {
+      document.body.appendChild(cameraStageEl);
+    }
+    syncTimeInputLockState();
+    updateLiveWatermarkOverlay();
+
     try {
       const ok = await startCameraStreamForFacing(currentFacingMode);
-      if (!ok) return false;
-      cameraOpen = true;
-      if (!cameraStageEl.parentNode) {
-        document.body.appendChild(cameraStageEl);
+      if (!ok) {
+        stopCameraStream();
+        return false;
       }
       syncTimeInputLockState();
       updateLiveWatermarkOverlay();
@@ -1676,6 +1695,16 @@ function openClockCaptureSheet(store, config) {
     });
   }
 
+  if (toggleBeautyBtn) {
+    toggleBeautyBtn.addEventListener('click', () => {
+      beautyEnabled = !beautyEnabled;
+      videoEl.classList.toggle('camera-video-beauty', beautyEnabled);
+      toggleBeautyBtn.classList.toggle('active', beautyEnabled);
+      toggleBeautyBtn.setAttribute('aria-pressed', beautyEnabled ? 'true' : 'false');
+      toggleBeautyBtn.textContent = beautyEnabled ? '美颜：开' : '美颜：关';
+    });
+  }
+
   if (refreshLiveLocBtn) {
     refreshLiveLocBtn.addEventListener('click', () => {
       userEditedLocation = false;
@@ -1704,9 +1733,10 @@ function openClockCaptureSheet(store, config) {
 
   snapPhotoBtn.addEventListener('click', async () => {
     try {
-      // Front camera mirrors ONLY the clean scene frame before watermark baking; watermark text is NEVER mirrored
+      // Front camera mirrors & subtle beauty apply ONLY to the clean scene frame before watermark baking
       const nextClean = await captureVideoFrameAsCleanImage(videoEl, {
         mirrorHorizontal: currentFacingMode === 'user',
+        beauty: beautyEnabled,
       });
       stopCameraStream();
       if (closed) {
