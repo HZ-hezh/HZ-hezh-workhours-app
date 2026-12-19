@@ -10,6 +10,7 @@ import {
   createRuleSnapshot,
 } from '../core/calc.js';
 import { CSV_PRECISION_NOTE } from '../core/export.js';
+import { validatePlausibleWorkDate } from '../core/photo-parse.js';
 import {
   getStorageQuotaEstimate,
   getActiveProfile,
@@ -168,6 +169,30 @@ export function formatRestoreErrorsChinese(errors) {
   }
 
   return reasons.size > 0 ? Array.from(reasons).join('') : fallbackMsg;
+}
+
+/**
+ * Picks the default CSV export month while preventing out-of-range future/old
+ * anomaly months (e.g. 2086-12) from hijacking the default selection.
+ * Abnormal months stay visible inside `availableMonths` for manual inspection/export.
+ */
+export function selectDefaultCsvMonth(
+  availableMonths,
+  monthCountMap,
+  currentAppMonth,
+  nowMs = Date.now(),
+) {
+  const safeList = Array.isArray(availableMonths) ? availableMonths : [];
+  const plausibleMonths = safeList.filter(
+    (ym) =>
+      typeof ym === 'string' &&
+      /^\d{4}-\d{2}$/.test(ym) &&
+      validatePlausibleWorkDate(`${ym}-01`, nowMs).plausible,
+  );
+  const latestPlausibleWithRecords = plausibleMonths.find(
+    (m) => (monthCountMap?.get(m) || 0) > 0,
+  );
+  return latestPlausibleWithRecords || currentAppMonth;
 }
 
 /**
@@ -820,8 +845,12 @@ export function renderSettingsTab(containerEl, store) {
   }
   const availableMonths = Array.from(monthCountMap.keys()).sort((a, b) => (a < b ? 1 : -1));
   if (!settingsUiState.csvMonthEdited || !monthCountMap.has(settingsUiState.csvMonth)) {
-    const latestWithRecords = availableMonths.find((m) => (monthCountMap.get(m) || 0) > 0);
-    settingsUiState.csvMonth = latestWithRecords || currentAppMonth;
+    settingsUiState.csvMonth = selectDefaultCsvMonth(
+      availableMonths,
+      monthCountMap,
+      currentAppMonth,
+      getLiveNowMs(store),
+    );
   }
 
   const exportCard = document.createElement('div');

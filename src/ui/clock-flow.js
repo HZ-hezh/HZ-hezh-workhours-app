@@ -58,8 +58,28 @@ import {
   openPhotoViewer,
   renderLunchPresetBar,
   formatBytes,
+  formatCandidateSourcesLabel,
   formatChineseWeekday,
 } from './components.js';
+
+/**
+ * Resolves the canonical takenTime stored for a gallery photo.
+ * User-edited form time ALWAYS overrides stale parsedTime so record clockIn/clockOut
+ * and photo thumbnail takenTime never diverge.
+ */
+export function resolveGalleryPhotoTakenTime({
+  parsedTime = null,
+  activeTime = null,
+  userEditedTime = false,
+} = {}) {
+  if (userEditedTime && parseTimeToMinutes(activeTime) !== null) {
+    return activeTime;
+  }
+  if (parseTimeToMinutes(parsedTime) !== null) {
+    return parsedTime;
+  }
+  return parseTimeToMinutes(activeTime) !== null ? activeTime : null;
+}
 
 const CLOCK_OUT_QUICK_NOTES = ['提前下班', '下雨停工', '半天收工'];
 const COMP_OFF_REST_QUICK_NOTES = ['调休', '倒休', '事假'];
@@ -413,6 +433,7 @@ function openClockCaptureSheet(store, config) {
   // Gallery parsing state
   let parsedCandidates = null;
   let parsingGallery = false;
+  let galleryDateNeedsConfirm = false;
 
   store.beginDraft('clock-flow');
 
@@ -810,7 +831,7 @@ function openClockCaptureSheet(store, config) {
     if (cameraCalibrateTimeInput && document.activeElement !== cameraCalibrateTimeInput) {
       cameraCalibrateTimeInput.value = nextHHMM;
     }
-    if (preparedPhoto && photoMode === 'direct') {
+    if (preparedPhoto && (photoMode === 'direct' || photoMode === 'gallery')) {
       preparedPhoto.takenTime = nextHHMM;
     }
   }
@@ -1298,12 +1319,144 @@ function openClockCaptureSheet(store, config) {
       return;
     }
 
+    galleryParseBox.innerHTML = '';
+    let hasContent = false;
+
     if (parsedCandidates?.ocrFailed && parsedCandidates?.errorMessage) {
-      galleryParseBox.innerHTML = `<div style="font-size:12.5px;color:var(--ink-muted);">${escapeHtml(parsedCandidates.errorMessage)}</div>`;
+      const errEl = document.createElement('div');
+      errEl.style.fontSize = '12.5px';
+      errEl.style.color = 'var(--ink-muted)';
+      errEl.textContent = parsedCandidates.errorMessage;
+      galleryParseBox.appendChild(errEl);
+      hasContent = true;
+    }
+
+    const anomaly = parsedCandidates?.dateAnomaly || null;
+    const conflictReason = parsedCandidates?.dateConflictReason || null;
+    const dateList = Array.isArray(parsedCandidates?.dateCandidates)
+      ? parsedCandidates.dateCandidates
+      : [];
+    const timeList = Array.isArray(parsedCandidates?.timeCandidates)
+      ? parsedCandidates.timeCandidates
+      : [];
+    const shouldWarnDate = Boolean(
+      anomaly ||
+        conflictReason ||
+        (allowEditWorkDate && parsedCandidates && !parsedCandidates.workDate),
+    );
+
+    if (shouldWarnDate) {
+      const warnEl = document.createElement('div');
+      warnEl.className = 'inline-time-warn';
+      warnEl.dataset.testid = 'gallery-date-warning';
+      if (anomaly?.value) {
+        const reasonLabel =
+          anomaly.reason === 'future_date'
+            ? '未来年份'
+            : anomaly.reason === 'too_old'
+              ? '过旧年份'
+              : '异常日期';
+        warnEl.textContent = `识别到异常日期 ${anomaly.value}（${reasonLabel}），已阻止自动填充，请核对并确认打卡日期`;
+      } else if (conflictReason === 'ocr_exif_date_mismatch') {
+        warnEl.textContent = '水印识别日期与照片拍摄日期不一致，请核对并确认打卡日期';
+      } else if (conflictReason === 'multiple_ocr_dates' || conflictReason === 'multiple_exif_dates') {
+        warnEl.textContent = '识别到多个候选日期，请核对并确认打卡日期';
+      } else {
+        warnEl.textContent = `未识别到照片日期，当前为 ${workDate}，请核对并确认`;
+      }
+      galleryParseBox.appendChild(warnEl);
+      hasContent = true;
+
+      if (allowEditWorkDate && dateList.length > 0) {
+        const chipsWrap = document.createElement('div');
+        chipsWrap.className = 'candidate-chips';
+        for (const c of dateList) {
+          if (!c?.value || !isValidDateString(c.value)) continue;
+          const chip = document.createElement('button');
+          chip.type = 'button';
+          chip.className = `pill${!galleryDateNeedsConfirm && workDate === c.value ? ' active' : ''}`;
+          chip.dataset.testid = 'gallery-date-candidate';
+          chip.dataset.candDate = c.value;
+          if (c.isAnomaly) chip.dataset.anomaly = 'true';
+          const srcLabel = formatCandidateSourcesLabel(c.sources, {
+            isSecondary: Boolean(c.isSecondary),
+          });
+          chip.textContent = c.isAnomaly
+            ? `${c.value} · ${srcLabel}（日期异常）`
+            : `${c.value} · ${srcLabel}`;
+          chip.addEventListener('click', () => {
+            userEditedDate = true;
+            galleryDateNeedsConfirm = false;
+            workDate = c.value;
+            workDateInput.value = c.value;
+            if (!targetRecord) {
+              const latestState = store.getState();
+              draftRuleSnapshot = resolveRuleSnapshotForDate(workDate, {
+                defaultRuleSnapshot: latestState.settings?.defaultRuleSnapshot || DEFAULT_RULE_SNAPSHOT,
+                dayOverrides: latestState.dayOverrides || {},
+                weekendWorkMode: latestState.settings?.weekendWorkMode || 'overtime',
+              });
+            }
+            updateLivePreview();
+            updateLiveWatermarkOverlay();
+            renderGalleryParseBox();
+          });
+          chipsWrap.appendChild(chip);
+        }
+        if (chipsWrap.childNodes.length > 0) {
+          galleryParseBox.appendChild(chipsWrap);
+        }
+      }
+
+      if (allowEditWorkDate && galleryDateNeedsConfirm) {
+        const confirmDateBtn = document.createElement('button');
+        confirmDateBtn.type = 'button';
+        confirmDateBtn.className = 'btn btn-secondary btn-sm';
+        confirmDateBtn.dataset.testid = 'btn-confirm-gallery-date';
+        confirmDateBtn.textContent = `确认使用当前日期（${workDate}）`;
+        confirmDateBtn.addEventListener('click', () => {
+          userEditedDate = true;
+          galleryDateNeedsConfirm = false;
+          renderGalleryParseBox();
+        });
+        galleryParseBox.appendChild(confirmDateBtn);
+      }
+    }
+
+    if (timeList.length > 1) {
+      const timeChipsWrap = document.createElement('div');
+      timeChipsWrap.className = 'candidate-chips';
+      const activeTimeVal = isStartMode ? clockInTime : clockOutTime;
+      for (const c of timeList) {
+        if (!c?.value || parseTimeToMinutes(c.value) === null) continue;
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = `pill${activeTimeVal === c.value ? ' active' : ''}`;
+        chip.dataset.testid = 'gallery-time-candidate';
+        chip.textContent = `${c.value} · ${formatCandidateSourcesLabel(c.sources, { isSecondary: Boolean(c.isSecondary) })}`;
+        chip.addEventListener('click', () => {
+          clockTimeSource.setGalleryTime(c.value);
+          userEditedTime = true;
+          if (syncLiveTimeBtn) setVisible(syncLiveTimeBtn, true);
+          applyCanonicalActiveTime(c.value);
+          syncTimeUnrecognizedHint();
+          syncTimeInputLockState();
+          updateLivePreview();
+          updateLiveWatermarkOverlay();
+          renderGalleryParseBox();
+        });
+        timeChipsWrap.appendChild(chip);
+      }
+      if (timeChipsWrap.childNodes.length > 0) {
+        galleryParseBox.appendChild(timeChipsWrap);
+        hasContent = true;
+      }
+    }
+
+    if (hasContent) {
       setVisible(galleryParseBox, true);
       galleryParseBox.style.display = 'flex';
     } else {
-      galleryParseBox.innerHTML = '';
       setVisible(galleryParseBox, false);
     }
 
@@ -1368,6 +1521,7 @@ function openClockCaptureSheet(store, config) {
     photoMode = 'none';
     preparedPhoto = null;
     parsedCandidates = null;
+    galleryDateNeedsConfirm = false;
     currentRawPhotoHash = null;
     clockTimeSource.onPhotoCleared();
     timeLockedByPhoto = false;
@@ -1477,16 +1631,24 @@ function openClockCaptureSheet(store, config) {
 
       const parsed = await parseSinglePhoto(file, {
         savedLocations: store.getState().locations || [],
+        nowMs: getEffectiveCameraNowMs(),
       });
       if (closed) return;
       parsingGallery = false;
       parsedCandidates = parsed;
 
-      // Auto-fill date when recognized
-      if (allowEditWorkDate && parsed.workDate && isValidDateString(parsed.workDate)) {
-        userEditedDate = true;
-        workDate = parsed.workDate;
-        workDateInput.value = parsed.workDate;
+      // Auto-fill date ONLY when plausible and conflict-free; otherwise force explicit user confirmation
+      if (parsed.workDate && isValidDateString(parsed.workDate)) {
+        galleryDateNeedsConfirm = false;
+        if (allowEditWorkDate) {
+          userEditedDate = true;
+          workDate = parsed.workDate;
+          workDateInput.value = parsed.workDate;
+        }
+      } else if (allowEditWorkDate) {
+        galleryDateNeedsConfirm = true;
+      } else {
+        galleryDateNeedsConfirm = false;
       }
 
       // Bug #1 / v2 Req 1 fix: NEVER fall back to current time or file.lastModified!
@@ -1607,6 +1769,7 @@ function openClockCaptureSheet(store, config) {
     setVisible(photoDupWarningEl, false);
     if (photoMode === 'gallery') {
       photoMode = 'none';
+      galleryDateNeedsConfirm = false;
       setVisible(galleryParseBox, false);
       syncTimeUnrecognizedHint();
     }
@@ -1757,6 +1920,7 @@ function openClockCaptureSheet(store, config) {
       releaseCleanImage();
       cleanImage = nextClean;
       photoMode = 'direct';
+      galleryDateNeedsConfirm = false;
       currentRawPhotoHash = null;
       parsedCandidates = null;
       setVisible(galleryParseBox, false);
@@ -1837,6 +2001,7 @@ function openClockCaptureSheet(store, config) {
   workDateInput.addEventListener('change', () => {
     if (isValidDateString(workDateInput.value)) {
       userEditedDate = true;
+      galleryDateNeedsConfirm = false;
       workDate = workDateInput.value;
       if (!targetRecord) {
         const latestState = store.getState();
@@ -1848,6 +2013,7 @@ function openClockCaptureSheet(store, config) {
       }
       updateLivePreview();
       updateLiveWatermarkOverlay();
+      renderGalleryParseBox();
       triggerWatermarkRedraw();
     }
   });
@@ -1954,6 +2120,11 @@ function openClockCaptureSheet(store, config) {
   async function submitPrimary() {
     if (submitting || store.getState().saving) return;
 
+    if (photoMode === 'gallery' && allowEditWorkDate && galleryDateNeedsConfirm) {
+      showToast('请先核对并确认照片的打卡日期', 'warning', 3600);
+      return;
+    }
+
     if (!isValidDateString(workDate)) {
       showToast('请选择有效的打卡日期', 'error');
       return;
@@ -2011,7 +2182,11 @@ function openClockCaptureSheet(store, config) {
           takenTime:
             photoMode === 'direct'
               ? getActiveWatermarkTime()
-              : preparedPhoto.takenTime || activeTimeForRecord || null,
+              : resolveGalleryPhotoTakenTime({
+                  parsedTime: preparedPhoto.takenTime,
+                  activeTime: activeTimeForRecord,
+                  userEditedTime,
+                }),
         }
       : null;
 

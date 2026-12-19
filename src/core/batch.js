@@ -12,6 +12,7 @@ import {
   detectLunchPreset,
   calcWorkHours,
 } from './calc.js';
+import { validatePlausibleWorkDate } from './photo-parse.js';
 
 export const CONFLICT_POLICIES = Object.freeze({
   CREATE: 'create',
@@ -68,6 +69,9 @@ function cloneItem(item, overrides = {}) {
   }
   if (next.photoMeta && typeof next.photoMeta === 'object' && !Array.isArray(next.photoMeta)) {
     next.photoMeta = { ...next.photoMeta };
+  }
+  if (next.dateAnomaly && typeof next.dateAnomaly === 'object' && !Array.isArray(next.dateAnomaly)) {
+    next.dateAnomaly = { ...next.dateAnomaly };
   }
   return next;
 }
@@ -190,7 +194,21 @@ function deriveDayLocationFromItems(items = []) {
   };
 }
 
-function getPendingReason(item, { autoArchiveDateOnly = false } = {}) {
+function getPendingReason(item, { autoArchiveDateOnly = false, nowMs = Date.now() } = {}) {
+  if (item.dateConfirmedByUser !== true) {
+    if (item.dateAnomaly || item.dateConflictReason === 'abnormal_date') {
+      return 'abnormal_date';
+    }
+    if (item.dateConflictReason === 'ocr_exif_date_mismatch') {
+      return 'date_conflict';
+    }
+    if (
+      isValidDateString(item.workDate) &&
+      !validatePlausibleWorkDate(item.workDate, nowMs).plausible
+    ) {
+      return 'abnormal_date';
+    }
+  }
   if (autoArchiveDateOnly) {
     if (!isValidDateString(item.workDate)) {
       return Array.isArray(item.dateCandidates) && item.dateCandidates.length > 1
@@ -572,6 +590,10 @@ export function buildBatchImportPlan(items, options = {}) {
   }
 
   const autoArchiveDateOnly = Boolean(options.autoArchiveDateOnly);
+  const nowMs =
+    typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
   const pendingItems = [];
   const groupedItems = new Map();
 
@@ -580,7 +602,7 @@ export function buildBatchImportPlan(items, options = {}) {
       throw new TypeError('Each batch item must be an object');
     }
 
-    const pendingReason = getPendingReason(rawItem, { autoArchiveDateOnly });
+    const pendingReason = getPendingReason(rawItem, { autoArchiveDateOnly, nowMs });
     if (pendingReason !== null) {
       pendingItems.push(cloneItem(rawItem, { pendingReason }));
       continue;
@@ -986,6 +1008,10 @@ export function resolvePendingBatchItem(
     workDate,
     time: normalizedTime,
     hasConflict: false,
+    dateAnomaly: null,
+    dateConflictReason: null,
+    needsDateReview: false,
+    dateConfirmedByUser: true,
     isOvernightMerged: false,
     role: asAttachment ? ITEM_ROLES.ATTACHMENT : ITEM_ROLES.CLOCK_IN,
   });
@@ -1131,6 +1157,10 @@ export function mergeBatchItemsIntoPlan(existingPlan, newItems, options = {}) {
     options.autoArchiveDateOnly !== undefined
       ? Boolean(options.autoArchiveDateOnly)
       : Boolean(existingPlan.autoArchiveDateOnly);
+  const nowMs =
+    typeof options.nowMs === 'number' && Number.isFinite(options.nowMs)
+      ? options.nowMs
+      : Date.now();
 
   const appendedPending = [];
   const newGroupedByDate = new Map();
@@ -1139,7 +1169,7 @@ export function mergeBatchItemsIntoPlan(existingPlan, newItems, options = {}) {
     if (!rawItem || typeof rawItem !== 'object') {
       throw new TypeError('Each batch item must be an object');
     }
-    const pendingReason = getPendingReason(rawItem, { autoArchiveDateOnly });
+    const pendingReason = getPendingReason(rawItem, { autoArchiveDateOnly, nowMs });
     if (pendingReason !== null) {
       appendedPending.push(cloneItem(rawItem, { pendingReason }));
       continue;
@@ -1331,6 +1361,11 @@ export function updateBatchItemFields(
       ? normalizeLocationSource(nextLocationName, locationSource)
       : sourceItem.locationSource;
 
+  const dateConfirmed =
+    workDate !== undefined && isValidDateString(nextWorkDate)
+      ? true
+      : Boolean(sourceItem.dateConfirmedByUser);
+
   const { pendingReason: _removedReason, ...restSource } = sourceItem;
   const updatedItem = cloneItem(restSource, {
     workDate: nextWorkDate,
@@ -1338,6 +1373,14 @@ export function updateBatchItemFields(
     locationName: nextLocationName,
     locationSource: nextLocationSource,
     hasConflict: false,
+    ...(dateConfirmed
+      ? {
+          dateAnomaly: null,
+          dateConflictReason: null,
+          needsDateReview: false,
+          dateConfirmedByUser: true,
+        }
+      : {}),
     isOvernightMerged: sourceDate && nextWorkDate === sourceDate ? Boolean(sourceItem.isOvernightMerged) : false,
     needsTimeAdjust: parseTimeToMinutes(nextTime) === null,
   });

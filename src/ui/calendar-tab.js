@@ -56,6 +56,7 @@ import {
   renderLunchPresetBar,
   formatMinutesBrief,
   formatBytes,
+  formatCandidateSourcesLabel,
   formatChineseWeekday,
 } from './components.js';
 
@@ -625,6 +626,26 @@ export function openDayDetailDrawer(store, workDate) {
     }
 
     const parts = [];
+    if (parsed.dateAnomaly?.value) {
+      const reasonLabel =
+        parsed.dateAnomaly.reason === 'future_date'
+          ? '未来年份'
+          : parsed.dateAnomaly.reason === 'too_old'
+            ? '过旧年份'
+            : '异常日期';
+      parts.push(
+        `<div class="inline-time-warn" data-testid="day-photo-date-anomaly">识别到异常日期 ${escapeHtml(parsed.dateAnomaly.value)}（${reasonLabel}），已按人工选择保存</div>`,
+      );
+    } else if (
+      parsed.dateConflictReason === 'ocr_exif_date_mismatch' ||
+      parsed.dateConflictReason === 'multiple_ocr_dates' ||
+      parsed.dateConflictReason === 'multiple_exif_dates'
+    ) {
+      parts.push(
+        `<div class="inline-time-warn" data-testid="day-photo-date-conflict">照片水印日期与拍摄时间不一致，请核对</div>`,
+      );
+    }
+
     if (parsed.workDate && parsed.workDate !== workDate) {
       parts.push(
         `<div class="inline-time-warn" style="color:var(--ink-muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap;" data-testid="day-photo-recognized-date"><span>照片日期为 <strong>${escapeHtml(parsed.workDate)}</strong>${savedToDate === parsed.workDate ? '（已归档至该日）' : ''}</span><button type="button" class="btn btn-ghost btn-sm" style="min-height:44px;padding:4px 12px;" data-jump-date="${escapeHtml(parsed.workDate)}">打开该日</button></div>`,
@@ -696,7 +717,7 @@ export function openDayDetailDrawer(store, workDate) {
       renderDayPhotoParseBox(null, { parsing: true });
       const parsed = await parseSinglePhoto(file, {
         savedLocations: store.getState().locations || [],
-        nowMs: Date.now(),
+        nowMs: getLiveNowMs(store),
       });
       if (closed) return;
 
@@ -715,6 +736,43 @@ export function openDayDetailDrawer(store, workDate) {
       }
 
       const seg = draftSegments.find((s) => s.id === attachTarget.segmentId);
+      const slotTime = attachTarget.slot === 'in' ? seg?.clockIn : seg?.clockOut;
+      let finalTakenTime = recognizedTime || slotTime || null;
+      if (
+        recognizedTime &&
+        parseTimeToMinutes(slotTime) !== null
+      ) {
+        const recMin = parseTimeToMinutes(recognizedTime);
+        const slotMin = parseTimeToMinutes(slotTime);
+        const rawDiff = Math.abs(recMin - slotMin);
+        const diffMins = Math.min(rawDiff, 1440 - rawDiff);
+        if (diffMins > 5) {
+          const timeChoice = await openChoiceDialog({
+            title: '照片识别时间与班次时间差异较大',
+            message: `识别到照片时间为 ${recognizedTime}，但当前${slotLabel}班次时间为 ${slotTime}（相差 ${diffMins} 分钟）。请选择该照片显示的时间：`,
+            choices: [
+              {
+                label: `保留班次时间 ${slotTime}（推荐）`,
+                value: 'slot',
+                primary: true,
+                dataTestId: 'patch-time-keep-slot',
+              },
+              {
+                label: `使用照片识别时间 ${recognizedTime}`,
+                value: 'recognized',
+                dataTestId: 'patch-time-use-recognized',
+              },
+            ],
+            cancelText: '取消',
+          });
+          if (!timeChoice || closed) {
+            renderDayPhotoParseBox(null);
+            return;
+          }
+          finalTakenTime = timeChoice === 'recognized' ? recognizedTime : slotTime;
+        }
+      }
+
       const effectiveLoc = parsed.locationName || draftLocationName.trim() || '';
 
       await store.attachPhotoToSegmentSlot({
@@ -734,7 +792,7 @@ export function openDayDetailDrawer(store, workDate) {
           height: compressed.height,
           contentHash: rawHash,
           blobHash: compressed.blobHash || null,
-          takenTime: recognizedTime || (attachTarget.slot === 'in' ? seg?.clockIn : seg?.clockOut) || null,
+          takenTime: finalTakenTime,
           locationName: effectiveLoc,
           workerName: draftWorkerName.trim(),
         },
@@ -1964,7 +2022,7 @@ export function openDayDetailDrawer(store, workDate) {
       renderDayPhotoParseBox(null, { parsing: true });
       const parsed = await parseSinglePhoto(file, {
         savedLocations: store.getState().locations || [],
-        nowMs: Date.now(),
+        nowMs: getLiveNowMs(store),
       });
       if (closed) return;
 
@@ -1973,8 +2031,64 @@ export function openDayDetailDrawer(store, workDate) {
       const recognizedDate =
         parsed.workDate && isValidDateString(parsed.workDate) ? parsed.workDate : null;
 
+      const hasDateAnomaly = Boolean(parsed.dateAnomaly);
+      const hasDateMismatch =
+        parsed.dateConflictReason === 'ocr_exif_date_mismatch' ||
+        parsed.dateConflictReason === 'multiple_ocr_dates' ||
+        parsed.dateConflictReason === 'multiple_exif_dates';
+      const anomalyMatchesOpenedDate =
+        !hasDateMismatch &&
+        hasDateAnomaly &&
+        parsed.dateAnomaly.value === workDate &&
+        (Array.isArray(parsed.dateCandidates) ? parsed.dateCandidates : []).every(
+          (c) => c && c.value === workDate,
+        );
+
       let targetDate = workDate;
-      if (recognizedDate && recognizedDate !== workDate) {
+      if ((hasDateAnomaly || hasDateMismatch) && !anomalyMatchesOpenedDate) {
+        const candidates = Array.isArray(parsed.dateCandidates) ? parsed.dateCandidates : [];
+        const choices = [
+          {
+            label: `仍保存到当前日期 ${workDate}`,
+            value: `date:${workDate}`,
+            primary: true,
+            dataTestId: 'day-photo-save-current-date',
+          },
+        ];
+        for (const c of candidates) {
+          if (!c || c.isAnomaly || !isValidDateString(c.value) || c.value === workDate) continue;
+          const srcLabel = formatCandidateSourcesLabel(c.sources, {
+            isSecondary: Boolean(c.isSecondary),
+          });
+          choices.push({
+            label: `保存到 ${c.value}（${srcLabel}）`,
+            value: `date:${c.value}`,
+            primary: false,
+            dataTestId: 'day-photo-save-candidate-date',
+          });
+        }
+        const detailDesc = hasDateAnomaly
+          ? `识别到异常日期 ${parsed.dateAnomaly.value}${
+              parsed.dateAnomaly.reason === 'future_date'
+                ? '（未来年份）'
+                : parsed.dateAnomaly.reason === 'too_old'
+                  ? '（过旧年份）'
+                  : ''
+            }`
+          : '识别日期异常/与照片时间不一致';
+        const choice = await openChoiceDialog({
+          title: hasDateAnomaly ? '照片识别日期异常，请核对' : '照片日期存在冲突，请核对',
+          message: `${detailDesc}，当前查看日期为 ${workDate}。请核对后选择保存位置：`,
+          choices,
+          cancelText: '取消',
+        });
+        if (!choice || closed) {
+          renderDayPhotoParseBox(null);
+          return;
+        }
+        const picked = choice.startsWith('date:') ? choice.slice(5) : workDate;
+        targetDate = isValidDateString(picked) ? picked : workDate;
+      } else if (!hasDateAnomaly && !hasDateMismatch && recognizedDate && recognizedDate !== workDate) {
         const choice = await openChoiceDialog({
           title: '照片日期与当前日期不同',
           message: `识别到照片拍摄日期为 ${recognizedDate}${recognizedTime ? ` ${recognizedTime}` : ''}，当前查看日期为 ${workDate}。请选择保存位置：`,

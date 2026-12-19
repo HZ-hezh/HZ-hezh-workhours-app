@@ -45,6 +45,8 @@ import {
 } from './components.js';
 
 const PENDING_REASON_TEXT = {
+  abnormal_date: '识别到异常日期（未来或过旧年份），请核对照片并手动选定归档日期后点击「确认归档」',
+  date_conflict: '水印识别日期与照片拍摄日期不一致，请核对后选定归档日期并点击「确认归档」',
   conflict: '识别到多个候选日期，请选定归档日期与时间后点击「确认归档」',
   missing_date: '未识别到拍摄日期，请手动选择日期与时间后点击「确认归档」',
 };
@@ -415,7 +417,7 @@ export function openBatchImportFlow(store) {
 
       const heading = document.createElement('h3');
       heading.className = 'batch-section-heading';
-      heading.textContent = `待微调（${plan.pendingItems.length} 张 · 未识别拍摄日期）`;
+      heading.textContent = `待微调（${plan.pendingItems.length} 张 · 需核对归档日期）`;
       pendingSection.appendChild(heading);
 
       const subHint = document.createElement('div');
@@ -432,9 +434,16 @@ export function openBatchImportFlow(store) {
 
         const thumbUrl = getThumbUrl(item);
         const itemBlob = item.photoData?.blob || item.blob || null;
-        const reasonText =
-          PENDING_REASON_TEXT[item.pendingReason] ||
-          '未识别到拍摄日期，请手动选择日期与时间后点击「确认归档」';
+        const anomalyReasonLabel =
+          item.dateAnomaly?.reason === 'future_date'
+            ? '未来年份'
+            : item.dateAnomaly?.reason === 'too_old'
+              ? '过旧年份'
+              : '异常日期';
+        const reasonText = item.dateAnomaly?.value
+          ? `识别到异常日期 ${item.dateAnomaly.value}（${anomalyReasonLabel}），已拦截自动归档，请核对后选择正确日期`
+          : PENDING_REASON_TEXT[item.pendingReason] ||
+            '未识别到拍摄日期，请手动选择日期与时间后点击「确认归档」';
         const hasValidTime = parseTimeToMinutes(item.time) !== null;
         const preferredCandidateTime =
           Array.isArray(item.timeCandidates) &&
@@ -545,7 +554,13 @@ export function openBatchImportFlow(store) {
             chip.type = 'button';
             chip.className = `pill${currentDateVal === c.value ? ' active' : ''}`;
             chip.dataset.candDate = c.value;
-            chip.textContent = `${c.value} · ${formatCandidateSourcesLabel(c.sources, { isSecondary: Boolean(c.isSecondary) })}`;
+            if (c.isAnomaly) {
+              chip.dataset.anomaly = 'true';
+            }
+            const srcLabel = formatCandidateSourcesLabel(c.sources, { isSecondary: Boolean(c.isSecondary) });
+            chip.textContent = c.isAnomaly
+              ? `${c.value} · ${srcLabel}（日期异常）`
+              : `${c.value} · ${srcLabel}`;
             dateChipButtons.push(chip);
             chips.appendChild(chip);
           }
@@ -898,7 +913,8 @@ export function openBatchImportFlow(store) {
           const itemBlob = item.photoData?.blob || item.blob || null;
           const hasValidTime = parseTimeToMinutes(item.time) !== null;
           const hasMultiTimes = Array.isArray(item.timeCandidates) && item.timeCandidates.length > 1;
-          const showInlineTimeAdjust = !hasValidTime || hasMultiTimes || Boolean(item.needsTimeAdjust);
+          const showInlineTimeAdjust = true;
+          const showTimeCandidates = !hasValidTime || hasMultiTimes;
 
           const roleButtonsHtml = group.splitTwoSegments
             ? `
@@ -1017,7 +1033,7 @@ export function openBatchImportFlow(store) {
 
           if (showInlineTimeAdjust) {
             const adjustBox = row.querySelector('[data-role="item-inline-adjust"]');
-            if (Array.isArray(item.timeCandidates) && item.timeCandidates.length > 0) {
+            if (showTimeCandidates && Array.isArray(item.timeCandidates) && item.timeCandidates.length > 0) {
               const candChips = document.createElement('div');
               candChips.className = 'candidate-chips';
               for (const c of item.timeCandidates) {
@@ -1033,9 +1049,17 @@ export function openBatchImportFlow(store) {
               adjustBox.appendChild(candChips);
             }
 
+            const timeEditRow = document.createElement('div');
+            timeEditRow.className = 'batch-item-date-row';
+            const timeEditLabel = document.createElement('span');
+            timeEditLabel.style.fontSize = '12px';
+            timeEditLabel.style.color = 'var(--ink-muted)';
+            timeEditLabel.style.whiteSpace = 'nowrap';
+            timeEditLabel.textContent = '改拍摄时间';
+
             const timeEditInp = document.createElement('input');
             timeEditInp.type = 'time';
-            timeEditInp.className = 'input';
+            timeEditInp.className = 'input batch-item-date-input';
             timeEditInp.value = hasValidTime ? item.time : '';
             timeEditInp.setAttribute('aria-label', '手动调整拍摄时间');
             timeEditInp.dataset.role = 'item-time-adjust';
@@ -1046,7 +1070,9 @@ export function openBatchImportFlow(store) {
                 handleInlineFieldUpdate(item.id, { time: val || null });
               }
             });
-            adjustBox.appendChild(timeEditInp);
+            timeEditRow.appendChild(timeEditLabel);
+            timeEditRow.appendChild(timeEditInp);
+            adjustBox.appendChild(timeEditRow);
           }
 
           row.querySelectorAll('[data-role-val]').forEach((btn) => {
@@ -1109,6 +1135,8 @@ export function openBatchImportFlow(store) {
       : await collectFreshExistingHashState();
     if (closed) return;
 
+    const effectiveNowMs =
+      typeof store.getNowMs === 'function' ? store.getNowMs() : Date.now();
     try {
       const result = await parseBatchPhotosSerial(files, {
         signal: abortController.signal,
@@ -1117,7 +1145,7 @@ export function openBatchImportFlow(store) {
         existingHashSources,
         skipDuplicateCheck,
         reuseWorkers: true,
-        nowMs: Date.now(),
+        nowMs: effectiveNowMs,
         onProgress: ({ index, total, fileName }) => {
           if (closed) return;
           const pct = total > 0 ? Math.round((index / total) * 100) : 0;
@@ -1159,6 +1187,7 @@ export function openBatchImportFlow(store) {
           weekendWorkMode: state.settings?.weekendWorkMode || 'overtime',
           baseLunchStart: defaultRuleSnapshot.lunchStart || '12:00',
           autoArchiveDateOnly: true,
+          nowMs: effectiveNowMs,
         });
       }
 

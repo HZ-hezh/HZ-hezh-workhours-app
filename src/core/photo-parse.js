@@ -10,6 +10,7 @@ import {
   parseTimeToMinutes,
   formatLocalDate,
   formatLocalTime,
+  addDays,
 } from './date.js';
 import { matchGeofences } from './location.js';
 import { lookupOfflineChinaRegion } from './china-geo.js';
@@ -22,6 +23,51 @@ import {
 
 export const OCR_INIT_FAILED_MESSAGE = '本地时间识别启动失败，请手动填写日期和时间';
 export const UNRECOGNIZED_TIME_MESSAGE = '未识别到拍摄时间，请手动选择';
+export const MIN_PLAUSIBLE_WORK_DATE = '2015-01-01';
+export const MAX_FUTURE_WORK_DATE_DAYS = 1;
+
+/**
+ * Validates whether a YYYY-MM-DD date string falls within a plausible workdate range:
+ * [2015-01-01, nowDate + 1 day] (allowing +1 day for cross-timezone / early-morning drift).
+ * Never rewrites or guesses the year.
+ */
+export function validatePlausibleWorkDate(dateStr, nowMs = Date.now()) {
+  const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const todayDate = formatLocalDate(new Date(safeNowMs));
+  const maxDate = addDays(todayDate, MAX_FUTURE_WORK_DATE_DAYS);
+
+  if (typeof dateStr !== 'string' || !isValidDateString(dateStr.trim())) {
+    return {
+      plausible: false,
+      reason: 'invalid',
+      minDate: MIN_PLAUSIBLE_WORK_DATE,
+      maxDate,
+    };
+  }
+  const clean = dateStr.trim();
+  if (clean < MIN_PLAUSIBLE_WORK_DATE) {
+    return {
+      plausible: false,
+      reason: 'too_old',
+      minDate: MIN_PLAUSIBLE_WORK_DATE,
+      maxDate,
+    };
+  }
+  if (clean > maxDate) {
+    return {
+      plausible: false,
+      reason: 'future_date',
+      minDate: MIN_PLAUSIBLE_WORK_DATE,
+      maxDate,
+    };
+  }
+  return {
+    plausible: true,
+    reason: null,
+    minDate: MIN_PLAUSIBLE_WORK_DATE,
+    maxDate,
+  };
+}
 
 const DATE_CANDIDATE_RE = /(?<!\d)(\d{4})\s*([-./:])\s*(\d{1,2})\s*\2\s*(\d{1,2})(?!\d)/g;
 const TIME_CANDIDATE_RE = /(?<!\d)(?<!\d[:：])(\d{1,2})\s*[:：]\s*(\d{2})(?::(\d{2}))?(?!\d)(?!:\d)/g;
@@ -1089,11 +1135,220 @@ function resolvePrioritizedDateOrTime(watermarkValues, exifValues, embeddedValue
   };
 }
 
+function annotateDateCandidate(cand, nowMs, { isSecondary = false } = {}) {
+  const check = validatePlausibleWorkDate(cand.value, nowMs);
+  const next = { ...cand, sources: [...cand.sources] };
+  if (isSecondary) {
+    next.isSecondary = true;
+  }
+  if (!check.plausible) {
+    next.isAnomaly = true;
+    next.anomalyReason = check.reason;
+  }
+  return next;
+}
+
+function orderPlausibleFirst(candidates) {
+  const plausible = [];
+  const anomalous = [];
+  for (const c of candidates) {
+    if (c.isAnomaly) {
+      anomalous.push(c);
+    } else {
+      plausible.push(c);
+    }
+  }
+  return [...plausible, ...anomalous];
+}
+
+function resolveDateWithProtection(ocrDates, exifDates, embeddedDates, nowMs) {
+  const embeddedMerged = mergeCandidates([], [], embeddedDates);
+  const ocrMerged = mergeCandidates([], ocrDates, []);
+  const exifMerged = mergeCandidates(exifDates, [], []);
+  const allMerged = mergeCandidates(exifDates, ocrDates, embeddedDates);
+
+  // Case 0: Authoritative WHMETA (PHOTO_META) produced 1 exact value
+  if (embeddedMerged.length === 1) {
+    const primaryValue = embeddedMerged[0].value;
+    const primaryCheck = validatePlausibleWorkDate(primaryValue, nowMs);
+    if (primaryCheck.plausible) {
+      const candidates = allMerged.map((c) =>
+        annotateDateCandidate(c, nowMs, { isSecondary: c.value !== primaryValue }),
+      );
+      return {
+        value: primaryValue,
+        candidates,
+        hasConflict: false,
+        hasSecondaryExif: candidates.some((c) => c.isSecondary && c.sources.includes('EXIF')),
+        dateAnomaly: null,
+        dateConflictReason: null,
+      };
+    }
+    const candidates = orderPlausibleFirst(
+      allMerged.map((c) => annotateDateCandidate(c, nowMs)),
+    );
+    return {
+      value: null,
+      candidates,
+      hasConflict: true,
+      hasSecondaryExif: exifMerged.length > 0,
+      dateAnomaly: { value: primaryValue, reason: primaryCheck.reason },
+      dateConflictReason: 'abnormal_date',
+    };
+  }
+
+  // Case 1: No single authoritative WHMETA, OCR produced >= 1 date
+  if (ocrMerged.length >= 1) {
+    if (ocrMerged.length === 1) {
+      const ocrVal = ocrMerged[0].value;
+      const ocrCheck = validatePlausibleWorkDate(ocrVal, nowMs);
+      if (!ocrCheck.plausible) {
+        const candidates = orderPlausibleFirst(
+          allMerged.map((c) => annotateDateCandidate(c, nowMs)),
+        );
+        return {
+          value: null,
+          candidates,
+          hasConflict: true,
+          hasSecondaryExif: exifMerged.length > 0,
+          dateAnomaly: { value: ocrVal, reason: ocrCheck.reason },
+          dateConflictReason: 'abnormal_date',
+        };
+      }
+      if (exifMerged.length === 0 || (exifMerged.length === 1 && exifMerged[0].value === ocrVal)) {
+        return {
+          value: ocrVal,
+          candidates: allMerged,
+          hasConflict: false,
+          hasSecondaryExif: false,
+          dateAnomaly: null,
+          dateConflictReason: null,
+        };
+      }
+      // Option 1: ANY OCR != EXIF date mismatch (cross-year OR same-year cross-day) requires manual review
+      const candidates = orderPlausibleFirst(
+        allMerged.map((c) => annotateDateCandidate(c, nowMs)),
+      );
+      return {
+        value: null,
+        candidates,
+        hasConflict: true,
+        hasSecondaryExif: true,
+        dateAnomaly: null,
+        dateConflictReason: 'ocr_exif_date_mismatch',
+      };
+    }
+
+    // Multiple distinct OCR dates
+    for (const c of ocrMerged) {
+      const check = validatePlausibleWorkDate(c.value, nowMs);
+      if (!check.plausible) {
+        const candidates = orderPlausibleFirst(
+          allMerged.map((item) => annotateDateCandidate(item, nowMs)),
+        );
+        return {
+          value: null,
+          candidates,
+          hasConflict: true,
+          hasSecondaryExif: exifMerged.length > 0,
+          dateAnomaly: { value: c.value, reason: check.reason },
+          dateConflictReason: 'abnormal_date',
+        };
+      }
+    }
+
+    if (exifMerged.length === 1) {
+      const exifVal = exifMerged[0].value;
+      const exifCheck = validatePlausibleWorkDate(exifVal, nowMs);
+      if (exifCheck.plausible) {
+        const corroborated = ocrMerged.find((c) => c.value === exifVal);
+        if (corroborated) {
+          const candidates = allMerged.map((c) =>
+            annotateDateCandidate(c, nowMs, { isSecondary: c.value !== corroborated.value }),
+          );
+          return {
+            value: corroborated.value,
+            candidates,
+            hasConflict: false,
+            hasSecondaryExif: false,
+            dateAnomaly: null,
+            dateConflictReason: null,
+          };
+        }
+      }
+    }
+
+    const candidates = orderPlausibleFirst(
+      allMerged.map((c) => annotateDateCandidate(c, nowMs)),
+    );
+    return {
+      value: null,
+      candidates,
+      hasConflict: true,
+      hasSecondaryExif: exifMerged.length > 0,
+      dateAnomaly: null,
+      dateConflictReason: 'multiple_ocr_dates',
+    };
+  }
+
+  // Case 2: No single authoritative WHMETA and no OCR dates -> EXIF only
+  if (exifMerged.length === 1) {
+    const exifVal = exifMerged[0].value;
+    const exifCheck = validatePlausibleWorkDate(exifVal, nowMs);
+    if (exifCheck.plausible) {
+      return {
+        value: exifVal,
+        candidates: allMerged,
+        hasConflict: false,
+        hasSecondaryExif: false,
+        dateAnomaly: null,
+        dateConflictReason: null,
+      };
+    }
+    const candidates = orderPlausibleFirst(
+      allMerged.map((c) => annotateDateCandidate(c, nowMs)),
+    );
+    return {
+      value: null,
+      candidates,
+      hasConflict: true,
+      hasSecondaryExif: false,
+      dateAnomaly: { value: exifVal, reason: exifCheck.reason },
+      dateConflictReason: 'abnormal_date',
+    };
+  }
+
+  if (exifMerged.length > 1) {
+    const candidates = orderPlausibleFirst(
+      allMerged.map((c) => annotateDateCandidate(c, nowMs)),
+    );
+    const bad = candidates.find((c) => c.isAnomaly) || null;
+    return {
+      value: null,
+      candidates,
+      hasConflict: true,
+      hasSecondaryExif: false,
+      dateAnomaly: bad ? { value: bad.value, reason: bad.anomalyReason } : null,
+      dateConflictReason: bad ? 'abnormal_date' : 'multiple_exif_dates',
+    };
+  }
+
+  return {
+    value: null,
+    candidates: [],
+    hasConflict: false,
+    hasSecondaryExif: false,
+    dateAnomaly: null,
+    dateConflictReason: null,
+  };
+}
+
 /**
  * Combines embedded metadata, watermark OCR, and EXIF date/time/location candidates into a
  * structured parsed photo result.
  * Strict priority:
  * - Date/Time: Watermark (PHOTO_META / OCR) > EXIF shooting time (never lastModified or new Date()).
+ * - Date safety: rejects out-of-range OCR/EXIF dates and flags any non-WHMETA OCR/EXIF date mismatch for review.
  * - Location: Watermark (PHOTO_META / WATERMARK_OCR) > EXIF GPS saved geofence (EXIF_GPS) >
  *   EXIF GPS offline China province/city/district (OFFLINE_GEO) > empty ('').
  */
@@ -1107,6 +1362,7 @@ export function buildParsedPhotoResult({
   savedLocations = [],
   ocrFailed,
   errorMessage,
+  nowMs = Date.now(),
 } = {}) {
   const embeddedDates =
     embeddedMeta &&
@@ -1129,7 +1385,7 @@ export function buildParsedPhotoResult({
   const ocrDates = extractDateCandidatesFromText(safeOcrText);
   const ocrTimes = extractTimeCandidatesFromText(safeOcrText);
 
-  const resolvedDate = resolvePrioritizedDateOrTime(ocrDates, exifDates, embeddedDates);
+  const resolvedDate = resolveDateWithProtection(ocrDates, exifDates, embeddedDates, nowMs);
   const resolvedTime = resolvePrioritizedDateOrTime(ocrTimes, exifTimes, embeddedTimes);
 
   const workDate = resolvedDate.value;
@@ -1195,6 +1451,9 @@ export function buildParsedPhotoResult({
     dateCandidates,
     timeCandidates,
     hasConflict,
+    dateAnomaly: resolvedDate.dateAnomaly,
+    dateConflictReason: resolvedDate.dateConflictReason,
+    needsDateReview: Boolean(resolvedDate.dateAnomaly || resolvedDate.dateConflictReason),
     hasSecondaryExifTime: resolvedTime.hasSecondaryExif,
     hasSecondaryExifDate: resolvedDate.hasSecondaryExif,
     timeUnrecognized,
@@ -1610,7 +1869,7 @@ async function acquireSharedOcrSession(lang, { baseUrl, initTimeoutMs } = {}) {
 async function parsePhotoWithSession(
   fileOrBlob,
   sessionOrGetter,
-  { savedLocations = [], getChiSession = null, signal = null } = {},
+  { savedLocations = [], getChiSession = null, signal = null, nowMs = Date.now() } = {},
 ) {
   const embeddedMeta = await extractEmbeddedPhotoMeta(fileOrBlob);
   const exif = await extractExifLocalDateTime(fileOrBlob);
@@ -1671,6 +1930,7 @@ async function parsePhotoWithSession(
     savedLocations,
     ocrFailed,
     errorMessage,
+    nowMs,
   });
 
   return {
@@ -1685,7 +1945,13 @@ async function parsePhotoWithSession(
  * SHA-256 contentHash. NEVER reads file.lastModified. Always terminates OCR workers in `finally`.
  */
 export async function parseSinglePhoto(fileOrBlob, options = {}) {
-  const { savedLocations = [], baseUrl, initTimeoutMs, signal = null } = options ?? {};
+  const {
+    savedLocations = [],
+    baseUrl,
+    initTimeoutMs,
+    signal = null,
+    nowMs = Date.now(),
+  } = options ?? {};
   const contentHash = fileOrBlob ? await computeBlobHash(fileOrBlob) : null;
   let session = null;
   let chiSession = null;
@@ -1709,6 +1975,7 @@ export async function parseSinglePhoto(fileOrBlob, options = {}) {
       savedLocations,
       getChiSession,
       signal,
+      nowMs,
     });
     return {
       ...parsed,
@@ -1844,6 +2111,7 @@ export async function parseBatchPhotosSerial(
     existingHashSources = null,
     skipDuplicateCheck = false,
     reuseWorkers = false,
+    nowMs = Date.now(),
   } = {},
 ) {
   const fileList = Array.from(files || []);
@@ -1964,6 +2232,7 @@ export async function parseBatchPhotosSerial(
         savedLocations,
         getChiSession,
         signal,
+        nowMs,
       });
 
       if (signal?.aborted) {

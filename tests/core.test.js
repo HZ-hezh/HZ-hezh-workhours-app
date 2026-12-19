@@ -107,6 +107,9 @@ import {
   updateBatchItemFields,
 } from '../src/core/batch.js';
 
+import { resolveGalleryPhotoTakenTime } from '../src/ui/clock-flow.js';
+import { selectDefaultCsvMonth } from '../src/ui/settings-tab.js';
+
 import {
   CSV_HEADERS,
   CSV_PRECISION_NOTE,
@@ -2734,6 +2737,149 @@ describe('S2 Day Detail photo attach plan & segment photo sync', () => {
       [seg({ id: 'seg_1', inPhotoId: 'legacy_p1', inPhotoState: 'present' })],
     );
     assert.equal(legacySynced[0].inPhotoId, 'legacy_p1');
+  });
+});
+
+describe('S3-B Batch pending guard, gallery takenTime sync, default CSV month & lossless export', () => {
+  const fixedNowMs = new Date(2026, 11, 20, 10, 0, 0).getTime(); // 2026-12-20 local
+
+  it('sends anomalous 2086-12-10 and OCR/EXIF date mismatch items to pendingItems even when autoArchiveDateOnly=true', () => {
+    const plan = buildBatchImportPlan(
+      [
+        { id: 'ok', fileName: 'ok.jpg', workDate: '2026-12-10', time: '07:56' },
+        {
+          id: 'anom_flagged',
+          fileName: 'anom.jpg',
+          workDate: null,
+          time: '17:03',
+          dateAnomaly: { value: '2086-12-10', reason: 'future_date' },
+          dateConflictReason: 'abnormal_date',
+          dateCandidates: [
+            { value: '2026-12-10', sources: ['EXIF'] },
+            { value: '2086-12-10', sources: ['OCR'], isAnomaly: true, anomalyReason: 'future_date' },
+          ],
+        },
+        {
+          id: 'anom_raw',
+          fileName: 'raw_2086.jpg',
+          workDate: '2086-12-10',
+          time: '17:03',
+        },
+        {
+          id: 'mismatch',
+          fileName: 'mismatch.jpg',
+          workDate: null,
+          time: '08:00',
+          dateConflictReason: 'ocr_exif_date_mismatch',
+          dateCandidates: [
+            { value: '2026-12-09', sources: ['EXIF'] },
+            { value: '2026-12-10', sources: ['OCR'] },
+          ],
+        },
+      ],
+      { autoArchiveDateOnly: true, nowMs: fixedNowMs },
+    );
+
+    assert.deepEqual(
+      plan.dayGroups.map((g) => g.workDate),
+      ['2026-12-10'],
+    );
+    assert.equal(plan.dayGroups.find((g) => g.workDate === '2086-12-10'), undefined);
+    assert.equal(plan.pendingItems.length, 3);
+    assert.equal(plan.pendingItems.find((i) => i.id === 'anom_flagged').pendingReason, 'abnormal_date');
+    assert.equal(plan.pendingItems.find((i) => i.id === 'anom_raw').pendingReason, 'abnormal_date');
+    assert.equal(plan.pendingItems.find((i) => i.id === 'mismatch').pendingReason, 'date_conflict');
+
+    // Incremental merge keeps the same guard
+    const merged = mergeBatchItemsIntoPlan(
+      plan,
+      [{ id: 'anom_merge', fileName: 'm_2086.jpg', workDate: '2086-12-10', time: '17:03' }],
+      { autoArchiveDateOnly: true, nowMs: fixedNowMs },
+    );
+    assert.equal(merged.dayGroups.find((g) => g.workDate === '2086-12-10'), undefined);
+    assert.equal(merged.pendingItems.find((i) => i.id === 'anom_merge').pendingReason, 'abnormal_date');
+
+    // Manual confirmation moves item cleanly into 2026-12-10 and clears review flags
+    const resolved = updateBatchItemFields(merged, 'anom_flagged', {
+      workDate: '2026-12-10',
+      time: '17:03',
+    });
+    assert.equal(resolved.pendingItems.find((i) => i.id === 'anom_flagged'), undefined);
+    const g10 = resolved.dayGroups.find((g) => g.workDate === '2026-12-10');
+    assert.ok(g10);
+    const moved = g10.items.find((i) => i.id === 'anom_flagged');
+    assert.equal(moved.dateConfirmedByUser, true);
+    assert.equal(moved.dateAnomaly, null);
+    assert.equal(moved.dateConflictReason, null);
+    assert.equal(g10.items.find((i) => i.id === 'anom_flagged').role, 'clock_out');
+  });
+
+  it('resolveGalleryPhotoTakenTime keeps user-corrected time in sync with record clockOut', () => {
+    assert.equal(
+      resolveGalleryPhotoTakenTime({
+        parsedTime: '03:19',
+        activeTime: '17:36',
+        userEditedTime: true,
+      }),
+      '17:36',
+    );
+    assert.equal(
+      resolveGalleryPhotoTakenTime({
+        parsedTime: '17:36',
+        activeTime: '17:36',
+        userEditedTime: false,
+      }),
+      '17:36',
+    );
+    assert.equal(
+      resolveGalleryPhotoTakenTime({
+        parsedTime: null,
+        activeTime: '17:36',
+        userEditedTime: false,
+      }),
+      '17:36',
+    );
+  });
+
+  it('selectDefaultCsvMonth skips anomalous future months while keeping them selectable', () => {
+    const counts = new Map([
+      ['2086-12', 1],
+      ['2026-12', 0],
+      ['2026-11', 5],
+    ]);
+    const available = ['2086-12', '2026-12', '2026-11'];
+    assert.equal(
+      selectDefaultCsvMonth(available, counts, '2026-12', fixedNowMs),
+      '2026-11',
+    );
+    assert.ok(available.includes('2086-12'));
+
+    const onlyFuture = new Map([
+      ['2086-12', 1],
+      ['2026-12', 0],
+    ]);
+    assert.equal(
+      selectDefaultCsvMonth(['2086-12', '2026-12'], onlyFuture, '2026-12', fixedNowMs),
+      '2026-12',
+    );
+  });
+
+  it('exportRecordsToCsv preserves historical anomalous 2086-12-10 missing record verbatim without hiding', () => {
+    const legacyAnom = makeRecord({
+      workDate: '2086-12-10',
+      clockIn: '17:03',
+      clockOut: null,
+      manualMissing: true,
+    });
+    const normal = makeRecord({
+      workDate: '2026-12-10',
+      clockIn: '07:56',
+      clockOut: '17:03',
+    });
+    const csv = exportRecordsToCsv([normal, legacyAnom], { nowMs: fixedNowMs });
+    assert.ok(csv.includes('2026-12-10,工作日,正常出勤'));
+    assert.ok(csv.includes('2086-12-10,工作日,缺卡'));
+    assert.ok(csv.includes('17:03,,0,'));
   });
 });
 

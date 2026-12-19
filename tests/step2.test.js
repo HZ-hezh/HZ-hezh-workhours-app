@@ -19,6 +19,9 @@ import {
 
 import {
   UNRECOGNIZED_TIME_MESSAGE,
+  MIN_PLAUSIBLE_WORK_DATE,
+  MAX_FUTURE_WORK_DATE_DAYS,
+  validatePlausibleWorkDate,
   WATERMARK_OCR_REGIONS,
   preprocessImageDataForOcr,
   extractDateCandidatesFromText,
@@ -507,16 +510,22 @@ describe('10. photo-parse.js — buildParsedPhotoResult (v2 strict Watermark > E
     assert.equal(wmWins.timeCandidates[1].value, '19:25');
     assert.equal(wmWins.timeCandidates[1].isSecondary, true);
 
-    // Watermark date strictly outranks EXIF date too
-    const wmDateWins = buildParsedPhotoResult({
+    // Option 1 (S3-B): non-WHMETA OCR date != EXIF date (even same-year cross-day) requires manual review
+    const wmDateMismatch = buildParsedPhotoResult({
       exif: { workDate: '2026-03-02', time: '08:05' },
       ocrText: '2026/03/03 08:05',
       ocrFailed: false,
+      nowMs: new Date('2026-12-20T00:00:00').getTime(),
     });
-    assert.equal(wmDateWins.workDate, '2026-03-03');
-    assert.equal(wmDateWins.time, '08:05');
-    assert.equal(wmDateWins.hasSecondaryExifDate, true);
-    assert.equal(wmDateWins.dateCandidates.length, 2);
+    assert.equal(wmDateMismatch.workDate, null);
+    assert.equal(wmDateMismatch.time, '08:05');
+    assert.equal(wmDateMismatch.hasConflict, true);
+    assert.equal(wmDateMismatch.dateConflictReason, 'ocr_exif_date_mismatch');
+    assert.equal(wmDateMismatch.dateCandidates.length, 2);
+    assert.deepEqual(
+      wmDateMismatch.dateCandidates.map((c) => c.value).sort(),
+      ['2026-03-02', '2026-03-03'],
+    );
 
     // Multiple distinct times inside watermark OCR itself -> conflict (leave null for user pick!)
     const multiWmConflict = buildParsedPhotoResult({
@@ -2778,6 +2787,123 @@ describe('28. Bug #3 regression: delete today photo & record -> re-import today 
     assert.equal(consensusRes.workDate, today);
     assert.equal(consensusRes.time, originalTime);
     assert.equal(consensusRes.timeUnrecognized, false);
+  });
+});
+
+describe('29. S3-B — Plausible workdate validation, OCR anomaly blocking, and OCR/EXIF date mismatch protection', () => {
+  const fixedNowMs = new Date(2026, 11, 20, 10, 0, 0).getTime(); // 2026-12-20 local
+
+  it('validates plausible workdate boundaries [2015-01-01, nowDate + 1 day] without rewriting years', () => {
+    assert.equal(MIN_PLAUSIBLE_WORK_DATE, '2015-01-01');
+    assert.equal(MAX_FUTURE_WORK_DATE_DAYS, 1);
+
+    assert.equal(validatePlausibleWorkDate('2015-01-01', fixedNowMs).plausible, true);
+    assert.equal(validatePlausibleWorkDate('2026-12-20', fixedNowMs).plausible, true);
+    assert.equal(validatePlausibleWorkDate('2026-12-21', fixedNowMs).plausible, true); // +1 day allowed
+
+    assert.deepEqual(validatePlausibleWorkDate('2014-12-31', fixedNowMs).reason, 'too_old');
+    assert.deepEqual(validatePlausibleWorkDate('1900-01-01', fixedNowMs).reason, 'too_old');
+    assert.deepEqual(validatePlausibleWorkDate('2026-12-22', fixedNowMs).reason, 'future_date'); // +2 days blocked
+    assert.deepEqual(validatePlausibleWorkDate('2086-12-10', fixedNowMs).reason, 'future_date');
+    assert.deepEqual(validatePlausibleWorkDate('2026-02-30', fixedNowMs).reason, 'invalid');
+    assert.deepEqual(validatePlausibleWorkDate('', fixedNowMs).reason, 'invalid');
+  });
+
+  it('blocks OCR future year 2086-12-10 with plausible EXIF 2026-12-10 (no silent rewrite, EXIF ordered first, OCR flagged)', () => {
+    const res = buildParsedPhotoResult({
+      exif: { workDate: '2026-12-10', time: '17:03' },
+      ocrText: '2086-12-10 17:03',
+      nowMs: fixedNowMs,
+    });
+    assert.equal(res.workDate, null);
+    assert.equal(res.time, '17:03');
+    assert.equal(res.hasConflict, true);
+    assert.equal(res.needsDateReview, true);
+    assert.deepEqual(res.dateAnomaly, { value: '2086-12-10', reason: 'future_date' });
+    assert.equal(res.dateConflictReason, 'abnormal_date');
+    assert.equal(res.dateCandidates.length, 2);
+    assert.equal(res.dateCandidates[0].value, '2026-12-10');
+    assert.deepEqual(res.dateCandidates[0].sources, ['EXIF']);
+    assert.equal(res.dateCandidates[0].isAnomaly, undefined);
+    assert.equal(res.dateCandidates[1].value, '2086-12-10');
+    assert.deepEqual(res.dateCandidates[1].sources, ['OCR']);
+    assert.equal(res.dateCandidates[1].isAnomaly, true);
+    assert.equal(res.dateCandidates[1].anomalyReason, 'future_date');
+  });
+
+  it('blocks OCR future year 2086-12-10 without EXIF and OCR too-old year 1900-01-01', () => {
+    const futureOnly = buildParsedPhotoResult({
+      exif: { workDate: null, time: null },
+      ocrText: '2086-12-10 17:03',
+      nowMs: fixedNowMs,
+    });
+    assert.equal(futureOnly.workDate, null);
+    assert.equal(futureOnly.hasConflict, true);
+    assert.deepEqual(futureOnly.dateAnomaly, { value: '2086-12-10', reason: 'future_date' });
+    assert.equal(futureOnly.dateConflictReason, 'abnormal_date');
+    assert.equal(futureOnly.dateCandidates[0].isAnomaly, true);
+
+    const tooOldOnly = buildParsedPhotoResult({
+      exif: { workDate: null, time: null },
+      ocrText: '1900-01-01 08:00',
+      nowMs: fixedNowMs,
+    });
+    assert.equal(tooOldOnly.workDate, null);
+    assert.equal(tooOldOnly.hasConflict, true);
+    assert.deepEqual(tooOldOnly.dateAnomaly, { value: '1900-01-01', reason: 'too_old' });
+    assert.equal(tooOldOnly.dateConflictReason, 'abnormal_date');
+  });
+
+  it('flags both cross-year and same-year cross-day OCR vs EXIF date mismatch when no WHMETA exists', () => {
+    const crossYear = buildParsedPhotoResult({
+      exif: { workDate: '2026-12-10', time: '08:00' },
+      ocrText: '2025-12-10 08:00',
+      nowMs: fixedNowMs,
+    });
+    assert.equal(crossYear.workDate, null);
+    assert.equal(crossYear.hasConflict, true);
+    assert.equal(crossYear.dateConflictReason, 'ocr_exif_date_mismatch');
+    assert.equal(crossYear.dateAnomaly, null);
+    assert.equal(crossYear.needsDateReview, true);
+    assert.equal(crossYear.dateCandidates.length, 2);
+
+    const crossDay = buildParsedPhotoResult({
+      exif: { workDate: '2026-11-20', time: '17:36' },
+      ocrText: '2026-11-21 17:36',
+      nowMs: fixedNowMs,
+    });
+    assert.equal(crossDay.workDate, null);
+    assert.equal(crossDay.hasConflict, true);
+    assert.equal(crossDay.dateConflictReason, 'ocr_exif_date_mismatch');
+    assert.equal(crossDay.needsDateReview, true);
+  });
+
+  it('keeps authoritative WHMETA priority without false conflict on plausible date and rejects bogus lastModified / new Date()', () => {
+    const whmeta = buildParsedPhotoResult({
+      embeddedMeta: { workDate: '2026-12-10', time: '08:00' },
+      exif: { workDate: '2026-12-09', time: '07:59' },
+      ocrText: '2086-12-10 08:00',
+      nowMs: fixedNowMs,
+    });
+    assert.equal(whmeta.workDate, '2026-12-10');
+    assert.equal(whmeta.hasConflict, false);
+    assert.equal(whmeta.dateAnomaly, null);
+    assert.equal(whmeta.dateConflictReason, null);
+    assert.equal(whmeta.needsDateReview, false);
+
+    // Neither lastModified nor current system date may fabricate workDate/time
+    assert.deepEqual(extractDateTimeFromLastModified(fixedNowMs - 86400000), {
+      workDate: null,
+      time: null,
+    });
+    const emptyRes = buildParsedPhotoResult({
+      exif: { workDate: null, time: null },
+      ocrText: '无日期时间水印',
+      lastModifiedDateTime: { workDate: '2026-12-19', time: '09:00' },
+      nowMs: fixedNowMs,
+    });
+    assert.equal(emptyRes.workDate, null);
+    assert.equal(emptyRes.time, null);
   });
 });
 
