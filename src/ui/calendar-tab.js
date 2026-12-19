@@ -25,6 +25,8 @@ import {
   getRecordPhotoSummary,
   summarizeWorkRecords,
   getCalendarDayDisplay,
+  syncDraftSegmentsWithLivePhotos,
+  resolveDayPhotoAttachPlan,
 } from '../core/status.js';
 import {
   renderWatermarkedPreview,
@@ -205,7 +207,13 @@ export function openDayDetailDrawer(store, workDate) {
 
   // Local editable draft state
   let draftSegments = cloneInitialSegments(existing);
-  let nextSegSeq = draftSegments.length + 1;
+  let nextSegSeq = Math.max(
+    draftSegments.length + 1,
+    draftSegments.reduce((maxSeq, seg) => {
+      const m = /^seg_(\d+)$/.exec(String(seg?.id || ''));
+      return m ? Math.max(maxSeq, Number(m[1]) + 1) : maxSeq;
+    }, 1),
+  );
   let draftNoWork = Boolean(existing?.noWork);
   let draftManualMissing = Boolean(existing?.manualMissing);
   let draftScheduledWorkday =
@@ -657,18 +665,7 @@ export function openDayDetailDrawer(store, workDate) {
     const liveRec = store.getState().recordsByDate?.[workDate];
     if (!liveRec) return;
     const liveSegs = getRecordSegments(liveRec);
-    const liveById = new Map(liveSegs.map((s) => [s.id, s]));
-    draftSegments = draftSegments.map((seg, idx) => {
-      const matched = liveById.get(seg.id) || liveSegs[idx] || null;
-      if (!matched) return seg;
-      return {
-        ...seg,
-        inPhotoId: matched.inPhotoId ?? null,
-        outPhotoId: matched.outPhotoId ?? null,
-        inPhotoState: matched.inPhotoState ?? null,
-        outPhotoState: matched.outPhotoState ?? null,
-      };
-    });
+    draftSegments = syncDraftSegmentsWithLivePhotos(draftSegments, liveSegs);
   }
 
   async function handlePatchPhotoForSegmentSlot(segmentId, slot, file) {
@@ -703,17 +700,31 @@ export function openDayDetailDrawer(store, workDate) {
       });
       if (closed) return;
 
-      const seg = draftSegments.find((s) => s.id === segmentId);
       const recognizedTime =
         parsed.time && parseTimeToMinutes(parsed.time) !== null ? parsed.time : null;
+      const attachTarget = await resolveInteractiveAttachTarget({
+        purposeKey: slot === 'in' ? 'clock_in' : 'clock_out',
+        targetDate: workDate,
+        recognizedTime,
+        explicitSegmentId: segmentId,
+        explicitSlot: slot,
+      });
+      if (closed || !attachTarget || attachTarget.kind !== 'bind') {
+        renderDayPhotoParseBox(null);
+        return;
+      }
+
+      const seg = draftSegments.find((s) => s.id === attachTarget.segmentId);
       const effectiveLoc = parsed.locationName || draftLocationName.trim() || '';
 
       await store.attachPhotoToSegmentSlot({
         workDate,
-        segmentId,
-        slot,
+        segmentId: attachTarget.segmentId,
+        slot: attachTarget.slot,
+        expectedPhotoId: attachTarget.expectedPhotoId,
+        allowReplace: attachTarget.allowReplace,
         photo: {
-          purpose: slot === 'in' ? 'clock_in' : 'clock_out',
+          purpose: attachTarget.slot === 'in' ? 'clock_in' : 'clock_out',
           source: 'gallery',
           blob: compressed.blob,
           mime: compressed.mime,
@@ -723,7 +734,7 @@ export function openDayDetailDrawer(store, workDate) {
           height: compressed.height,
           contentHash: rawHash,
           blobHash: compressed.blobHash || null,
-          takenTime: recognizedTime || (slot === 'in' ? seg?.clockIn : seg?.clockOut) || null,
+          takenTime: recognizedTime || (attachTarget.slot === 'in' ? seg?.clockIn : seg?.clockOut) || null,
           locationName: effectiveLoc,
           workerName: draftWorkerName.trim(),
         },
@@ -731,9 +742,12 @@ export function openDayDetailDrawer(store, workDate) {
       syncSegmentPhotosFromStore();
 
       if (recognizedTime && seg) {
-        const curSlotTime = slot === 'in' ? seg.clockIn : seg.clockOut;
+        const curSlotTime = attachTarget.slot === 'in' ? seg.clockIn : seg.clockOut;
         if (!curSlotTime) {
-          applyRecognizedTimeToSegment(recognizedTime, { segmentId, slot });
+          applyRecognizedTimeToSegment(recognizedTime, {
+            segmentId: attachTarget.segmentId,
+            slot: attachTarget.slot,
+          });
         }
       }
       if (!draftLocationName.trim() && parsed.locationName) {
@@ -1238,32 +1252,213 @@ export function openDayDetailDrawer(store, workDate) {
     }
   }
 
-  function resolveSlotForAttachPurpose(purposeKey, targetDateStr) {
-    if (targetDateStr !== workDate) return null;
+  function formatCandidateRange(candidate) {
+    return `${candidate.clockIn || '--:--'}–${candidate.clockOut || '--:--'}`;
+  }
+
+  function formatCandidateStateText(candidate) {
+    const slotText = candidate.slot === 'in' ? '上班照' : '下班照';
+    if (candidate.state === 'cleaned') {
+      return `${slotText}已清理`;
+    }
+    if (candidate.state === 'restored_no_photo') {
+      return `${slotText}未同步`;
+    }
+    if (candidate.state === 'present' || candidate.existingPhotoId) {
+      return `已有${slotText}`;
+    }
+    return `缺${slotText}`;
+  }
+
+  async function showNeedSaveFirstDialog(plan) {
+    let message = '当前有尚未保存的班次修改。请先点击「保存当日修改」，再补充上下班照片。';
+    if (plan.reason === 'target_date_no_saved_record') {
+      message = `${plan.targetDate} 暂无已保存的班次记录。请先打开 ${plan.targetDate} 建立并保存班次，再补充上下班照片。`;
+    } else if (plan.reason === 'no_saved_record') {
+      message = '当前日期暂无已保存的班次记录。请先填写时间并点击「保存当日修改」，再补充上下班照片。';
+    } else if (plan.reason === 'segment_not_persisted') {
+      message = '目标班次尚未保存。请先点击「保存当日修改」，再补充上下班照片。';
+    } else if (plan.reason === 'no_eligible_slot' || plan.reason === 'slot_time_missing') {
+      message = '目标日期没有匹配的已保存打卡时间槽位，无法绑定上下班照片。';
+    }
+    await openChoiceDialog({
+      title: '请先保存班次',
+      message,
+      choices: [
+        {
+          label: '我知道了',
+          value: 'ok',
+          primary: true,
+          dataTestId: 'day-photo-need-save-ack',
+        },
+      ],
+      cancelText: '',
+    });
+  }
+
+  async function confirmReplaceSlotPhoto(candidate, targetDate, sourceBinding = null) {
+    const slotLabel = candidate.slot === 'in' ? '上班照片' : '下班照片';
+    const range = formatCandidateRange(candidate);
+    const movingFromOther =
+      sourceBinding &&
+      (sourceBinding.segmentId !== candidate.segmentId || sourceBinding.slot !== candidate.slot);
+    const srcNote = movingFromOther
+      ? `原第 ${sourceBinding.segmentIndex + 1} 段${sourceBinding.slot === 'in' ? '上班照' : '下班照'}将解除并可能显示缺照。`
+      : '';
+    const targetOccupied =
+      candidate.state !== 'missing_photo' || Boolean(candidate.existingPhotoId);
+
+    if (!targetOccupied && movingFromOther) {
+      return openConfirmDialog({
+        title: `改为${slotLabel}？`,
+        message: `${srcNote}确认将此照片绑定为 ${targetDate} 第 ${candidate.segmentIndex + 1} 段 ${range} 的${slotLabel}凭证吗？`,
+        confirmText: '确认修改',
+        cancelText: '取消',
+      });
+    }
+
+    let message = `${srcNote}${targetDate} 第 ${candidate.segmentIndex + 1} 段 ${range} 已有${slotLabel}。替换后，新照片将作为该班次的${slotLabel}凭证，原照片保留。`;
+    if (candidate.state === 'cleaned') {
+      message = `${srcNote}${targetDate} 第 ${candidate.segmentIndex + 1} 段 ${range} 的原${slotLabel}已清理。确认将新照片绑定为该班次的${slotLabel}凭证吗？`;
+    } else if (candidate.state === 'restored_no_photo') {
+      message = `${srcNote}${targetDate} 第 ${candidate.segmentIndex + 1} 段 ${range} 的原${slotLabel}未同步。确认将新照片绑定为该班次的${slotLabel}凭证吗？`;
+    }
+    return openConfirmDialog({
+      title: `替换${slotLabel}？`,
+      message,
+      confirmText: '确认替换',
+      cancelText: '取消',
+    });
+  }
+
+  async function resolveInteractiveAttachTarget({
+    purposeKey,
+    targetDate,
+    recognizedTime = null,
+    explicitSegmentId = null,
+    explicitSlot = null,
+    sourceBinding = null,
+    currentPhotoId = null,
+  }) {
     const latest = store.getState();
-    const liveRec = latest.recordsByDate?.[workDate] || null;
+    const liveRecord = latest.recordsByDate?.[targetDate] || null;
+    const plan = resolveDayPhotoAttachPlan({
+      purposeKey,
+      workDate,
+      targetDate,
+      liveRecord,
+      photosById: latest.photosById || {},
+      draftSegments: targetDate === workDate ? draftSegments : null,
+      draftNoWork: targetDate === workDate ? draftNoWork : false,
+      explicitSegmentId,
+      explicitSlot,
+    });
+
+    if (plan.action === 'attachment') {
+      return { kind: 'attachment', targetDate: plan.targetDate, purpose: plan.purpose };
+    }
+
+    if (plan.action === 'need_save_first') {
+      await showNeedSaveFirstDialog(plan);
+      return null;
+    }
+
+    const finalizeCandidate = async (candidate) => {
+      const isSameOwnSlot =
+        Boolean(currentPhotoId) &&
+        Boolean(sourceBinding) &&
+        sourceBinding.segmentId === candidate.segmentId &&
+        sourceBinding.slot === candidate.slot &&
+        candidate.existingPhotoId === currentPhotoId;
+      if (isSameOwnSlot) {
+        return {
+          kind: 'bind',
+          targetDate: plan.targetDate,
+          segmentId: candidate.segmentId,
+          slot: candidate.slot,
+          expectedPhotoId: currentPhotoId,
+          allowReplace: false,
+        };
+      }
+      const movingFromOther =
+        sourceBinding &&
+        (sourceBinding.segmentId !== candidate.segmentId || sourceBinding.slot !== candidate.slot);
+      const targetOccupied =
+        candidate.state !== 'missing_photo' || Boolean(candidate.existingPhotoId);
+      if (targetOccupied || movingFromOther) {
+        const ok = await confirmReplaceSlotPhoto(candidate, plan.targetDate, sourceBinding);
+        if (!ok || closed) return null;
+        return {
+          kind: 'bind',
+          targetDate: plan.targetDate,
+          segmentId: candidate.segmentId,
+          slot: candidate.slot,
+          expectedPhotoId: candidate.existingPhotoId ?? null,
+          allowReplace: targetOccupied,
+        };
+      }
+      return {
+        kind: 'bind',
+        targetDate: plan.targetDate,
+        segmentId: candidate.segmentId,
+        slot: candidate.slot,
+        expectedPhotoId: null,
+        allowReplace: false,
+      };
+    };
+
+    if (plan.action === 'bind' || plan.action === 'need_confirm_replace') {
+      return finalizeCandidate(plan.candidate);
+    }
+
+    if (plan.action === 'need_pick_segment') {
+      const purposeLabel = getPhotoPurposeLabel(purposeKey);
+      const timeHint = recognizedTime ? `（识别时间 ${recognizedTime}，仅供参考）` : '';
+      const pickedKey = await openChoiceDialog({
+        title: `选择要绑定「${purposeLabel}」的班次`,
+        message: `${plan.targetDate} 有多个候选班次${timeHint}，请选择目标班次：`,
+        choices: plan.candidates.map((c) => ({
+          label: `第 ${c.segmentIndex + 1} 段 ${formatCandidateRange(c)} · ${formatCandidateStateText(c)}`,
+          value: `${c.segmentId}:${c.slot}`,
+          dataTestId: `day-photo-pick-seg-${c.segmentId}-${c.slot}`,
+        })),
+        cancelText: '取消',
+      });
+      if (!pickedKey || closed) return null;
+      const chosen = plan.candidates.find((c) => `${c.segmentId}:${c.slot}` === pickedKey);
+      if (!chosen) return null;
+      return finalizeCandidate(chosen);
+    }
+
+    return null;
+  }
+
+  function findPhotoSourceBinding(photoId) {
+    const liveRec = store.getState().recordsByDate?.[workDate] || null;
     if (!liveRec) return null;
     const liveSegs = getRecordSegments(liveRec);
-    if (liveSegs.length === 0) return null;
-    const summary = getRecordPhotoSummary(liveRec, latest.photosById || {});
-
-    if (purposeKey === 'clock_in' || purposeKey === 'clock_out') {
-      const slot = purposeKey === 'clock_in' ? 'in' : 'out';
-      const missingSlot = summary.slots.find((s) => s.slot === slot && s.state === 'missing_photo');
-      if (missingSlot) {
-        return { segmentId: missingSlot.segmentId, slot };
+    for (let i = 0; i < liveSegs.length; i += 1) {
+      const seg = liveSegs[i];
+      if (!seg) continue;
+      if (seg.inPhotoId === photoId) {
+        return {
+          segmentId: seg.id || `seg_${i + 1}`,
+          segmentIndex: i,
+          slot: 'in',
+          clockIn: seg.clockIn ?? null,
+          clockOut: seg.clockOut ?? null,
+        };
       }
-      const emptySeg = liveSegs.find((s) => (slot === 'in' ? !s.inPhotoId : !s.outPhotoId));
-      return { segmentId: (emptySeg || liveSegs[0]).id, slot };
+      if (seg.outPhotoId === photoId) {
+        return {
+          segmentId: seg.id || `seg_${i + 1}`,
+          segmentIndex: i,
+          slot: 'out',
+          clockIn: seg.clockIn ?? null,
+          clockOut: seg.clockOut ?? null,
+        };
+      }
     }
-
-    if (purposeKey === 'makeup') {
-      const missingOut = summary.slots.find((s) => s.slot === 'out' && s.state === 'missing_photo');
-      if (missingOut) return { segmentId: missingOut.segmentId, slot: 'out' };
-      const missingIn = summary.slots.find((s) => s.slot === 'in' && s.state === 'missing_photo');
-      if (missingIn) return { segmentId: missingIn.segmentId, slot: 'in' };
-    }
-
     return null;
   }
 
@@ -1279,15 +1474,51 @@ export function openDayDetailDrawer(store, workDate) {
       cancelText: '取消',
     });
     if (!chosen || chosen === meta.purpose || closed) return;
+
+    const sourceBinding = findPhotoSourceBinding(meta.id);
+    const expectedSourceBinding = sourceBinding
+      ? { segmentId: sourceBinding.segmentId, slot: sourceBinding.slot }
+      : null;
+
+    let updatePayload = {
+      photoId: meta.id,
+      purpose: chosen,
+      expectedSourcePurpose: meta.purpose,
+      expectedSourceBinding,
+    };
+    let effectivePurpose = chosen;
+
+    if (chosen === 'clock_in' || chosen === 'clock_out' || chosen === 'makeup') {
+      const attachTarget = await resolveInteractiveAttachTarget({
+        purposeKey: chosen,
+        targetDate: workDate,
+        recognizedTime: meta.takenTime || null,
+        sourceBinding,
+        currentPhotoId: meta.id,
+      });
+      if (closed || !attachTarget || attachTarget.kind !== 'bind') {
+        return;
+      }
+      effectivePurpose = attachTarget.slot === 'in' ? 'clock_in' : 'clock_out';
+      updatePayload = {
+        ...updatePayload,
+        purpose: effectivePurpose,
+        segmentId: attachTarget.segmentId,
+        slot: attachTarget.slot,
+        expectedPhotoId: attachTarget.expectedPhotoId,
+        allowReplace: attachTarget.allowReplace,
+      };
+    }
+
     try {
-      await store.updatePhotoPurpose({ photoId: meta.id, purpose: chosen });
+      await store.updatePhotoPurpose(updatePayload);
       syncSegmentPhotosFromStore();
       selectedAttachPurpose = pickDefaultAttachPurpose();
       renderAttachPurposePills();
       renderSegmentEditors();
       await renderDayPhotos();
       renderSummaryAndRuleDetails();
-      showToast(`已改为「${getPhotoPurposeLabel(chosen)}」`, 'success');
+      showToast(`已改为「${getPhotoPurposeLabel(effectivePurpose)}」`, 'success');
     } catch (err) {
       showToast(err?.message || '修改类型失败', 'error');
     }
@@ -1530,6 +1761,21 @@ export function openDayDetailDrawer(store, workDate) {
 
   // Fullscreen live camera with ticking watermark overlay, flip camera, beauty toggle & live address for Day Detail attachments
   dayOpenCameraBtn.addEventListener('click', async () => {
+    const latest = store.getState();
+    const prePlan = resolveDayPhotoAttachPlan({
+      purposeKey: selectedAttachPurpose,
+      workDate,
+      targetDate: workDate,
+      liveRecord: latest.recordsByDate?.[workDate] || null,
+      photosById: latest.photosById || {},
+      draftSegments,
+      draftNoWork,
+    });
+    if (prePlan.action === 'need_save_first') {
+      await showNeedSaveFirstDialog(prePlan);
+      return;
+    }
+
     refreshDayLiveLocation();
     if (navigator.mediaDevices?.getUserMedia) {
       dayVideoEl.classList.toggle('camera-video-mirrored', dayFacingMode === 'user');
@@ -1603,12 +1849,19 @@ export function openDayDetailDrawer(store, workDate) {
       if (closed) return;
 
       const nowTime = formatLocalTime(new Date(getDayCameraNowMs()));
-      const slotTarget = resolveSlotForAttachPurpose(selectedAttachPurpose, workDate);
-      const effectivePurpose = slotTarget
-        ? slotTarget.slot === 'in'
+      const attachTarget = await resolveInteractiveAttachTarget({
+        purposeKey: selectedAttachPurpose,
+        targetDate: workDate,
+        recognizedTime: nowTime,
+      });
+      if (closed || !attachTarget) return;
+
+      const isBind = attachTarget.kind === 'bind';
+      const effectivePurpose = isBind
+        ? attachTarget.slot === 'in'
           ? 'clock_in'
           : 'clock_out'
-        : selectedAttachPurpose;
+        : attachTarget.purpose;
 
       rendered = await renderWatermarkedPreview(cleanImg, {
         timeStr: nowTime,
@@ -1634,11 +1887,13 @@ export function openDayDetailDrawer(store, workDate) {
         workerName: draftWorkerName.trim(),
       };
 
-      if (slotTarget) {
+      if (isBind) {
         await store.attachPhotoToSegmentSlot({
           workDate,
-          segmentId: slotTarget.segmentId,
-          slot: slotTarget.slot,
+          segmentId: attachTarget.segmentId,
+          slot: attachTarget.slot,
+          expectedPhotoId: attachTarget.expectedPhotoId,
+          allowReplace: attachTarget.allowReplace,
           photo: photoPayload,
         });
         syncSegmentPhotosFromStore();
@@ -1653,8 +1908,8 @@ export function openDayDetailDrawer(store, workDate) {
       }
       const purposeLabel = getPhotoPurposeLabel(effectivePurpose);
       showToast(
-        slotTarget
-          ? `已补齐${slotTarget.slot === 'in' ? '上班照' : '下班照'}`
+        isBind
+          ? `已补齐${attachTarget.slot === 'in' ? '上班照' : '下班照'}`
           : `已追加「${purposeLabel}」水印照`,
         'success',
       );
@@ -1746,12 +2001,22 @@ export function openDayDetailDrawer(store, workDate) {
       }
 
       const effectiveLoc = parsed.locationName || draftLocationName.trim() || '';
-      const slotTarget = resolveSlotForAttachPurpose(selectedAttachPurpose, targetDate);
-      const effectivePurpose = slotTarget
-        ? slotTarget.slot === 'in'
+      const attachTarget = await resolveInteractiveAttachTarget({
+        purposeKey: selectedAttachPurpose,
+        targetDate,
+        recognizedTime,
+      });
+      if (closed || !attachTarget) {
+        renderDayPhotoParseBox(null);
+        return;
+      }
+
+      const isBind = attachTarget.kind === 'bind';
+      const effectivePurpose = isBind
+        ? attachTarget.slot === 'in'
           ? 'clock_in'
           : 'clock_out'
-        : selectedAttachPurpose;
+        : attachTarget.purpose;
 
       const photoPayload = {
         purpose: effectivePurpose,
@@ -1769,16 +2034,20 @@ export function openDayDetailDrawer(store, workDate) {
         workerName: draftWorkerName.trim(),
       };
 
-      if (slotTarget) {
+      if (isBind) {
         await store.attachPhotoToSegmentSlot({
           workDate: targetDate,
-          segmentId: slotTarget.segmentId,
-          slot: slotTarget.slot,
+          segmentId: attachTarget.segmentId,
+          slot: attachTarget.slot,
+          expectedPhotoId: attachTarget.expectedPhotoId,
+          allowReplace: attachTarget.allowReplace,
           photo: photoPayload,
         });
-        syncSegmentPhotosFromStore();
-        selectedAttachPurpose = pickDefaultAttachPurpose();
-        renderAttachPurposePills();
+        if (targetDate === workDate) {
+          syncSegmentPhotosFromStore();
+          selectedAttachPurpose = pickDefaultAttachPurpose();
+          renderAttachPurposePills();
+        }
       } else {
         await store.addAttachment({
           workDate: targetDate,
@@ -1788,10 +2057,13 @@ export function openDayDetailDrawer(store, workDate) {
 
       if (targetDate === workDate) {
         if (!draftNoWork && recognizedTime && draftSegments[0]) {
-          if (slotTarget) {
-            const matchedSeg = draftSegments.find((s) => s.id === slotTarget.segmentId);
-            if (matchedSeg && !(slotTarget.slot === 'in' ? matchedSeg.clockIn : matchedSeg.clockOut)) {
-              applyRecognizedTimeToSegment(recognizedTime, slotTarget);
+          if (isBind) {
+            const matchedSeg = draftSegments.find((s) => s.id === attachTarget.segmentId);
+            if (matchedSeg && !(attachTarget.slot === 'in' ? matchedSeg.clockIn : matchedSeg.clockOut)) {
+              applyRecognizedTimeToSegment(recognizedTime, {
+                segmentId: attachTarget.segmentId,
+                slot: attachTarget.slot,
+              });
             }
           } else if (!draftSegments[0].clockIn) {
             applyRecognizedTimeToSegment(recognizedTime, { segmentId: draftSegments[0].id, slot: 'in' });
@@ -1812,12 +2084,12 @@ export function openDayDetailDrawer(store, workDate) {
       showToast(
         targetDate !== workDate
           ? `已保存到 ${targetDate}${recognizedTime ? `（${recognizedTime}）` : ''}`
-          : slotTarget
-            ? `已补齐${slotTarget.slot === 'in' ? '上班照' : '下班照'}${recognizedTime ? `（${recognizedTime}）` : ''}`
+          : isBind
+            ? `已补齐${attachTarget.slot === 'in' ? '上班照' : '下班照'}${recognizedTime ? `（${recognizedTime}）` : ''}`
             : recognizedTime
               ? `已追加「${purposeLabel}」原图（${recognizedTime}）`
               : `已追加「${purposeLabel}」原图`,
-        recognizedTime || slotTarget ? 'success' : 'info',
+        recognizedTime || isBind ? 'success' : 'info',
         3200,
       );
       renderSegmentEditors();

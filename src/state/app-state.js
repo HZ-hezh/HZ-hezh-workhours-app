@@ -1176,7 +1176,15 @@ export function createAppStore() {
     });
   }
 
-  async function attachPhotoToSegmentSlot({ workDate, segmentId, slot, photo, nowMs } = {}) {
+  async function attachPhotoToSegmentSlot({
+    workDate,
+    segmentId,
+    slot,
+    photo,
+    expectedPhotoId,
+    allowReplace = false,
+    nowMs,
+  } = {}) {
     return withSaveLock(async () => {
       const effectiveNow = Number.isSafeInteger(nowMs) ? nowMs : getNowMs();
       const photoWithTs = photo
@@ -1187,18 +1195,34 @@ export function createAppStore() {
         segmentId,
         slot,
         photo: photoWithTs,
+        expectedPhotoId,
+        allowReplace,
       });
       await reloadFromDb(effectiveNow);
       return result;
     });
   }
 
-  async function updatePhotoPurpose({ photoId, purpose, segmentId = null } = {}) {
+  async function updatePhotoPurpose({
+    photoId,
+    purpose,
+    segmentId = null,
+    slot = null,
+    expectedPhotoId,
+    allowReplace = false,
+    expectedSourcePurpose,
+    expectedSourceBinding,
+  } = {}) {
     return withSaveLock(async () => {
       const result = await updatePhotoPurposeTransaction({
         photoId,
         purpose,
         segmentId,
+        slot,
+        expectedPhotoId,
+        allowReplace,
+        expectedSourcePurpose,
+        expectedSourceBinding,
       });
       await reloadFromDb();
       return result;

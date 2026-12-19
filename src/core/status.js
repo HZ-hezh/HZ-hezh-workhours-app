@@ -803,3 +803,277 @@ export function getCalendarDayDisplay(record, options = {}) {
     minutes: 0,
   };
 }
+
+const SLOT_PURPOSE_KEYS = Object.freeze(['clock_in', 'clock_out', 'makeup']);
+
+function normalizeDraftTime(val) {
+  return typeof val === 'string' && parseTimeToMinutes(val) !== null ? val : null;
+}
+
+function getComparableDraftSegments(draftSegments) {
+  const clean = [];
+  for (let i = 0; i < draftSegments.length; i += 1) {
+    const seg = draftSegments[i];
+    if (!seg) continue;
+    const clockIn = normalizeDraftTime(seg.clockIn);
+    const clockOut = normalizeDraftTime(seg.clockOut);
+    if (clockIn === null && clockOut === null) continue;
+    clean.push({
+      id: typeof seg.id === 'string' && seg.id.trim().length > 0 ? seg.id.trim() : `seg_${i + 1}`,
+      clockIn,
+      clockOut,
+    });
+  }
+  return clean;
+}
+
+function hasUnsavedSegmentChanges(draftSegments, draftNoWork, liveRecord, liveSegs) {
+  if (Boolean(draftNoWork) !== Boolean(liveRecord.noWork)) {
+    return true;
+  }
+  const cleanDraft = getComparableDraftSegments(draftSegments);
+  if (cleanDraft.length !== liveSegs.length) {
+    return true;
+  }
+  for (let i = 0; i < liveSegs.length; i += 1) {
+    const dSeg = cleanDraft[i];
+    const lSeg = liveSegs[i];
+    const lId = typeof lSeg?.id === 'string' && lSeg.id.trim().length > 0 ? lSeg.id.trim() : `seg_${i + 1}`;
+    const lIn = normalizeDraftTime(lSeg?.clockIn);
+    const lOut = normalizeDraftTime(lSeg?.clockOut);
+    if (dSeg.id !== lId || dSeg.clockIn !== lIn || dSeg.clockOut !== lOut) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Synchronizes persisted slot photo metadata into draft segments strictly by segment.id.
+ * Never borrows another segment's photos by array index when a draft segment has a stable id
+ * that does not exist in liveSegments. Index fallback is kept ONLY for legacy id-less segments.
+ */
+export function syncDraftSegmentsWithLivePhotos(draftSegments = [], liveSegments = []) {
+  if (!Array.isArray(draftSegments)) {
+    return [];
+  }
+  if (!Array.isArray(liveSegments) || liveSegments.length === 0) {
+    return draftSegments;
+  }
+
+  const liveById = new Map();
+  for (let i = 0; i < liveSegments.length; i += 1) {
+    const s = liveSegments[i];
+    if (s && typeof s.id === 'string' && s.id.trim().length > 0) {
+      liveById.set(s.id.trim(), s);
+    }
+  }
+
+  const claimedIds = new Set();
+  for (let i = 0; i < draftSegments.length; i += 1) {
+    const seg = draftSegments[i];
+    const segId = typeof seg?.id === 'string' && seg.id.trim().length > 0 ? seg.id.trim() : null;
+    if (segId && liveById.has(segId)) {
+      claimedIds.add(segId);
+    }
+  }
+
+  return draftSegments.map((seg, idx) => {
+    if (!seg) return seg;
+    const segId = typeof seg.id === 'string' && seg.id.trim().length > 0 ? seg.id.trim() : null;
+    let matched = null;
+    if (segId) {
+      matched = liveById.get(segId) || null;
+    } else {
+      const idxCandidate = liveSegments[idx] || null;
+      const candId =
+        idxCandidate && typeof idxCandidate.id === 'string' && idxCandidate.id.trim().length > 0
+          ? idxCandidate.id.trim()
+          : null;
+      if (idxCandidate && (!candId || !claimedIds.has(candId))) {
+        matched = idxCandidate;
+      }
+    }
+    if (!matched) return seg;
+    return {
+      ...seg,
+      inPhotoId: matched.inPhotoId ?? null,
+      outPhotoId: matched.outPhotoId ?? null,
+      inPhotoState: matched.inPhotoState ?? null,
+      outPhotoState: matched.outPhotoState ?? null,
+    };
+  });
+}
+
+/**
+ * Pure decision function for Day Detail photo attachment / patch flows.
+ * Returns one of:
+ * - { action: 'attachment', targetDate, purpose }
+ * - { action: 'need_save_first', targetDate, reason }
+ * - { action: 'bind', targetDate, candidate }
+ * - { action: 'need_confirm_replace', targetDate, candidate, reason }
+ * - { action: 'need_pick_segment', targetDate, candidates }
+ *
+ * Guarantees:
+ * - Shift-slot purposes ('clock_in', 'clock_out', 'makeup') never silently downgrade to attachments.
+ * - Unsaved shifts or unsaved segment changes never silently bind to another segment.
+ * - Multiple eligible candidates never auto-pick index 0.
+ * - Occupied / cleaned / restored_no_photo slots always require explicit confirmation.
+ */
+export function resolveDayPhotoAttachPlan({
+  purposeKey,
+  workDate,
+  targetDate = workDate,
+  liveRecord = null,
+  photosById = null,
+  draftSegments = null,
+  draftNoWork = false,
+  explicitSegmentId = null,
+  explicitSlot = null,
+} = {}) {
+  const effectiveTargetDate = targetDate || workDate;
+  const hasExplicitTarget = explicitSegmentId !== null && explicitSegmentId !== undefined;
+  const isSlotPurpose = SLOT_PURPOSE_KEYS.includes(purposeKey);
+
+  // Ordinary attachments (field / midway / etc.) stay unbound unless caller targets an explicit slot
+  if (!hasExplicitTarget && !isSlotPurpose) {
+    return {
+      action: 'attachment',
+      targetDate: effectiveTargetDate,
+      purpose: purposeKey,
+    };
+  }
+
+  const liveSegs = liveRecord ? getRecordSegments(liveRecord) : [];
+
+  // 1. Explicit segment slot patch entry (must strictly match persisted segment.id)
+  if (hasExplicitTarget) {
+    const cleanSegId = typeof explicitSegmentId === 'string' ? explicitSegmentId.trim() : '';
+    if (explicitSlot !== 'in' && explicitSlot !== 'out') {
+      return {
+        action: 'need_save_first',
+        targetDate: effectiveTargetDate,
+        reason: 'invalid_slot',
+      };
+    }
+    if (!liveRecord || liveRecord.noWork === true || liveSegs.length === 0 || !cleanSegId) {
+      return {
+        action: 'need_save_first',
+        targetDate: effectiveTargetDate,
+        reason: 'segment_not_persisted',
+      };
+    }
+    const segIdx = liveSegs.findIndex((s) => s && s.id === cleanSegId);
+    if (segIdx === -1) {
+      return {
+        action: 'need_save_first',
+        targetDate: effectiveTargetDate,
+        reason: 'segment_not_persisted',
+      };
+    }
+    const seg = liveSegs[segIdx];
+    const slotTime = explicitSlot === 'in' ? seg.clockIn : seg.clockOut;
+    if (parseTimeToMinutes(slotTime) === null) {
+      return {
+        action: 'need_save_first',
+        targetDate: effectiveTargetDate,
+        reason: 'slot_time_missing',
+      };
+    }
+    const summary = getRecordPhotoSummary(liveRecord, photosById);
+    const slotSummary = summary.slots.find(
+      (s) => s.segmentId === cleanSegId && s.slot === explicitSlot,
+    );
+    const existingPhotoId =
+      slotSummary?.photoId ??
+      (explicitSlot === 'in' ? (seg.inPhotoId ?? null) : (seg.outPhotoId ?? null));
+    const state = slotSummary?.state ?? (existingPhotoId ? 'present' : 'missing_photo');
+    const candidate = {
+      segmentId: cleanSegId,
+      segmentIndex: segIdx,
+      slot: explicitSlot,
+      clockIn: seg.clockIn ?? null,
+      clockOut: seg.clockOut ?? null,
+      existingPhotoId: existingPhotoId ?? null,
+      state,
+    };
+    if (state === 'missing_photo' && !candidate.existingPhotoId) {
+      return { action: 'bind', targetDate: effectiveTargetDate, candidate };
+    }
+    return {
+      action: 'need_confirm_replace',
+      targetDate: effectiveTargetDate,
+      candidate,
+      reason: state,
+    };
+  }
+
+  // 2. Bottom general attach entry for clock_in / clock_out / makeup
+  if (!liveRecord || liveRecord.noWork === true || liveSegs.length === 0) {
+    return {
+      action: 'need_save_first',
+      targetDate: effectiveTargetDate,
+      reason: effectiveTargetDate !== workDate ? 'target_date_no_saved_record' : 'no_saved_record',
+    };
+  }
+
+  // Block unsaved segment/time changes on current opened date (note/location-only edits remain allowed)
+  if (
+    effectiveTargetDate === workDate &&
+    Array.isArray(draftSegments) &&
+    hasUnsavedSegmentChanges(draftSegments, draftNoWork, liveRecord, liveSegs)
+  ) {
+    return {
+      action: 'need_save_first',
+      targetDate: effectiveTargetDate,
+      reason: 'unsaved_segment_changes',
+    };
+  }
+
+  const summary = getRecordPhotoSummary(liveRecord, photosById);
+  const candidates = summary.slots
+    .filter((s) => {
+      if (purposeKey === 'clock_in') return s.slot === 'in';
+      if (purposeKey === 'clock_out') return s.slot === 'out';
+      return s.slot === 'in' || s.slot === 'out';
+    })
+    .map((s) => {
+      const seg = liveSegs[s.segmentIndex] || liveSegs.find((item) => item?.id === s.segmentId) || null;
+      return {
+        segmentId: s.segmentId,
+        segmentIndex: s.segmentIndex,
+        slot: s.slot,
+        clockIn: seg?.clockIn ?? null,
+        clockOut: seg?.clockOut ?? null,
+        existingPhotoId: s.photoId ?? null,
+        state: s.state,
+      };
+    });
+
+  if (candidates.length === 0) {
+    return {
+      action: 'need_save_first',
+      targetDate: effectiveTargetDate,
+      reason: 'no_eligible_slot',
+    };
+  }
+
+  if (candidates.length === 1) {
+    const candidate = candidates[0];
+    if (candidate.state === 'missing_photo' && !candidate.existingPhotoId) {
+      return { action: 'bind', targetDate: effectiveTargetDate, candidate };
+    }
+    return {
+      action: 'need_confirm_replace',
+      targetDate: effectiveTargetDate,
+      candidate,
+      reason: candidate.state,
+    };
+  }
+
+  return {
+    action: 'need_pick_segment',
+    targetDate: effectiveTargetDate,
+    candidates,
+  };
+}

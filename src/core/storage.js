@@ -1167,10 +1167,18 @@ export async function attachPhotoToSegmentSlotTransaction({
   segmentId,
   slot, // 'in' | 'out'
   photo,
+  expectedPhotoId,
+  allowReplace = false,
 } = {}) {
   if (!isValidDateString(workDate)) {
     throw new RangeError(`Invalid workDate: ${String(workDate)}`);
   }
+  if (typeof segmentId !== 'string' || segmentId.trim().length === 0) {
+    const err = new Error('缺少明确的目标班次 ID，无法绑定补照');
+    err.code = 'SEGMENT_ID_REQUIRED';
+    throw err;
+  }
+  const targetSegmentId = segmentId.trim();
   if (slot !== 'in' && slot !== 'out') {
     throw new RangeError(`Invalid segment photo slot: ${String(slot)}`);
   }
@@ -1202,15 +1210,51 @@ export async function attachPhotoToSegmentSlotTransaction({
 
     const dayPhotos = await photosStore.index('by_workDate').getAll(workDate);
     const migrated = migrateRecordToV2(existing, { dayPhotos });
-    const targetIdx = segmentId
-      ? migrated.segments.findIndex((s) => s.id === segmentId)
-      : 0;
+    if (migrated.noWork === true) {
+      const err = new Error(`${workDate} 为调休记录，无法绑定上下班补照`);
+      err.code = 'RECORD_NO_WORK';
+      throw err;
+    }
+
+    const targetIdx = migrated.segments.findIndex((s) => s.id === targetSegmentId);
     if (targetIdx === -1) {
-      throw new Error(`未找到目标班次段：${String(segmentId)}`);
+      const err = new Error(`未找到目标班次段：${targetSegmentId}`);
+      err.code = 'SEGMENT_NOT_FOUND';
+      throw err;
     }
 
     const targetSeg = migrated.segments[targetIdx];
     const slotTime = slot === 'in' ? targetSeg.clockIn : targetSeg.clockOut;
+    if (parseTimeToMinutes(slotTime) === null) {
+      const err = new Error(`目标班次段缺少有效的${slot === 'in' ? '上班' : '下班'}时间，无法绑定补照`);
+      err.code = 'SLOT_TIME_MISSING';
+      throw err;
+    }
+
+    const currentPhotoId = slot === 'in' ? (targetSeg.inPhotoId ?? null) : (targetSeg.outPhotoId ?? null);
+    const hasExpected = expectedPhotoId !== undefined;
+    const normExpected =
+      typeof expectedPhotoId === 'string' && expectedPhotoId.trim().length > 0
+        ? expectedPhotoId.trim()
+        : null;
+
+    if (currentPhotoId !== null) {
+      if (!allowReplace) {
+        const err = new Error('该班次槽位已有照片，需先确认替换');
+        err.code = 'SLOT_OCCUPIED';
+        throw err;
+      }
+      if (!hasExpected || currentPhotoId !== normExpected) {
+        const err = new Error('目标班次原照片已变化，请刷新后重新确认替换');
+        err.code = 'EXPECTED_PHOTO_MISMATCH';
+        throw err;
+      }
+    } else if (hasExpected && normExpected !== null) {
+      const err = new Error('目标槽位状态已变化，请刷新后重试');
+      err.code = 'EXPECTED_PHOTO_MISMATCH';
+      throw err;
+    }
+
     if (slotTime && !meta.takenTime) {
       meta.takenTime = slotTime;
     }
@@ -1249,15 +1293,28 @@ export async function attachPhotoToSegmentSlotTransaction({
  * and synchronizes segment inPhotoId/outPhotoId slot bindings on the same workDate record.
  */
 export async function updatePhotoPurposeTransaction(
-  { photoId, purpose, segmentId = null } = {},
+  {
+    photoId,
+    purpose,
+    segmentId = null,
+    slot = null,
+    expectedPhotoId,
+    allowReplace = false,
+    expectedSourcePurpose,
+    expectedSourceBinding,
+  } = {},
   dbOverride = null,
 ) {
   if (typeof photoId !== 'string' || photoId.trim().length === 0) {
     throw new RangeError(`Invalid photoId: ${String(photoId)}`);
   }
+  const cleanPhotoId = photoId.trim();
   const nextPurpose = typeof purpose === 'string' ? purpose.trim() : '';
   if (!nextPurpose) {
     throw new RangeError('Invalid photo purpose');
+  }
+  if (slot !== null && slot !== 'in' && slot !== 'out') {
+    throw new RangeError(`Invalid segment photo slot: ${String(slot)}`);
   }
 
   const nowMs = Date.now();
@@ -1268,34 +1325,182 @@ export async function updatePhotoPurposeTransaction(
 
   let updatedPhoto = null;
   let updatedRecord = null;
+  let unchanged = false;
 
   try {
     const photosStore = tx.objectStore('photos');
     const recordsStore = tx.objectStore('records');
 
-    const existingPhoto = await photosStore.get(photoId);
+    // 1. Validate source photo & expected purpose BEFORE any write
+    const existingPhoto = await photosStore.get(cleanPhotoId);
     if (!existingPhoto) {
       throw new Error('未找到该照片记录');
     }
-
-    updatedPhoto = {
-      ...existingPhoto,
-      purpose: nextPurpose,
-    };
-    await photosStore.put(updatedPhoto);
+    if (
+      expectedSourcePurpose !== undefined &&
+      existingPhoto.purpose !== expectedSourcePurpose
+    ) {
+      const err = new Error('原照片用途已发生变化，请刷新后重试');
+      err.code = 'SOURCE_PURPOSE_MISMATCH';
+      throw err;
+    }
 
     const workDate = existingPhoto.workDate;
+    const isSlotTargetPurpose =
+      nextPurpose === 'clock_in' || nextPurpose === 'clock_out' || nextPurpose === 'makeup';
+
+    let effectivePurpose = nextPurpose;
+    let targetSlot = null;
+    if (nextPurpose === 'clock_in') {
+      targetSlot = 'in';
+      if (slot !== null && slot !== targetSlot) {
+        throw new RangeError(`Purpose clock_in conflicts with slot: ${slot}`);
+      }
+    } else if (nextPurpose === 'clock_out') {
+      targetSlot = 'out';
+      if (slot !== null && slot !== targetSlot) {
+        throw new RangeError(`Purpose clock_out conflicts with slot: ${slot}`);
+      }
+    } else if (nextPurpose === 'makeup') {
+      if (slot !== 'in' && slot !== 'out') {
+        const err = new Error('补卡用途必须明确指定上班或下班槽位');
+        err.code = 'SLOT_REQUIRED';
+        throw err;
+      }
+      targetSlot = slot;
+      effectivePurpose = slot === 'in' ? 'clock_in' : 'clock_out';
+    }
+
+    let migrated = null;
+    let actualBindings = [];
     if (typeof workDate === 'string' && isValidDateString(workDate)) {
       const existingRec = await recordsStore.get(workDate);
       if (existingRec) {
         const dayPhotos = await photosStore.index('by_workDate').getAll(workDate);
-        const migrated = migrateRecordToV2(existingRec, { dayPhotos });
-        let changed = false;
+        migrated = migrateRecordToV2(existingRec, { dayPhotos });
+        for (const seg of migrated.segments) {
+          if (seg.inPhotoId === cleanPhotoId) {
+            actualBindings.push({ segmentId: seg.id, slot: 'in' });
+          }
+          if (seg.outPhotoId === cleanPhotoId) {
+            actualBindings.push({ segmentId: seg.id, slot: 'out' });
+          }
+        }
+      }
+    }
 
-        // 1. Unbind this photo from any segment slot that no longer matches its new purpose
+    // 2. Validate expected source binding BEFORE any write
+    if (expectedSourceBinding !== undefined) {
+      if (expectedSourceBinding === null) {
+        if (actualBindings.length > 0) {
+          const err = new Error('原照片绑定关系已发生变化，请刷新后重试');
+          err.code = 'SOURCE_BINDING_MISMATCH';
+          throw err;
+        }
+      } else {
+        const expSegId =
+          typeof expectedSourceBinding?.segmentId === 'string'
+            ? expectedSourceBinding.segmentId.trim()
+            : '';
+        const expSlot = expectedSourceBinding?.slot;
+        const matches =
+          actualBindings.length === 1 &&
+          actualBindings[0].segmentId === expSegId &&
+          actualBindings[0].slot === expSlot;
+        if (!matches) {
+          const err = new Error('原照片来源槽位已发生变化，请刷新后重试');
+          err.code = 'SOURCE_BINDING_MISMATCH';
+          throw err;
+        }
+      }
+    }
+
+    // 3. Resolve & validate target segment/slot BEFORE any write
+    let targetIdx = -1;
+    if (isSlotTargetPurpose) {
+      if (!migrated || migrated.noWork === true || migrated.segments.length === 0) {
+        const err = new Error('当前日期暂无已保存的班次记录，无法绑定为上下班照片');
+        err.code = 'NO_SAVED_RECORD';
+        throw err;
+      }
+
+      const cleanSegId =
+        typeof segmentId === 'string' && segmentId.trim().length > 0 ? segmentId.trim() : '';
+      if (cleanSegId) {
+        targetIdx = migrated.segments.findIndex((s) => s.id === cleanSegId);
+        if (targetIdx === -1) {
+          const err = new Error(`未找到目标班次段：${cleanSegId}`);
+          err.code = 'SEGMENT_NOT_FOUND';
+          throw err;
+        }
+      } else if (migrated.segments.length === 1) {
+        // Unambiguous single persisted segment (keeps compatibility with existing single-segment callers)
+        targetIdx = 0;
+      } else {
+        const err = new Error('存在多个班次段，必须明确指定目标班次');
+        err.code = 'AMBIGUOUS_TARGET_SEGMENT';
+        throw err;
+      }
+
+      const targetSeg = migrated.segments[targetIdx];
+      const slotTime = targetSlot === 'in' ? targetSeg.clockIn : targetSeg.clockOut;
+      if (parseTimeToMinutes(slotTime) === null) {
+        const err = new Error(
+          `目标班次段缺少有效的${targetSlot === 'in' ? '上班' : '下班'}时间，无法绑定`,
+        );
+        err.code = 'SLOT_TIME_MISSING';
+        throw err;
+      }
+
+      const alreadySameSlot =
+        actualBindings.length === 1 &&
+        actualBindings[0].segmentId === targetSeg.id &&
+        actualBindings[0].slot === targetSlot;
+      if (alreadySameSlot && existingPhoto.purpose === effectivePurpose) {
+        updatedPhoto = existingPhoto;
+        updatedRecord = migrated;
+        unchanged = true;
+      } else {
+        const currentTargetPhotoId =
+          targetSlot === 'in' ? (targetSeg.inPhotoId ?? null) : (targetSeg.outPhotoId ?? null);
+        const hasExpected = expectedPhotoId !== undefined;
+        const normExpected =
+          typeof expectedPhotoId === 'string' && expectedPhotoId.trim().length > 0
+            ? expectedPhotoId.trim()
+            : null;
+
+        if (currentTargetPhotoId !== null && currentTargetPhotoId !== cleanPhotoId) {
+          if (!allowReplace) {
+            const err = new Error('目标班次槽位已有照片，需先确认替换');
+            err.code = 'SLOT_OCCUPIED';
+            throw err;
+          }
+          if (!hasExpected || currentTargetPhotoId !== normExpected) {
+            const err = new Error('目标班次原照片已变化，请刷新后重新确认替换');
+            err.code = 'EXPECTED_PHOTO_MISMATCH';
+            throw err;
+          }
+        } else if (currentTargetPhotoId === null && hasExpected && normExpected !== null) {
+          const err = new Error('目标槽位状态已变化，请刷新后重试');
+          err.code = 'EXPECTED_PHOTO_MISMATCH';
+          throw err;
+        }
+      }
+    }
+
+    // 4. All checks passed -> apply photo purpose + unbind/bind atomically in ONE transaction
+    if (!unchanged) {
+      updatedPhoto = {
+        ...existingPhoto,
+        purpose: effectivePurpose,
+      };
+      await photosStore.put(updatedPhoto);
+
+      if (migrated) {
+        let changed = false;
         let nextSegments = migrated.segments.map((seg) => {
           let nextSeg = seg;
-          if (nextSeg.inPhotoId === photoId && nextPurpose !== 'clock_in') {
+          if (nextSeg.inPhotoId === cleanPhotoId && effectivePurpose !== 'clock_in') {
             nextSeg = {
               ...nextSeg,
               inPhotoId: null,
@@ -1303,7 +1508,7 @@ export async function updatePhotoPurposeTransaction(
             };
             changed = true;
           }
-          if (nextSeg.outPhotoId === photoId && nextPurpose !== 'clock_out') {
+          if (nextSeg.outPhotoId === cleanPhotoId && effectivePurpose !== 'clock_out') {
             nextSeg = {
               ...nextSeg,
               outPhotoId: null,
@@ -1314,34 +1519,37 @@ export async function updatePhotoPurposeTransaction(
           return nextSeg;
         });
 
-        // 2. If new purpose is clock_in / clock_out, bind to target or first missing/available segment slot
-        if ((nextPurpose === 'clock_in' || nextPurpose === 'clock_out') && nextSegments.length > 0) {
-          const isIn = nextPurpose === 'clock_in';
-          const alreadyBound = nextSegments.some((s) =>
-            isIn ? s.inPhotoId === photoId : s.outPhotoId === photoId,
-          );
-          if (!alreadyBound) {
-            let targetIdx = segmentId
-              ? nextSegments.findIndex((s) => s.id === segmentId)
-              : -1;
-            if (targetIdx === -1) {
-              targetIdx = nextSegments.findIndex((s) =>
-                isIn
-                  ? s.inPhotoState === 'missing_photo' || !s.inPhotoId
-                  : s.outPhotoState === 'missing_photo' || !s.outPhotoId,
-              );
+        if (isSlotTargetPurpose && targetIdx !== -1) {
+          const targetSeg = nextSegments[targetIdx];
+          const photoState = existingPhoto.cleaned
+            ? 'cleaned'
+            : existingPhoto.missingFile
+              ? 'restored_no_photo'
+              : 'present';
+          // Also unbind this same photoId if it was previously bound to another segment of the same slot
+          nextSegments = nextSegments.map((seg, idx) => {
+            if (idx === targetIdx) {
+              if (targetSlot === 'in') {
+                if (seg.inPhotoId === cleanPhotoId && seg.inPhotoState === photoState) return seg;
+                changed = true;
+                return { ...seg, inPhotoId: cleanPhotoId, inPhotoState: photoState };
+              }
+              if (seg.outPhotoId === cleanPhotoId && seg.outPhotoState === photoState) return seg;
+              changed = true;
+              return { ...seg, outPhotoId: cleanPhotoId, outPhotoState: photoState };
             }
-            if (targetIdx === -1) {
-              targetIdx = 0;
+            if (targetSlot === 'in' && seg.inPhotoId === cleanPhotoId) {
+              changed = true;
+              return { ...seg, inPhotoId: null, inPhotoState: seg.clockIn ? 'missing_photo' : null };
             }
-            const photoState = existingPhoto.cleaned ? 'cleaned' : 'present';
-            nextSegments = nextSegments.map((seg, idx) => {
-              if (idx !== targetIdx) return seg;
-              return isIn
-                ? { ...seg, inPhotoId: photoId, inPhotoState: photoState }
-                : { ...seg, outPhotoId: photoId, outPhotoState: photoState };
-            });
-            changed = true;
+            if (targetSlot === 'out' && seg.outPhotoId === cleanPhotoId) {
+              changed = true;
+              return { ...seg, outPhotoId: null, outPhotoState: seg.clockOut ? 'missing_photo' : null };
+            }
+            return seg;
+          });
+          if (!targetSeg) {
+            changed = false;
           }
         }
 
@@ -1368,7 +1576,7 @@ export async function updatePhotoPurposeTransaction(
     throw normalizeStorageError(err);
   }
 
-  return { photo: updatedPhoto, record: updatedRecord };
+  return { photo: updatedPhoto, record: updatedRecord, unchanged };
 }
 
 /**

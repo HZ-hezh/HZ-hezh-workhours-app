@@ -87,6 +87,8 @@ import {
   getActivePreviewCalc,
   summarizeWorkRecords,
   getCalendarDayDisplay,
+  syncDraftSegmentsWithLivePhotos,
+  resolveDayPhotoAttachPlan,
 } from '../src/core/status.js';
 
 import {
@@ -2484,5 +2486,254 @@ describe('26. Calendar weekend normal workday badge (班 vs 休) without affecti
   });
 });
 
+describe('S2 Day Detail photo attach plan & segment photo sync', () => {
+  function seg(overrides = {}) {
+    return {
+      id: 'seg_1',
+      clockIn: '08:00',
+      clockOut: '17:00',
+      inPhotoId: null,
+      outPhotoId: null,
+      inPhotoState: 'missing_photo',
+      outPhotoState: 'missing_photo',
+      ...overrides,
+    };
+  }
 
+  function recWithSegs(workDate, segments, extra = {}) {
+    return makeRecord({
+      workDate,
+      clockIn: segments[0]?.clockIn ?? null,
+      clockOut: segments[segments.length - 1]?.clockOut ?? null,
+      segments,
+      ...extra,
+    });
+  }
+
+  it('single missing slot binds directly for clock_in and clock_out', () => {
+    const rec = recWithSegs('2026-12-01', [seg()]);
+    const inPlan = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-01',
+      liveRecord: rec,
+      draftSegments: [seg()],
+    });
+    assert.equal(inPlan.action, 'bind');
+    assert.equal(inPlan.candidate.segmentId, 'seg_1');
+    assert.equal(inPlan.candidate.slot, 'in');
+    assert.equal(inPlan.candidate.existingPhotoId, null);
+
+    const outPlan = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_out',
+      workDate: '2026-12-01',
+      liveRecord: rec,
+      draftSegments: [seg()],
+    });
+    assert.equal(outPlan.action, 'bind');
+    assert.equal(outPlan.candidate.slot, 'out');
+  });
+
+  it('blocks slot purposes when no saved record exists (same-day and cross-date)', () => {
+    const sameDay = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-02',
+      liveRecord: null,
+      draftSegments: [seg({ clockIn: '08:00', clockOut: '17:00' })],
+    });
+    assert.equal(sameDay.action, 'need_save_first');
+    assert.equal(sameDay.reason, 'no_saved_record');
+
+    const crossDay = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-05',
+      targetDate: '2026-12-06',
+      liveRecord: null,
+      draftSegments: [seg()],
+    });
+    assert.equal(crossDay.action, 'need_save_first');
+    assert.equal(crossDay.reason, 'target_date_no_saved_record');
+  });
+
+  it('blocks unsaved segment additions/time edits but allows note-only drafts', () => {
+    const live = recWithSegs('2026-12-04', [
+      seg({ clockOut: '12:00', inPhotoId: 'p1', outPhotoId: 'p2', inPhotoState: 'present', outPhotoState: 'present' }),
+    ]);
+    const addedDraft = [
+      seg({ clockOut: '12:00', inPhotoId: 'p1', outPhotoId: 'p2', inPhotoState: 'present', outPhotoState: 'present' }),
+      seg({ id: 'seg_2', clockIn: '13:00', clockOut: '17:00', inPhotoState: null, outPhotoState: null }),
+    ];
+    const blocked = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-04',
+      liveRecord: live,
+      draftSegments: addedDraft,
+    });
+    assert.equal(blocked.action, 'need_save_first');
+    assert.equal(blocked.reason, 'unsaved_segment_changes');
+
+    const timeEdited = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-04',
+      liveRecord: live,
+      draftSegments: [seg({ clockOut: '12:30' })],
+    });
+    assert.equal(timeEdited.action, 'need_save_first');
+    assert.equal(timeEdited.reason, 'unsaved_segment_changes');
+
+    const noteOnly = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-04',
+      liveRecord: live,
+      photosById: { p1: { id: 'p1' }, p2: { id: 'p2' } },
+      draftSegments: [seg({ clockOut: '12:00' })],
+    });
+    assert.equal(noteOnly.action, 'need_confirm_replace');
+    assert.equal(noteOnly.candidate.existingPhotoId, 'p1');
+  });
+
+  it('requires explicit segment pick for multi-segment ambiguity (both missing or mixed)', () => {
+    const bothMissing = recWithSegs('2026-12-08', [
+      seg({ id: 'seg_1', clockIn: '08:00', clockOut: '12:00' }),
+      seg({ id: 'seg_2', clockIn: '13:00', clockOut: '17:00' }),
+    ]);
+    const planBoth = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-08',
+      liveRecord: bothMissing,
+      draftSegments: bothMissing.segments,
+    });
+    assert.equal(planBoth.action, 'need_pick_segment');
+    assert.deepEqual(
+      planBoth.candidates.map((c) => c.segmentId),
+      ['seg_1', 'seg_2'],
+    );
+
+    const mixed = recWithSegs('2026-12-08', [
+      seg({ id: 'seg_1', clockIn: '08:00', clockOut: '12:00', inPhotoId: 'p1', inPhotoState: 'present' }),
+      seg({ id: 'seg_2', clockIn: '13:00', clockOut: '17:00' }),
+    ]);
+    const planMixed = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-08',
+      liveRecord: mixed,
+      photosById: { p1: { id: 'p1' } },
+      draftSegments: mixed.segments,
+    });
+    assert.equal(planMixed.action, 'need_pick_segment');
+    assert.equal(planMixed.candidates.length, 2);
+  });
+
+  it('resolves cross-date target using target record rather than source draft', () => {
+    const targetRec = recWithSegs('2026-12-06', [seg({ id: 'seg_1', clockIn: '08:10', clockOut: '17:10' })]);
+    const plan = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-05',
+      targetDate: '2026-12-06',
+      liveRecord: targetRec,
+      draftSegments: [seg({ id: 'draft_only', clockIn: '09:00', clockOut: '18:00' })],
+    });
+    assert.equal(plan.action, 'bind');
+    assert.equal(plan.targetDate, '2026-12-06');
+    assert.equal(plan.candidate.segmentId, 'seg_1');
+    assert.equal(plan.candidate.clockIn, '08:10');
+  });
+
+  it('handles explicit segmentId strictly without fallback to index 0', () => {
+    const live = recWithSegs('2026-12-09', [
+      seg({ id: 'seg_1', clockIn: '08:00', clockOut: '10:00' }),
+      seg({ id: 'seg_2', clockIn: '11:00', clockOut: null }),
+    ]);
+    const ok = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-09',
+      liveRecord: live,
+      explicitSegmentId: 'seg_2',
+      explicitSlot: 'in',
+    });
+    assert.equal(ok.action, 'bind');
+    assert.equal(ok.candidate.segmentId, 'seg_2');
+
+    const missingSeg = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-09',
+      liveRecord: live,
+      explicitSegmentId: 'seg_99',
+      explicitSlot: 'in',
+    });
+    assert.equal(missingSeg.action, 'need_save_first');
+    assert.equal(missingSeg.reason, 'segment_not_persisted');
+
+    const noTime = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_out',
+      workDate: '2026-12-09',
+      liveRecord: live,
+      explicitSegmentId: 'seg_2',
+      explicitSlot: 'out',
+    });
+    assert.equal(noTime.action, 'need_save_first');
+    assert.equal(noTime.reason, 'slot_time_missing');
+  });
+
+  it('keeps ordinary attachments unbound and protects cleaned / restored_no_photo slots', () => {
+    for (const purposeKey of ['field', 'midway']) {
+      const att = resolveDayPhotoAttachPlan({
+        purposeKey,
+        workDate: '2026-12-02',
+        liveRecord: null,
+        draftSegments: [seg()],
+      });
+      assert.equal(att.action, 'attachment');
+      assert.equal(att.purpose, purposeKey);
+    }
+
+    const cleanedRec = recWithSegs('2026-12-10', [
+      seg({ inPhotoId: 'old_c', inPhotoState: 'cleaned' }),
+    ]);
+    const cleanedPlan = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-10',
+      liveRecord: cleanedRec,
+      photosById: { old_c: { id: 'old_c', cleaned: true } },
+    });
+    assert.equal(cleanedPlan.action, 'need_confirm_replace');
+    assert.equal(cleanedPlan.reason, 'cleaned');
+    assert.equal(cleanedPlan.candidate.existingPhotoId, 'old_c');
+
+    const restoredRec = recWithSegs('2026-12-10', [
+      seg({ inPhotoId: 'old_r', inPhotoState: 'restored_no_photo' }),
+    ]);
+    const restoredPlan = resolveDayPhotoAttachPlan({
+      purposeKey: 'clock_in',
+      workDate: '2026-12-10',
+      liveRecord: restoredRec,
+      photosById: { old_r: { id: 'old_r', missingFile: true } },
+    });
+    assert.equal(restoredPlan.action, 'need_confirm_replace');
+    assert.equal(restoredPlan.reason, 'restored_no_photo');
+    assert.equal(restoredPlan.candidate.existingPhotoId, 'old_r');
+  });
+
+  it('syncDraftSegmentsWithLivePhotos never borrows by index for stable unmatched ids', () => {
+    const liveSegs = [
+      seg({ id: 'seg_1', inPhotoId: 'p1', outPhotoId: 'p2', inPhotoState: 'present', outPhotoState: 'present' }),
+      seg({ id: 'seg_2', inPhotoId: 'p3', outPhotoId: 'p4', inPhotoState: 'present', outPhotoState: 'present' }),
+    ];
+    const draftSegs = [
+      seg({ id: 'seg_2', inPhotoId: null, outPhotoId: null, inPhotoState: null, outPhotoState: null }),
+      seg({ id: 'seg_3', clockIn: '13:00', clockOut: '17:00', inPhotoId: null, outPhotoId: null, inPhotoState: null, outPhotoState: null }),
+    ];
+    const synced = syncDraftSegmentsWithLivePhotos(draftSegs, liveSegs);
+    assert.equal(synced[0].inPhotoId, 'p3');
+    assert.equal(synced[0].outPhotoId, 'p4');
+    assert.equal(synced[1].inPhotoId, null);
+    assert.equal(synced[1].outPhotoId, null);
+
+    // Legacy id-less segment keeps minimal index compatibility when unclaimed
+    const legacySynced = syncDraftSegmentsWithLivePhotos(
+      [{ id: '', clockIn: '08:00', clockOut: '12:00', inPhotoId: null, outPhotoId: null }],
+      [seg({ id: 'seg_1', inPhotoId: 'legacy_p1', inPhotoState: 'present' })],
+    );
+    assert.equal(legacySynced[0].inPhotoId, 'legacy_p1');
+  });
+});
 
