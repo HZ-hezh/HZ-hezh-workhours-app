@@ -1644,52 +1644,94 @@ async function renderFullScaledOcrBlob(cleanImg) {
  * to a clean scaled full image only if cropped passes did not extract both.
  * Always closes ImageBitmap and zeroes temporary canvases in finally.
  */
-async function runMultiRegionWatermarkOcr(fileOrBlob, session, { signal } = {}) {
+function releaseCleanImageSafe(cleanImg) {
+  if (!cleanImg || typeof cleanImg !== 'object') {
+    return;
+  }
+  if (typeof cleanImg.release === 'function') {
+    try {
+      cleanImg.release();
+    } catch {
+      // Ignore release errors on detached or non-ImageBitmap objects
+    }
+    return;
+  }
+  if (typeof cleanImg.close === 'function') {
+    try {
+      cleanImg.close();
+    } catch {
+      // Ignore close errors on detached bitmaps
+    }
+  }
+}
+
+function canUseCanvasOcr() {
+  return typeof document !== 'undefined' && typeof document.createElement === 'function';
+}
+
+function makeOcrPassKey(pass) {
+  return `${pass?.region?.name || ''}|${Boolean(pass?.invert)}|${Boolean(pass?.whiteBoost)}`;
+}
+
+async function runMultiRegionWatermarkOcr(
+  fileOrBlob,
+  session,
+  { signal, cleanImage = null } = {},
+) {
   if (signal?.aborted) {
-    return { text: '', error: null };
+    return { text: '', error: null, matchedPass: null };
   }
   if (!session || session.failed) {
     return {
       text: '',
       error: session?.failed ? new Error(session.errorMessage || OCR_INIT_FAILED_MESSAGE) : null,
+      matchedPass: null,
     };
   }
 
-  if (
-    !fileOrBlob ||
-    typeof document === 'undefined' ||
-    typeof document.createElement !== 'function'
-  ) {
+  if (!fileOrBlob || !canUseCanvasOcr()) {
     const directRes = await session.recognize(fileOrBlob);
-    return { text: directRes.text || '', error: directRes.error || null };
+    return { text: directRes.text || '', error: directRes.error || null, matchedPass: null };
   }
 
-  let cleanImg = null;
-  try {
-    cleanImg = await decodeCleanImage(fileOrBlob);
-  } catch {
-    const fallbackRes = await session.recognize(fileOrBlob);
-    return { text: fallbackRes.text || '', error: fallbackRes.error || null };
+  let cleanImg = cleanImage;
+  let ownsCleanImg = false;
+  if (!cleanImg) {
+    try {
+      cleanImg = await decodeCleanImage(fileOrBlob);
+      ownsCleanImg = true;
+    } catch {
+      const fallbackRes = await session.recognize(fileOrBlob);
+      return { text: fallbackRes.text || '', error: fallbackRes.error || null, matchedPass: null };
+    }
   }
 
   const collectedTexts = [];
   const foundDates = new Set();
   const foundTimes = new Set();
   let lastError = null;
+  let matchedPass = null;
 
-  const absorbResult = (ocrRes) => {
+  const absorbResult = (ocrRes, pass = null) => {
     if (!ocrRes) return;
     if (ocrRes.error) {
       lastError = ocrRes.error;
       return;
     }
     if (typeof ocrRes.text === 'string' && ocrRes.text.trim()) {
+      const prevDates = foundDates.size;
+      const prevTimes = foundTimes.size;
       collectedTexts.push(ocrRes.text);
       for (const d of extractDateCandidatesFromText(ocrRes.text)) {
         foundDates.add(d);
       }
       for (const t of extractTimeCandidatesFromText(ocrRes.text)) {
         foundTimes.add(t);
+      }
+      if (pass && (foundDates.size > prevDates || foundTimes.size > prevTimes)) {
+        if (!matchedPass || (foundDates.size >= 1 && foundTimes.size >= 1)) {
+          matchedPass = pass;
+        }
       }
     }
   };
@@ -1717,7 +1759,7 @@ async function runMultiRegionWatermarkOcr(fileOrBlob, session, { signal } = {}) 
         continue;
       }
       const res = await session.recognize(variantBlob);
-      absorbResult(res);
+      absorbResult(res, pass);
 
       // Early exit as soon as both a valid date and a valid time have been extracted cleanly
       if (foundDates.size >= 1 && foundTimes.size >= 1) {
@@ -1730,52 +1772,80 @@ async function runMultiRegionWatermarkOcr(fileOrBlob, session, { signal } = {}) 
       const fullBlob = await renderFullScaledOcrBlob(cleanImg);
       if (!signal?.aborted) {
         const res = await session.recognize(fullBlob || fileOrBlob);
-        absorbResult(res);
+        absorbResult(res, null);
       }
     }
 
     return {
       text: collectedTexts.join('\n'),
       error: collectedTexts.length === 0 ? lastError : null,
+      matchedPass,
     };
   } finally {
-    cleanImg?.release?.();
+    if (ownsCleanImg) {
+      releaseCleanImageSafe(cleanImg);
+    }
   }
 }
 
 /**
  * Runs local `chi_sim_fast` OCR strictly on cropped watermark regions ONLY (never full image)
  * to extract Chinese watermark location text (e.g. `地点：浙江省宁波市鄞州区...`).
- * Exits early as soon as a valid location candidate is found and releases decoded bitmap in finally.
+ * Prioritizes the `eng`-matched watermark region/pass when provided, exits early as soon as
+ * a valid location candidate is found, and safely releases any internally decoded bitmap in finally.
  */
-async function runWatermarkLocationChiOcr(fileOrBlob, chiSession, savedLocations = [], { signal } = {}) {
+async function runWatermarkLocationChiOcr(
+  fileOrBlob,
+  chiSession,
+  savedLocations = [],
+  { signal, cleanImage = null, preferredPass = null } = {},
+) {
   if (signal?.aborted || !chiSession || chiSession.failed) {
     return '';
   }
-  if (
-    !fileOrBlob ||
-    typeof document === 'undefined' ||
-    typeof document.createElement !== 'function'
-  ) {
+  if (!fileOrBlob || !canUseCanvasOcr()) {
     return '';
   }
 
-  let cleanImg = null;
-  try {
-    cleanImg = await decodeCleanImage(fileOrBlob);
-  } catch {
-    return '';
+  let cleanImg = cleanImage;
+  let ownsCleanImg = false;
+  if (!cleanImg) {
+    try {
+      cleanImg = await decodeCleanImage(fileOrBlob);
+      ownsCleanImg = true;
+    } catch {
+      return '';
+    }
   }
 
   const collectedTexts = [];
   try {
-    const passes = [
+    const defaultPasses = [
       { region: WATERMARK_OCR_REGIONS[0], invert: true, whiteBoost: true }, // bottom_35 white text
       { region: WATERMARK_OCR_REGIONS[1], invert: true, whiteBoost: true }, // bottom_left white text
       { region: WATERMARK_OCR_REGIONS[2], invert: true, whiteBoost: true }, // bottom_right white text
       { region: WATERMARK_OCR_REGIONS[0], invert: false, whiteBoost: false }, // bottom_35 dark text
       { region: WATERMARK_OCR_REGIONS[3], invert: true, whiteBoost: true }, // top_25 white text
     ];
+    const passes = [];
+    const seenPassKeys = new Set();
+    const pushPass = (pass) => {
+      if (!pass?.region) return;
+      const key = makeOcrPassKey(pass);
+      if (seenPassKeys.has(key)) return;
+      seenPassKeys.add(key);
+      passes.push(pass);
+    };
+    if (preferredPass?.region) {
+      pushPass({
+        region: preferredPass.region,
+        invert: Boolean(preferredPass.invert),
+        whiteBoost: Boolean(preferredPass.whiteBoost),
+      });
+    }
+    for (const pass of defaultPasses) {
+      pushPass(pass);
+    }
 
     for (const pass of passes) {
       if (signal?.aborted) {
@@ -1799,13 +1869,17 @@ async function runWatermarkLocationChiOcr(fileOrBlob, chiSession, savedLocations
 
     return collectedTexts.join('\n');
   } finally {
-    cleanImg?.release?.();
+    if (ownsCleanImg) {
+      releaseCleanImageSafe(cleanImg);
+    }
   }
 }
 
 const OCR_WORKER_IDLE_MS = 30_000;
 let sharedEngSession = null;
 let sharedChiSession = null;
+let pendingEngSessionPromise = null;
+let pendingChiSessionPromise = null;
 let idleTerminateTimer = null;
 
 function clearIdleOcrTimer() {
@@ -1839,6 +1913,8 @@ export async function terminateIdleOcrWorkers() {
   const chi = sharedChiSession;
   sharedEngSession = null;
   sharedChiSession = null;
+  pendingEngSessionPromise = null;
+  pendingChiSessionPromise = null;
   await Promise.all([
     eng?.terminate?.().catch(() => {}),
     chi?.terminate?.().catch(() => {}),
@@ -1848,15 +1924,35 @@ export async function terminateIdleOcrWorkers() {
 async function acquireSharedOcrSession(lang, { baseUrl, initTimeoutMs } = {}) {
   clearIdleOcrTimer();
   if (lang === 'chi_sim_fast') {
-    if (!sharedChiSession || sharedChiSession.failed) {
-      sharedChiSession = await createLocalChiOcrSession({ baseUrl, initTimeoutMs });
+    if (sharedChiSession && !sharedChiSession.failed) {
+      return sharedChiSession;
     }
-    return sharedChiSession;
+    if (!pendingChiSessionPromise) {
+      pendingChiSessionPromise = createLocalChiOcrSession({ baseUrl, initTimeoutMs })
+        .then((sess) => {
+          sharedChiSession = sess;
+          return sess;
+        })
+        .finally(() => {
+          pendingChiSessionPromise = null;
+        });
+    }
+    return pendingChiSessionPromise;
   }
-  if (!sharedEngSession || sharedEngSession.failed) {
-    sharedEngSession = await createLocalOcrSession({ baseUrl, initTimeoutMs, lang: 'eng' });
+  if (sharedEngSession && !sharedEngSession.failed) {
+    return sharedEngSession;
   }
-  return sharedEngSession;
+  if (!pendingEngSessionPromise) {
+    pendingEngSessionPromise = createLocalOcrSession({ baseUrl, initTimeoutMs, lang: 'eng' })
+      .then((sess) => {
+        sharedEngSession = sess;
+        return sess;
+      })
+      .finally(() => {
+        pendingEngSessionPromise = null;
+      });
+  }
+  return pendingEngSessionPromise;
 }
 
 /**
@@ -1869,15 +1965,32 @@ async function acquireSharedOcrSession(lang, { baseUrl, initTimeoutMs } = {}) {
 async function parsePhotoWithSession(
   fileOrBlob,
   sessionOrGetter,
-  { savedLocations = [], getChiSession = null, signal = null, nowMs = Date.now() } = {},
+  {
+    savedLocations = [],
+    getChiSession = null,
+    signal = null,
+    nowMs = Date.now(),
+    cleanImage = null,
+    preloaded = null,
+  } = {},
 ) {
-  const embeddedMeta = await extractEmbeddedPhotoMeta(fileOrBlob);
-  const exif = await extractExifLocalDateTime(fileOrBlob);
-  const exifLocation = await extractExifLocationData(fileOrBlob, savedLocations);
+  let embeddedMeta;
+  let exif;
+  let exifLocation;
+  if (preloaded) {
+    ({ embeddedMeta, exif, exifLocation } = preloaded);
+  } else {
+    [embeddedMeta, exif, exifLocation] = await Promise.all([
+      extractEmbeddedPhotoMeta(fileOrBlob),
+      extractExifLocalDateTime(fileOrBlob),
+      extractExifLocationData(fileOrBlob, savedLocations),
+    ]);
+  }
 
   let ocrText = '';
   let ocrFailed = false;
   let errorMessage = null;
+  let engMatchedPass = null;
 
   const hasExactEmbeddedDateTime = Boolean(
     embeddedMeta &&
@@ -1885,38 +1998,73 @@ async function parsePhotoWithSession(
       isValidDateString(embeddedMeta.workDate.trim()) &&
       normalizeTimeCandidate(embeddedMeta.time) !== null,
   );
+  const hasAuthoritativeEmbeddedMeta = Boolean(embeddedMeta);
+  const hasSavedGeofenceHit =
+    Array.isArray(exifLocation?.gpsNames) && exifLocation.gpsNames.length > 0;
 
-  if (!hasExactEmbeddedDateTime && !signal?.aborted) {
-    const session =
-      typeof sessionOrGetter === 'function' ? await sessionOrGetter() : sessionOrGetter;
-    if (session?.failed) {
-      ocrFailed = true;
-      errorMessage = session.errorMessage ?? OCR_INIT_FAILED_MESSAGE;
-    } else if (session && !signal?.aborted) {
-      const ocrRes = await runMultiRegionWatermarkOcr(fileOrBlob, session, { signal });
-      if (ocrRes.error) {
-        ocrFailed = true;
-        errorMessage = errorMessage || OCR_INIT_FAILED_MESSAGE;
-      } else {
-        ocrText = ocrRes.text;
-      }
+  const needEngOcr = !hasExactEmbeddedDateTime && !signal?.aborted;
+  const needChiOcr =
+    !hasAuthoritativeEmbeddedMeta &&
+    !hasSavedGeofenceHit &&
+    !signal?.aborted &&
+    typeof getChiSession === 'function';
+
+  let ownedCleanImg = null;
+  let effectiveCleanImg = cleanImage;
+  if (!effectiveCleanImg && (needEngOcr || needChiOcr) && fileOrBlob && canUseCanvasOcr()) {
+    try {
+      ownedCleanImg = await decodeCleanImage(fileOrBlob);
+      effectiveCleanImg = ownedCleanImg;
+    } catch {
+      ownedCleanImg = null;
+      effectiveCleanImg = null;
     }
   }
 
-  // Run cropped-watermark Chinese location OCR (`chi_sim_fast`) ONLY when the photo is NOT
-  // an authoritative WHMETA watermark image (our own WHMETA already carries exact locationName,
-  // including empty '' when user left location blank, preventing OCR from misreading "地点：未填写").
   let watermarkLocationText = '';
-  const hasAuthoritativeEmbeddedMeta = Boolean(embeddedMeta);
-  if (!hasAuthoritativeEmbeddedMeta && !signal?.aborted && typeof getChiSession === 'function') {
-    const chiSession = await getChiSession();
-    if (chiSession && !chiSession.failed) {
-      watermarkLocationText = await runWatermarkLocationChiOcr(
-        fileOrBlob,
-        chiSession,
-        savedLocations,
-        { signal },
-      );
+  try {
+    if (needEngOcr && !signal?.aborted) {
+      const session =
+        typeof sessionOrGetter === 'function' ? await sessionOrGetter() : sessionOrGetter;
+      if (session?.failed) {
+        ocrFailed = true;
+        errorMessage = session.errorMessage ?? OCR_INIT_FAILED_MESSAGE;
+      } else if (session && !signal?.aborted) {
+        const ocrRes = await runMultiRegionWatermarkOcr(fileOrBlob, session, {
+          signal,
+          cleanImage: effectiveCleanImg,
+        });
+        if (ocrRes.error) {
+          ocrFailed = true;
+          errorMessage = errorMessage || OCR_INIT_FAILED_MESSAGE;
+        } else {
+          ocrText = ocrRes.text;
+          engMatchedPass = ocrRes.matchedPass || null;
+        }
+      }
+    }
+
+    // Run cropped-watermark Chinese location OCR (`chi_sim_fast`) ONLY when the photo is NOT
+    // an authoritative WHMETA watermark image AND EXIF GPS did NOT already match a saved geofence.
+    // Prioritizes the `eng`-matched watermark region/pass and exits early on first location hit.
+    if (needChiOcr && !signal?.aborted) {
+      const chiSession = await getChiSession();
+      if (chiSession && !chiSession.failed) {
+        watermarkLocationText = await runWatermarkLocationChiOcr(
+          fileOrBlob,
+          chiSession,
+          savedLocations,
+          {
+            signal,
+            cleanImage: effectiveCleanImg,
+            preferredPass: engMatchedPass,
+          },
+        );
+      }
+    }
+  } finally {
+    if (ownedCleanImg) {
+      releaseCleanImageSafe(ownedCleanImg);
     }
   }
 
@@ -1942,7 +2090,8 @@ async function parsePhotoWithSession(
 /**
  * Parses a single photo 100% offline using Watermark (WHMETA / multi-region eng+chi_sim_fast OCR)
  * > EXIF shooting time & EXIF GPS (saved geofence -> offline China region), plus deterministic
- * SHA-256 contentHash. NEVER reads file.lastModified. Always terminates OCR workers in `finally`.
+ * SHA-256 contentHash. NEVER reads file.lastModified. Reuses shared local OCR workers by default
+ * (with 30s idle auto-terminate) to avoid cold worker re-initialization on consecutive photos.
  */
 export async function parseSinglePhoto(fileOrBlob, options = {}) {
   const {
@@ -1951,21 +2100,32 @@ export async function parseSinglePhoto(fileOrBlob, options = {}) {
     initTimeoutMs,
     signal = null,
     nowMs = Date.now(),
+    reuseWorkers = true,
   } = options ?? {};
   const contentHash = fileOrBlob ? await computeBlobHash(fileOrBlob) : null;
   let session = null;
   let chiSession = null;
 
   const getEngSession = async () => {
+    if (signal?.aborted) {
+      return null;
+    }
     if (!session) {
-      session = await createLocalOcrSession({ baseUrl, initTimeoutMs, lang: 'eng' });
+      session = reuseWorkers
+        ? await acquireSharedOcrSession('eng', { baseUrl, initTimeoutMs })
+        : await createLocalOcrSession({ baseUrl, initTimeoutMs, lang: 'eng' });
     }
     return session;
   };
 
   const getChiSession = async () => {
+    if (signal?.aborted) {
+      return null;
+    }
     if (!chiSession) {
-      chiSession = await createLocalChiOcrSession({ baseUrl, initTimeoutMs });
+      chiSession = reuseWorkers
+        ? await acquireSharedOcrSession('chi_sim_fast', { baseUrl, initTimeoutMs })
+        : await createLocalChiOcrSession({ baseUrl, initTimeoutMs });
     }
     return chiSession;
   };
@@ -1982,11 +2142,19 @@ export async function parseSinglePhoto(fileOrBlob, options = {}) {
       contentHash,
     };
   } finally {
-    if (session) {
-      await session.terminate();
-    }
-    if (chiSession) {
-      await chiSession.terminate();
+    if (signal?.aborted || !reuseWorkers) {
+      if (reuseWorkers) {
+        await terminateIdleOcrWorkers();
+      } else {
+        if (session) {
+          await session.terminate();
+        }
+        if (chiSession) {
+          await chiSession.terminate();
+        }
+      }
+    } else {
+      scheduleIdleOcrTermination();
     }
   }
 }
@@ -2160,6 +2328,48 @@ export async function parseBatchPhotosSerial(
     return chiSession;
   };
 
+  const prepareBatchFile = async (file) => {
+    if (signal?.aborted) {
+      return { contentHash: null, preloaded: null, cleanImage: null };
+    }
+    const hashPromise = computeBlobHash(file).catch(() => null);
+    const embeddedPromise = extractEmbeddedPhotoMeta(file).catch(() => null);
+    const exifPromise = extractExifLocalDateTime(file).catch(() => ({
+      workDate: null,
+      time: null,
+      rawDateTime: null,
+    }));
+    const exifLocPromise = extractExifLocationData(file, savedLocations).catch(() => ({
+      gpsNames: [],
+      offlineGeoNames: [],
+      textNames: [],
+      exifCoords: null,
+    }));
+    const decodePromise =
+      file && canUseCanvasOcr() ? decodeCleanImage(file).catch(() => null) : Promise.resolve(null);
+
+    const [contentHash, embeddedMeta, exif, exifLocation, cleanImage] = await Promise.all([
+      hashPromise,
+      embeddedPromise,
+      exifPromise,
+      exifLocPromise,
+      decodePromise,
+    ]);
+
+    if (signal?.aborted) {
+      releaseCleanImageSafe(cleanImage);
+      return { contentHash: null, preloaded: null, cleanImage: null };
+    }
+
+    return {
+      contentHash,
+      preloaded: { embeddedMeta, exif, exifLocation },
+      cleanImage,
+    };
+  };
+
+  let nextPreparedPromise = null;
+
   try {
     for (let i = 0; i < fileList.length; i += 1) {
       if (signal?.aborted) {
@@ -2171,15 +2381,20 @@ export async function parseBatchPhotosSerial(
       const fileName =
         typeof file?.name === 'string' && file.name.trim() ? file.name : `photo-${i + 1}.jpg`;
 
-      // Compute deterministic SHA-256 on original file BEFORE OCR or compression
-      let contentHash = null;
-      try {
-        contentHash = await computeBlobHash(file);
-      } catch {
-        contentHash = null;
+      const currentPreparedPromise = nextPreparedPromise || prepareBatchFile(file);
+      nextPreparedPromise = null;
+
+      // Controlled 1-step lookahead: overlap ONLY the next photo's hash/EXIF/decode
+      // while current photo runs OCR & compression (never spawns extra OCR workers).
+      if (i + 1 < fileList.length && !signal?.aborted) {
+        nextPreparedPromise = prepareBatchFile(fileList[i + 1]);
       }
 
+      const prepared = await currentPreparedPromise;
+      const contentHash = prepared.contentHash;
+
       if (signal?.aborted) {
+        releaseCleanImageSafe(prepared.cleanImage);
         cancelled = true;
         break;
       }
@@ -2188,6 +2403,7 @@ export async function parseBatchPhotosSerial(
         const hitBatchOther = batchSeenFiles.get(contentHash) || null;
         const hitKnown = knownHashes.has(contentHash);
         if (hitBatchOther || hitKnown) {
+          releaseCleanImageSafe(prepared.cleanImage);
           const dupEntry = buildDuplicateConflictEntry({
             file,
             fileName,
@@ -2223,29 +2439,38 @@ export async function parseBatchPhotosSerial(
       };
 
       if (signal?.aborted) {
+        releaseCleanImageSafe(prepared.cleanImage);
         cancelled = true;
         break;
       }
 
-      // Run the EXACT SAME offline recognition pipeline on the original file as parseSinglePhoto
-      const parsed = await parsePhotoWithSession(file, getEngSession, {
-        savedLocations,
-        getChiSession,
-        signal,
-        nowMs,
-      });
-
-      if (signal?.aborted) {
-        cancelled = true;
-        break;
-      }
-
+      let parsed = null;
       let photoData = null;
       let compressError = null;
       try {
-        photoData = await compressGalleryPhoto(file);
-      } catch (err) {
-        compressError = err instanceof Error ? err.message : String(err);
+        // Run the EXACT SAME offline recognition pipeline on the original file as parseSinglePhoto,
+        // reusing the single pre-decoded bitmap across eng OCR, chi OCR, and gallery compression.
+        parsed = await parsePhotoWithSession(file, getEngSession, {
+          savedLocations,
+          getChiSession,
+          signal,
+          nowMs,
+          cleanImage: prepared.cleanImage,
+          preloaded: prepared.preloaded,
+        });
+
+        if (signal?.aborted) {
+          cancelled = true;
+          break;
+        }
+
+        try {
+          photoData = await compressGalleryPhoto(file, { cleanImage: prepared.cleanImage });
+        } catch (err) {
+          compressError = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        releaseCleanImageSafe(prepared.cleanImage);
       }
 
       if (signal?.aborted) {
@@ -2274,6 +2499,11 @@ export async function parseBatchPhotosSerial(
       }
     }
   } finally {
+    if (nextPreparedPromise) {
+      await nextPreparedPromise
+        .then((p) => releaseCleanImageSafe(p?.cleanImage))
+        .catch(() => {});
+    }
     if (cancelled || !reuseWorkers) {
       if (reuseWorkers) {
         await terminateIdleOcrWorkers();

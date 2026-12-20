@@ -827,7 +827,7 @@ function getComparableDraftSegments(draftSegments) {
   return clean;
 }
 
-function hasUnsavedSegmentChanges(draftSegments, draftNoWork, liveRecord, liveSegs) {
+export function hasUnsavedSegmentChanges(draftSegments, draftNoWork, liveRecord, liveSegs) {
   if (Boolean(draftNoWork) !== Boolean(liveRecord.noWork)) {
     return true;
   }
@@ -1075,5 +1075,163 @@ export function resolveDayPhotoAttachPlan({
     action: 'need_pick_segment',
     targetDate: effectiveTargetDate,
     candidates,
+  };
+}
+
+/**
+ * Pure in-memory preview for editing a photo's time and optionally syncing it
+ * onto a specific persisted segment slot. Never mutates targetRecord.
+ */
+export function previewPhotoEditWorkHours({
+  targetRecord,
+  targetSegmentId = null,
+  targetSlot = null,
+  nextTakenTime = null,
+  nowMs = Date.now(),
+} = {}) {
+  const effectiveNow = isValidTimestampMs(nowMs) ? nowMs : Date.now();
+  const liveSegs = targetRecord ? getRecordSegments(targetRecord) : [];
+  if (!isPlainObjectLike(targetRecord) || targetRecord.noWork === true || liveSegs.length === 0) {
+    return {
+      valid: false,
+      errors: ['目标日期暂无有效班次记录'],
+      before: null,
+      after: null,
+      diffMinutes: null,
+    };
+  }
+  if (targetSlot !== 'in' && targetSlot !== 'out') {
+    return {
+      valid: false,
+      errors: ['必须明确指定上班或下班槽位'],
+      before: null,
+      after: null,
+      diffMinutes: null,
+    };
+  }
+
+  let targetIdx = -1;
+  const cleanSegId =
+    typeof targetSegmentId === 'string' && targetSegmentId.trim().length > 0
+      ? targetSegmentId.trim()
+      : '';
+  if (cleanSegId) {
+    targetIdx = liveSegs.findIndex((s) => s && s.id === cleanSegId);
+    if (targetIdx === -1) {
+      return {
+        valid: false,
+        errors: [`未找到目标班次段：${cleanSegId}`],
+        before: null,
+        after: null,
+        diffMinutes: null,
+      };
+    }
+  } else if (liveSegs.length === 1) {
+    targetIdx = 0;
+  } else {
+    return {
+      valid: false,
+      errors: ['必须明确指定目标班次段'],
+      before: null,
+      after: null,
+      diffMinutes: null,
+    };
+  }
+
+  const targetSeg = liveSegs[targetIdx];
+  const beforeStatus = deriveRecordStatus(targetRecord, effectiveNow);
+  let beforeCalc = null;
+  if (beforeStatus === RECORD_STATUS.COMPLETE) {
+    try {
+      beforeCalc = calcRecordWorkHours(targetRecord);
+    } catch {
+      beforeCalc = null;
+    }
+  }
+  const beforeTimeline = resolveSegmentTimeline(liveSegs);
+  const before = {
+    status: beforeStatus,
+    totalMinutes: beforeCalc?.totalMinutes ?? null,
+    regularMinutes: beforeCalc?.regularMinutes ?? null,
+    overtimeMinutes: beforeCalc?.overtimeMinutes ?? null,
+    lunchDeductedMinutes: beforeCalc?.lunchDeductedMinutes ?? null,
+    slotTime: targetSlot === 'in' ? (targetSeg.clockIn ?? null) : (targetSeg.clockOut ?? null),
+    isCrossMidnight: Boolean(
+      beforeTimeline.valid && beforeTimeline.intervals[targetIdx]?.isCrossMidnight,
+    ),
+  };
+
+  const cleanTime = typeof nextTakenTime === 'string' ? nextTakenTime.trim() : '';
+  if (!cleanTime || parseTimeToMinutes(cleanTime) === null) {
+    return {
+      valid: false,
+      errors: ['请输入有效的拍照时间（HH:MM）'],
+      before,
+      after: null,
+      diffMinutes: null,
+    };
+  }
+
+  const nextSegments = liveSegs.map((seg, idx) => {
+    const cloned = { ...seg };
+    if (idx === targetIdx) {
+      if (targetSlot === 'in') {
+        cloned.clockIn = cleanTime;
+      } else {
+        cloned.clockOut = cleanTime;
+      }
+    }
+    return cloned;
+  });
+
+  const timeline = resolveSegmentTimeline(nextSegments);
+  if (!timeline.valid) {
+    return {
+      valid: false,
+      errors: [...timeline.errors],
+      before,
+      after: null,
+      diffMinutes: null,
+    };
+  }
+
+  let edited;
+  try {
+    edited = applyTimeEdit(
+      targetRecord,
+      { segments: nextSegments, updatedAt: effectiveNow },
+      effectiveNow,
+    );
+  } catch (err) {
+    return {
+      valid: false,
+      errors: [err?.message || '工时校验失败'],
+      before,
+      after: null,
+      diffMinutes: null,
+    };
+  }
+
+  const after = {
+    status: edited.status,
+    totalMinutes: edited.calc?.totalMinutes ?? null,
+    regularMinutes: edited.calc?.regularMinutes ?? null,
+    overtimeMinutes: edited.calc?.overtimeMinutes ?? null,
+    lunchDeductedMinutes: edited.calc?.lunchDeductedMinutes ?? null,
+    slotTime: cleanTime,
+    isCrossMidnight: Boolean(timeline.intervals[targetIdx]?.isCrossMidnight),
+    record: edited.record,
+  };
+  const diffMinutes =
+    before.totalMinutes !== null && after.totalMinutes !== null
+      ? after.totalMinutes - before.totalMinutes
+      : null;
+
+  return {
+    valid: true,
+    errors: [],
+    before,
+    after,
+    diffMinutes,
   };
 }

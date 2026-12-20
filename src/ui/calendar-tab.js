@@ -26,7 +26,9 @@ import {
   summarizeWorkRecords,
   getCalendarDayDisplay,
   syncDraftSegmentsWithLivePhotos,
+  hasUnsavedSegmentChanges,
   resolveDayPhotoAttachPlan,
+  previewPhotoEditWorkHours,
 } from '../core/status.js';
 import {
   renderWatermarkedPreview,
@@ -45,6 +47,7 @@ import {
   getPhotoSavePathLabel,
 } from '../core/media-share.js';
 import { openPostCaptureShareSheet } from './clock-flow.js';
+import { openMonthlyTimesheetSheet } from './timesheet-sheet.js';
 import {
   escapeHtml,
   showToast,
@@ -172,7 +175,7 @@ export function openDayDetailDrawer(store, workDate) {
   store.beginDraft('day-detail');
 
   const initialState = store.getState();
-  const existing = initialState.recordsByDate?.[workDate] || null;
+  let existing = initialState.recordsByDate?.[workDate] || null;
   const settings = initialState.settings || {};
   const dayOverrides = initialState.dayOverrides || {};
 
@@ -687,6 +690,24 @@ export function openDayDetailDrawer(store, workDate) {
     if (!liveRec) return;
     const liveSegs = getRecordSegments(liveRec);
     draftSegments = syncDraftSegmentsWithLivePhotos(draftSegments, liveSegs);
+  }
+
+  function syncDrawerFromLiveRecordAfterTimeSync() {
+    const liveRec = store.getState().recordsByDate?.[workDate] || null;
+    existing = liveRec;
+    draftSegments = cloneInitialSegments(liveRec);
+    nextSegSeq = Math.max(
+      draftSegments.length + 1,
+      draftSegments.reduce((maxSeq, seg) => {
+        const m = /^seg_(\d+)$/.exec(String(seg?.id || ''));
+        return m ? Math.max(maxSeq, Number(m[1]) + 1) : maxSeq;
+      }, 1),
+    );
+    draftNoWork = Boolean(liveRec?.noWork);
+    draftManualMissing = Boolean(liveRec?.manualMissing);
+    if (noWorkCheckbox) {
+      noWorkCheckbox.checked = draftNoWork;
+    }
   }
 
   async function handlePatchPhotoForSegmentSlot(segmentId, slot, file) {
@@ -1582,6 +1603,408 @@ export function openDayDetailDrawer(store, workDate) {
     }
   }
 
+  async function openEditPhotoMetadataDialog(meta) {
+    const latestInitial = store.getState();
+    const liveMeta = latestInitial.photosById?.[meta.id] || meta;
+    const sourceDate = liveMeta.workDate || workDate;
+    const sourceBinding = findPhotoSourceBinding(liveMeta.id);
+    const expectedSourceBinding = sourceBinding
+      ? { segmentId: sourceBinding.segmentId, slot: sourceBinding.slot }
+      : null;
+
+    const purposeOptions = [...ATTACHMENT_PURPOSES];
+    if (
+      liveMeta.purpose &&
+      !purposeOptions.some((item) => item.key === liveMeta.purpose)
+    ) {
+      purposeOptions.push({
+        key: liveMeta.purpose,
+        label: getPhotoPurposeLabel(liveMeta.purpose),
+      });
+    }
+
+    const bodyEl = document.createElement('div');
+    bodyEl.style.display = 'flex';
+    bodyEl.style.flexDirection = 'column';
+    bodyEl.style.gap = '12px';
+    bodyEl.innerHTML = `
+      <div class="field-group">
+        <label class="field-label" for="edit-photo-date">所属日期</label>
+        <input id="edit-photo-date" type="date" class="input" data-testid="edit-photo-date" value="${escapeHtml(sourceDate)}" />
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="edit-photo-time">拍照时间（可选，同步工时必填）</label>
+        <input id="edit-photo-time" type="time" class="input" data-testid="edit-photo-time" value="${escapeHtml(liveMeta.takenTime || '')}" />
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="edit-photo-purpose">照片用途</label>
+        <select id="edit-photo-purpose" class="input" data-testid="edit-photo-purpose">
+          ${purposeOptions
+            .map(
+              (p) =>
+                `<option value="${escapeHtml(p.key)}"${p.key === liveMeta.purpose ? ' selected' : ''}>${escapeHtml(p.label)}</option>`,
+            )
+            .join('')}
+        </select>
+      </div>
+      <div class="field-group" data-role="edit-photo-segment-group">
+        <label class="field-label" for="edit-photo-segment">明确所属班次与槽位</label>
+        <select id="edit-photo-segment" class="input" data-testid="edit-photo-segment"></select>
+      </div>
+      <label class="checkbox-row" style="display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer;">
+        <input type="checkbox" data-testid="edit-photo-sync-time" />
+        <span>同步更新对应班次实际工时</span>
+      </label>
+      <div class="notice-box" data-testid="edit-photo-work-preview" style="display:none;padding:10px 12px;border-radius:10px;border:1px solid #E5DFD5;background:#F7F5F0;font-size:13px;line-height:1.5;"></div>
+      <div class="error-text" data-testid="edit-photo-error" style="display:none;color:#C23B2B;font-size:13px;line-height:1.45;"></div>
+    `;
+
+    const footerEl = document.createElement('div');
+    footerEl.style.display = 'flex';
+    footerEl.style.gap = '8px';
+    footerEl.style.width = '100%';
+    footerEl.innerHTML = `
+      <button type="button" class="btn btn-secondary" style="flex:1;min-height:44px;" data-action="cancel">取消</button>
+      <button type="button" class="btn btn-primary" style="flex:1;min-height:44px;" data-action="save" data-testid="edit-photo-save-btn">保存修改</button>
+    `;
+
+    const dateInput = bodyEl.querySelector('[data-testid="edit-photo-date"]');
+    const timeInput = bodyEl.querySelector('[data-testid="edit-photo-time"]');
+    const purposeSelect = bodyEl.querySelector('[data-testid="edit-photo-purpose"]');
+    const segmentGroup = bodyEl.querySelector('[data-role="edit-photo-segment-group"]');
+    const segmentSelect = bodyEl.querySelector('[data-testid="edit-photo-segment"]');
+    const syncCheckbox = bodyEl.querySelector('[data-testid="edit-photo-sync-time"]');
+    const previewEl = bodyEl.querySelector('[data-testid="edit-photo-work-preview"]');
+    const errorEl = bodyEl.querySelector('[data-testid="edit-photo-error"]');
+    const cancelBtn = footerEl.querySelector('[data-action="cancel"]');
+    const saveBtn = footerEl.querySelector('[data-action="save"]');
+
+    const sheet = openSheet({
+      title: '编辑照片信息',
+      bodyEl,
+      footerEl,
+    });
+
+    const formatPreviewStatus = (st) => {
+      if (st === RECORD_STATUS.COMPLETE) return '已完成';
+      if (st === RECORD_STATUS.ACTIVE) return '进行中';
+      if (st === RECORD_STATUS.NO_WORK) return '休息/未工';
+      if (st === RECORD_STATUS.MISSING) return '缺卡';
+      return '未记录';
+    };
+
+    const formatPreviewHours = (snap) => {
+      if (!snap || snap.totalMinutes === null) return '—';
+      const reg = formatMinutesToChineseDuration(snap.regularMinutes ?? 0);
+      const ot = formatMinutesToChineseDuration(snap.overtimeMinutes ?? 0);
+      return `${formatMinutesToChineseDuration(snap.totalMinutes)}（正班 ${reg} / 加班 ${ot}）`;
+    };
+
+    let currentCandidates = [];
+    let currentTargetRecord = null;
+    let currentHasBlockingError = false;
+    let saving = false;
+
+    const getIsSlotPurpose = (pKey) =>
+      pKey === 'clock_in' || pKey === 'clock_out' || pKey === 'makeup';
+
+    const buildCandidatesForTarget = (targetRec, purposeKey, photosByIdMap) => {
+      if (!targetRec || targetRec.noWork === true) return [];
+      const liveSegs = getRecordSegments(targetRec);
+      if (liveSegs.length === 0) return [];
+      const summary = getRecordPhotoSummary(targetRec, photosByIdMap);
+      const allowedSlots =
+        purposeKey === 'clock_in'
+          ? ['in']
+          : purposeKey === 'clock_out'
+            ? ['out']
+            : ['in', 'out'];
+      const list = [];
+      for (let i = 0; i < liveSegs.length; i += 1) {
+        const seg = liveSegs[i];
+        const segId = seg.id || `seg_${i + 1}`;
+        for (const slot of allowedSlots) {
+          const slotSummary = summary.slots.find(
+            (s) => s.segmentId === segId && s.slot === slot,
+          );
+          const existingPhotoId =
+            slotSummary?.photoId ?? (slot === 'in' ? (seg.inPhotoId ?? null) : (seg.outPhotoId ?? null));
+          const slotTime = slot === 'in' ? seg.clockIn : seg.clockOut;
+          const state =
+            slotSummary?.state ?? (existingPhotoId ? 'present' : slotTime ? 'missing_photo' : 'empty');
+          list.push({
+            segmentId: segId,
+            segmentIndex: i,
+            slot,
+            clockIn: seg.clockIn ?? null,
+            clockOut: seg.clockOut ?? null,
+            slotTime: slotTime ?? null,
+            existingPhotoId: existingPhotoId ?? null,
+            state,
+          });
+        }
+      }
+      return list;
+    };
+
+    const getSelectedCandidate = () => {
+      const val = segmentSelect.value;
+      return currentCandidates.find((c) => `${c.segmentId}:${c.slot}` === val) || null;
+    };
+
+    const setError = (msg) => {
+      if (msg) {
+        errorEl.textContent = msg;
+        setVisible(errorEl, true);
+        currentHasBlockingError = true;
+      } else {
+        errorEl.textContent = '';
+        setVisible(errorEl, false);
+        currentHasBlockingError = false;
+      }
+      saveBtn.disabled = saving || currentHasBlockingError;
+    };
+
+    const refreshPreviewAndValidation = () => {
+      const latest = store.getState();
+      const targetDate = (dateInput.value || '').trim();
+      const purposeKey = purposeSelect.value;
+      const isSlotPurpose = getIsSlotPurpose(purposeKey);
+      const nextTime = (timeInput.value || '').trim();
+      const targetRec = isValidDateString(targetDate) ? (latest.recordsByDate?.[targetDate] || null) : null;
+      currentTargetRecord = targetRec;
+
+      setVisible(segmentGroup, isSlotPurpose);
+      if (!isSlotPurpose) {
+        syncCheckbox.checked = false;
+        syncCheckbox.disabled = true;
+        setVisible(previewEl, false);
+        previewEl.innerHTML = '';
+      } else {
+        syncCheckbox.disabled = !targetRec || targetRec.noWork === true || currentCandidates.length === 0;
+        if (syncCheckbox.disabled) syncCheckbox.checked = false;
+      }
+
+      if (!isValidDateString(targetDate)) {
+        setVisible(previewEl, false);
+        setError('请选择有效的目标日期');
+        return;
+      }
+      if (!targetRec || targetRec.noWork === true) {
+        setVisible(previewEl, false);
+        setError('目标日期暂无已保存的班次记录，请先保存班次后再移动或绑定照片');
+        return;
+      }
+
+      const liveSegs = getRecordSegments(targetRec);
+      const touchesCurrentDrawerUnsaved =
+        targetDate === workDate &&
+        (isSlotPurpose || syncCheckbox.checked) &&
+        hasUnsavedSegmentChanges(draftSegments, draftNoWork, targetRec, liveSegs);
+      if (touchesCurrentDrawerUnsaved) {
+        setVisible(previewEl, false);
+        setError('当前日期有未保存的班次时间改动，请先保存草稿后再编辑照片绑定或同步工时');
+        return;
+      }
+
+      if (isSlotPurpose) {
+        if (currentCandidates.length === 0) {
+          setVisible(previewEl, false);
+          setError('目标日期暂无可选班次段，无法绑定为上下班照片');
+          return;
+        }
+        const chosen = getSelectedCandidate();
+        if (!chosen) {
+          setVisible(previewEl, false);
+          setError('请选择明确的所属班次与槽位');
+          return;
+        }
+
+        if (syncCheckbox.checked) {
+          const preview = previewPhotoEditWorkHours({
+            targetRecord: targetRec,
+            targetSegmentId: chosen.segmentId,
+            targetSlot: chosen.slot,
+            nextTakenTime: nextTime,
+            nowMs: getLiveNowMs(store),
+          });
+          setVisible(previewEl, true);
+          if (!preview.valid) {
+            previewEl.innerHTML = `<div style="color:#C23B2B;"><strong>无法同步工时：</strong>${escapeHtml(preview.errors.join('；'))}</div>`;
+            setError(preview.errors.join('；'));
+            return;
+          }
+          const diffLabel =
+            preview.diffMinutes === null
+              ? '—'
+              : `${preview.diffMinutes > 0 ? '+' : ''}${preview.diffMinutes} 分钟`;
+          const crossHint = preview.after.isCrossMidnight ? '（跨夜）' : '';
+          previewEl.innerHTML = `
+            <div><strong>修改前：</strong>${escapeHtml(formatPreviewStatus(preview.before.status))} · ${escapeHtml(preview.before.slotTime || '未打卡')} · ${escapeHtml(formatPreviewHours(preview.before))}</div>
+            <div><strong>修改后：</strong>${escapeHtml(formatPreviewStatus(preview.after.status))} · ${escapeHtml(preview.after.slotTime || '—')}${crossHint} · ${escapeHtml(formatPreviewHours(preview.after))}</div>
+            <div style="color:#0F5C4D;"><strong>总工时变化：</strong>${escapeHtml(diffLabel)}</div>
+          `;
+          setError('');
+          return;
+        }
+
+        setVisible(previewEl, false);
+        if (!chosen.slotTime) {
+          setError(
+            `所选第 ${chosen.segmentIndex + 1} 段缺少${chosen.slot === 'in' ? '上班' : '下班'}时间，请勾选「同步更新对应班次实际工时」或先补全时间`,
+          );
+          return;
+        }
+      }
+
+      if (nextTime && parseTimeToMinutes(nextTime) === null) {
+        setError('请输入有效的拍照时间（HH:MM）');
+        return;
+      }
+
+      setError('');
+    };
+
+    const reloadCandidateOptions = (preserveSelection = false) => {
+      const prevVal = preserveSelection ? segmentSelect.value : '';
+      const latest = store.getState();
+      const targetDate = (dateInput.value || '').trim();
+      const purposeKey = purposeSelect.value;
+      const targetRec = isValidDateString(targetDate) ? (latest.recordsByDate?.[targetDate] || null) : null;
+      currentCandidates = getIsSlotPurpose(purposeKey)
+        ? buildCandidatesForTarget(targetRec, purposeKey, latest.photosById || {})
+        : [];
+
+      segmentSelect.innerHTML = '';
+      for (const c of currentCandidates) {
+        const opt = document.createElement('option');
+        opt.value = `${c.segmentId}:${c.slot}`;
+        const slotName = c.slot === 'in' ? '上班照' : '下班照';
+        const stateText =
+          c.existingPhotoId === liveMeta.id
+            ? '当前照片'
+            : c.state === 'present'
+              ? '已有照片'
+              : c.state === 'cleaned'
+                ? '原照已清理'
+                : c.state === 'restored_no_photo'
+                  ? '原照未同步'
+                  : c.slotTime
+                    ? '待补照'
+                    : '未打卡';
+        opt.textContent = `第 ${c.segmentIndex + 1} 段 ${formatCandidateRange(c)} · ${slotName}（${stateText}）`;
+        segmentSelect.appendChild(opt);
+      }
+
+      if (prevVal && currentCandidates.some((c) => `${c.segmentId}:${c.slot}` === prevVal)) {
+        segmentSelect.value = prevVal;
+      } else if (sourceBinding && targetDate === sourceDate) {
+        const ownKey = `${sourceBinding.segmentId}:${sourceBinding.slot}`;
+        if (currentCandidates.some((c) => `${c.segmentId}:${c.slot}` === ownKey)) {
+          segmentSelect.value = ownKey;
+        }
+      }
+      refreshPreviewAndValidation();
+    };
+
+    dateInput.addEventListener('change', () => reloadCandidateOptions(false));
+    purposeSelect.addEventListener('change', () => reloadCandidateOptions(true));
+    segmentSelect.addEventListener('change', refreshPreviewAndValidation);
+    timeInput.addEventListener('input', refreshPreviewAndValidation);
+    timeInput.addEventListener('change', refreshPreviewAndValidation);
+    syncCheckbox.addEventListener('change', refreshPreviewAndValidation);
+
+    cancelBtn.addEventListener('click', () => sheet.close());
+
+    saveBtn.addEventListener('click', async () => {
+      if (saving) return;
+      refreshPreviewAndValidation();
+      if (currentHasBlockingError) return;
+
+      const targetDate = (dateInput.value || '').trim();
+      const nextTime = (timeInput.value || '').trim() || null;
+      const purposeKey = purposeSelect.value;
+      const isSlotPurpose = getIsSlotPurpose(purposeKey);
+      const wantSync = Boolean(isSlotPurpose && syncCheckbox.checked);
+      const chosen = isSlotPurpose ? getSelectedCandidate() : null;
+
+      const movingFromSource =
+        Boolean(sourceBinding) &&
+        (!isSlotPurpose ||
+          targetDate !== sourceDate ||
+          !chosen ||
+          chosen.segmentId !== sourceBinding.segmentId ||
+          chosen.slot !== sourceBinding.slot);
+
+      const targetOccupiedByOther =
+        Boolean(chosen?.existingPhotoId) && chosen.existingPhotoId !== liveMeta.id;
+
+      if (targetOccupiedByOther) {
+        const ok = await confirmReplaceSlotPhoto(
+          chosen,
+          targetDate,
+          movingFromSource ? sourceBinding : null,
+        );
+        if (!ok || closed) return;
+      } else if (movingFromSource) {
+        const srcSlotLabel = sourceBinding.slot === 'in' ? '上班照' : '下班照';
+        const ok = await openConfirmDialog({
+          title: '确认移动或变更绑定？',
+          message: `原 ${sourceDate} 第 ${sourceBinding.segmentIndex + 1} 段${srcSlotLabel}将解除绑定（可能显示缺照），但原日期工时不会修改。确认继续保存吗？`,
+          confirmText: '确认保存',
+          cancelText: '取消',
+        });
+        if (!ok || closed) return;
+      }
+
+      saving = true;
+      saveBtn.disabled = true;
+      try {
+        await store.updatePhotoMetadata({
+          photoId: liveMeta.id,
+          workDate: targetDate,
+          takenTime: nextTime,
+          purpose: purposeKey,
+          segmentId: chosen ? chosen.segmentId : null,
+          slot: chosen ? chosen.slot : null,
+          syncWorkTime: wantSync,
+          expectedPhotoId: chosen ? (chosen.existingPhotoId ?? null) : undefined,
+          allowReplace: targetOccupiedByOther,
+          expectedSourceWorkDate: sourceDate,
+          expectedSourcePurpose: liveMeta.purpose,
+          expectedSourceBinding,
+          nowMs: getLiveNowMs(store),
+        });
+        sheet.close();
+        if (targetDate === workDate && wantSync) {
+          syncDrawerFromLiveRecordAfterTimeSync();
+        } else {
+          syncSegmentPhotosFromStore();
+        }
+        selectedAttachPurpose = pickDefaultAttachPurpose();
+        renderAttachPurposePills();
+        renderSegmentEditors();
+        await renderDayPhotos();
+        renderSummaryAndRuleDetails();
+        showToast(
+          targetDate !== sourceDate ? `已移至 ${targetDate} 并保存` : '照片信息已更新',
+          'success',
+        );
+      } catch (err) {
+        setError(err?.message || '保存照片信息失败');
+        showToast(err?.message || '保存照片信息失败', 'error');
+      } finally {
+        saving = false;
+        saveBtn.disabled = currentHasBlockingError;
+      }
+    });
+
+    reloadCandidateOptions(false);
+    if (!currentTargetRecord && !isValidDateString(sourceDate)) {
+      setError('源照片日期异常，请手动选择目标日期');
+    }
+  }
+
   async function renderDayPhotos() {
     revokeAllPhotoUrls();
     const dayPhotos = store.getState().photosByDate?.[workDate] || [];
@@ -1687,6 +2110,7 @@ export function openDayDetailDrawer(store, workDate) {
           ]
             .filter(Boolean)
             .join(' · '),
+          onEdit: () => openEditPhotoMetadataDialog(meta),
           onDelete: async () => {
             try {
               await store.deletePhoto(meta.id);
@@ -2434,6 +2858,16 @@ export function renderCalendarTab(containerEl, store) {
     </div>
   `;
   containerEl.appendChild(summaryEl);
+
+  const timesheetBar = document.createElement('div');
+  timesheetBar.className = 'ts-entry-bar';
+  timesheetBar.innerHTML = `
+    <button type="button" class="btn btn-secondary btn-sm ts-entry-btn" data-action="open-timesheet" data-testid="btn-open-timesheet">月度工时表</button>
+  `;
+  timesheetBar.querySelector('[data-action="open-timesheet"]').addEventListener('click', () => {
+    openMonthlyTimesheetSheet({ store, initialMonth: monthPrefix });
+  });
+  containerEl.appendChild(timesheetBar);
 
   // 3 & 4. Swipeable Calendar Body (Mon-Sun Header + 7-Column Grid)
   const swipeArea = document.createElement('div');

@@ -900,3 +900,315 @@ export function describeSaveResult(result) {
   if (result.cancelled) return '';
   return '保存失败，请检查权限或重试';
 }
+
+// ============================================================================
+// PNG Document Export & Share Pipeline (separate from JPEG photo helpers)
+// ============================================================================
+
+/**
+ * Ensures any shared/saved PNG uses a pure ASCII alphanumeric `.png` filename
+ * (e.g. `timesheet_202612_p1.png`) so mobile OS & WeChat share sheets accept it.
+ */
+export function ensurePngFilename(filename = 'timesheet.png') {
+  const raw = String(filename || '').trim();
+  const withoutExt = raw.replace(/\.[^./\\]+$/, '');
+  const asciiStem = withoutExt
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `${asciiStem || 'timesheet'}.png`;
+}
+
+/**
+ * Synchronously wraps a PNG Blob as an `image/png` File with a safe ASCII `.png` name.
+ */
+export function createPngShareFileSync(blob, filename = 'timesheet.png') {
+  if (!blob) return null;
+  const safeName = ensurePngFilename(filename);
+  if (blob instanceof File && blob.type === 'image/png' && blob.name === safeName) {
+    return blob;
+  }
+  if (typeof File === 'function') {
+    try {
+      return new File([blob], safeName, {
+        type: 'image/png',
+        lastModified: Date.now(),
+      });
+    } catch {
+      return blob;
+    }
+  }
+  return blob;
+}
+
+function isCancelShareError(err) {
+  return err?.name === 'AbortError' || /cancel/i.test(String(err?.message || ''));
+}
+
+/**
+ * Downloads a PNG Blob cleanly via an anchor download and revokes the temporary ObjectURL.
+ */
+export function downloadPngBlob({ blob, filename = 'timesheet.png' } = {}) {
+  const safeFilename = ensurePngFilename(filename);
+  if (!blob || typeof document === 'undefined' || typeof URL?.createObjectURL !== 'function') {
+    return { ok: false, filename: safeFilename, message: '当前环境不支持下载 PNG 图片' };
+  }
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = safeFilename;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    }, 1500);
+    return {
+      ok: true,
+      filename: safeFilename,
+      message: `已下载 ${safeFilename}`,
+    };
+  } catch {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+    return { ok: false, filename: safeFilename, message: '下载 PNG 失败，请稍后重试' };
+  }
+}
+
+async function tryCapacitorNativeSharePngFiles(pngFiles) {
+  if (typeof nativePhotoSharer === 'function') {
+    const first = pngFiles[0];
+    const res = await nativePhotoSharer({
+      blob: first,
+      file: first,
+      files: pngFiles,
+      filename: first?.name || 'timesheet.png',
+    });
+    const cancelled = Boolean(res?.cancelled);
+    return {
+      ok: Boolean(res?.ok),
+      cancelled,
+      method: 'native',
+      reason: cancelled ? 'cancelled' : res?.ok ? 'shared' : 'error',
+      message: cancelled ? '' : res?.message || (res?.ok ? '已调起系统分享' : '系统分享失败'),
+    };
+  }
+
+  const cap = typeof globalThis !== 'undefined' ? globalThis.Capacitor : null;
+  if (!cap || typeof cap.isNativePlatform !== 'function' || !cap.isNativePlatform()) {
+    return null;
+  }
+
+  const SharePlugin = cap.Plugins?.Share;
+  const FilesystemPlugin = cap.Plugins?.Filesystem;
+  if (
+    !SharePlugin ||
+    typeof SharePlugin.share !== 'function' ||
+    !FilesystemPlugin ||
+    typeof FilesystemPlugin.writeFile !== 'function'
+  ) {
+    return null;
+  }
+
+  try {
+    const stamp = Date.now();
+    const uris = [];
+    for (let i = 0; i < pngFiles.length; i += 1) {
+      const file = pngFiles[i];
+      const safeName = ensurePngFilename(file?.name || `timesheet_p${i + 1}.png`);
+      const cachePath = `share_${stamp}_${i + 1}_${safeName}`;
+      const base64Data = await blobToBase64Data(file);
+      const written = await FilesystemPlugin.writeFile({
+        path: cachePath,
+        data: base64Data,
+        directory: 'CACHE',
+      });
+      let fileUri = written?.uri || '';
+      if (!fileUri && typeof FilesystemPlugin.getUri === 'function') {
+        const uriRes = await FilesystemPlugin.getUri({ path: cachePath, directory: 'CACHE' });
+        fileUri = uriRes?.uri || '';
+      }
+      if (fileUri) {
+        uris.push(fileUri);
+      }
+    }
+    if (uris.length === 0) {
+      return null;
+    }
+    await SharePlugin.share({ files: uris });
+    return {
+      ok: true,
+      cancelled: false,
+      method: 'native',
+      reason: 'shared',
+      message: '已调起系统分享',
+    };
+  } catch (err) {
+    if (isCancelShareError(err)) {
+      return { ok: false, cancelled: true, method: 'native', reason: 'cancelled', message: '' };
+    }
+    return {
+      ok: false,
+      cancelled: false,
+      method: 'native',
+      reason: 'error',
+      message: '直接调起分享失败，请点「下载 PNG」后再发送',
+    };
+  }
+}
+
+/**
+ * Shares one or more PNG Files without converting to JPEG:
+ * 1. Capacitor / native bridge (keeps `.png` extension & writes cache files)
+ * 2. Web Share API (`navigator.share({ files })` strictly — falls back to current page if multi-file unsupported)
+ * 3. Automatic fallback to `downloadPngBlob`
+ * Silently returns `{ ok: false, cancelled: true }` on AbortError / user cancel.
+ */
+export async function sharePngFiles(files, options = {}) {
+  const inputList = Array.isArray(files) ? files : files ? [files] : [];
+  const pngFiles = inputList
+    .map((item, idx) => {
+      if (!item) return null;
+      if (item instanceof File || (typeof Blob !== 'undefined' && item instanceof Blob)) {
+        return createPngShareFileSync(item, item.name || `timesheet_p${idx + 1}.png`);
+      }
+      if (item.blob) {
+        return createPngShareFileSync(item.blob, item.filename || `timesheet_p${idx + 1}.png`);
+      }
+      return null;
+    })
+    .filter(Boolean);
+
+  if (pngFiles.length === 0) {
+    return {
+      ok: false,
+      cancelled: false,
+      method: 'none',
+      reason: 'missing_files',
+      message: '没有可分享的 PNG 图片',
+    };
+  }
+
+  // Level 1: Native Capacitor bridge
+  if (hasNativePhotoSharer() || globalThis?.Capacitor?.isNativePlatform?.()) {
+    const nativeRes = await tryCapacitorNativeSharePngFiles(pngFiles);
+    if (nativeRes) {
+      return nativeRes;
+    }
+  }
+
+  // Level 2: Web Share API (strictly { files } ONLY, skip in WeChat WebView)
+  if (
+    !isWeChatBrowser() &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function'
+  ) {
+    const canCheck = typeof navigator.canShare === 'function';
+    const supportsAll = !canCheck || navigator.canShare({ files: pngFiles });
+    if (supportsAll) {
+      try {
+        await navigator.share({ files: pngFiles });
+        return {
+          ok: true,
+          cancelled: false,
+          method: 'share',
+          reason: 'shared',
+          partialPage: false,
+          sharedCount: pngFiles.length,
+          totalPages: pngFiles.length,
+          message: '已调起系统分享',
+        };
+      } catch (err) {
+        if (isCancelShareError(err)) {
+          return {
+            ok: false,
+            cancelled: true,
+            method: 'share',
+            reason: 'cancelled',
+            message: '',
+          };
+        }
+        // Fall through to download fallback on unexpected non-cancel share failure
+      }
+    } else if (pngFiles.length > 1) {
+      const requestedIdx = Number.isInteger(options.currentPageIndex)
+        ? options.currentPageIndex
+        : 0;
+      const safeIdx = Math.max(0, Math.min(pngFiles.length - 1, requestedIdx));
+      const singleFile = pngFiles[safeIdx];
+      if (navigator.canShare({ files: [singleFile] })) {
+        try {
+          await navigator.share({ files: [singleFile] });
+          return {
+            ok: true,
+            cancelled: false,
+            method: 'share',
+            reason: 'shared',
+            partialPage: true,
+            sharedPageIndex: safeIdx,
+            sharedCount: 1,
+            totalPages: pngFiles.length,
+            message: `已分享第 ${safeIdx + 1} 页（当前系统不支持一次分享多张，请切换页码逐页分享）`,
+          };
+        } catch (err) {
+          if (isCancelShareError(err)) {
+            return {
+              ok: false,
+              cancelled: true,
+              method: 'share',
+              reason: 'cancelled',
+              message: '',
+            };
+          }
+          // Fall through to download fallback
+        }
+      }
+    }
+  }
+
+  // Level 3: Download fallback
+  const filenames = [];
+  let downloadedCount = 0;
+  for (let i = 0; i < pngFiles.length; i += 1) {
+    const file = pngFiles[i];
+    const dl = downloadPngBlob({
+      blob: file,
+      filename: file?.name || `timesheet_p${i + 1}.png`,
+    });
+    if (dl.ok) {
+      downloadedCount += 1;
+      filenames.push(dl.filename);
+    }
+  }
+
+  if (downloadedCount > 0) {
+    return {
+      ok: true,
+      cancelled: false,
+      method: 'download',
+      reason: 'downloaded',
+      downloadedCount,
+      filenames,
+      message:
+        downloadedCount === 1
+          ? `当前环境不支持系统分享，已下载 ${filenames[0]}`
+          : `当前环境不支持系统分享，已下载 ${downloadedCount} 张 PNG 工时表`,
+    };
+  }
+
+  return {
+    ok: false,
+    cancelled: false,
+    method: 'none',
+    reason: 'unsupported',
+    message: '当前环境不支持分享或下载 PNG 图片',
+  };
+}

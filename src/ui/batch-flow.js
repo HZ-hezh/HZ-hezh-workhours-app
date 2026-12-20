@@ -335,7 +335,9 @@ export function openBatchImportFlow(store) {
 
   function renderDupWarningBanner() {
     if (!Array.isArray(lastInterceptedDuplicates) || lastInterceptedDuplicates.length === 0) {
-      dupWarningEl.innerHTML = '';
+      if (dupWarningEl.childNodes.length > 0) {
+        dupWarningEl.innerHTML = '';
+      }
       setVisible(dupWarningEl, false);
       return;
     }
@@ -468,7 +470,7 @@ export function openBatchImportFlow(store) {
           <div class="photo-thumb" style="cursor:pointer;" data-action="view-thumb">
             ${
               thumbUrl
-                ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" />`
+                ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" loading="lazy" decoding="async" />`
                 : `<div class="photo-placeholder" style="min-height:0;padding:4px;">无图</div>`
             }
             ${
@@ -934,7 +936,7 @@ export function openBatchImportFlow(store) {
             <div class="photo-thumb" style="cursor:pointer;" data-action="view-thumb">
               ${
                 thumbUrl
-                  ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" />`
+                  ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" loading="lazy" decoding="async" />`
                   : `<div class="photo-placeholder" style="min-height:0;padding:4px;">无图</div>`
               }
               ${
@@ -1127,7 +1129,11 @@ export function openBatchImportFlow(store) {
     progressBox.style.display = 'flex';
     progressText.textContent = `正在解析第 0 / ${files.length} 张…`;
     progressFill.style.width = '0%';
-    renderPlan();
+    renderDupWarningBanner();
+    setVisible(ocrWarningEl, false);
+    if (!plan) {
+      renderPlan();
+    }
 
     const preState = store.getState();
     const { hashes: existingHashes, hashSources: existingHashSources } = skipDuplicateCheck

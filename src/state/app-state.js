@@ -38,6 +38,7 @@ import {
   saveShiftTransaction,
   attachPhotoToSegmentSlotTransaction,
   updatePhotoPurposeTransaction,
+  updatePhotoMetadataTransaction,
   saveDayNoteTransaction,
   addAttachmentPhotoTransaction,
   deletePhotoTransaction,
@@ -1229,6 +1230,18 @@ export function createAppStore() {
     });
   }
 
+  async function updatePhotoMetadata(payload = {}) {
+    return withSaveLock(async () => {
+      const effectiveNow = Number.isSafeInteger(payload?.nowMs) ? payload.nowMs : getNowMs();
+      const result = await updatePhotoMetadataTransaction({
+        ...payload,
+        nowMs: effectiveNow,
+      });
+      await reloadFromDb(effectiveNow);
+      return result;
+    });
+  }
+
   async function addAttachment({ workDate, photo, nowMs } = {}) {
     return withSaveLock(async () => {
       const effectiveNow = Number.isSafeInteger(nowMs) ? nowMs : getNowMs();
@@ -1474,6 +1487,7 @@ export function createAppStore() {
     saveDayNote,
     attachPhotoToSegmentSlot,
     updatePhotoPurpose,
+    updatePhotoMetadata,
     addAttachment,
     deletePhoto,
     getPhotoBlobUrl,

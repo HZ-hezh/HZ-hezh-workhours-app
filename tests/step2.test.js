@@ -2907,6 +2907,826 @@ describe('29. S3-B — Plausible workdate validation, OCR anomaly blocking, and 
   });
 });
 
+describe('S4: Day Detail manual photo metadata edit & optional work-hour sync preview', () => {
+  const S4_NOW = new Date(2026, 11, 20, 12, 0, 0).getTime();
+  const BASE_RULE = {
+    dayMode: 'normal',
+    lunchEnabled: true,
+    lunchStart: '12:00',
+    lunchEnd: '13:00',
+    regularLimitMinutes: 480,
+    overtimeOutsideStandard: true,
+    standardWorkStart: '08:00',
+    standardWorkEnd: '17:00',
+    clampEarlyClockIn: false,
+    clockOutRounding: 'none',
+    customOvertimeWindows: [],
+  };
+
+  function makeS4Record(workDate, segments, overrides = {}) {
+    return {
+      workDate,
+      clockIn: segments[0]?.clockIn ?? null,
+      clockInAt: segments[0]?.clockInAt ?? null,
+      clockOut: segments[segments.length - 1]?.clockOut ?? null,
+      clockOutAt: segments[segments.length - 1]?.clockOutAt ?? null,
+      scheduledWorkday: true,
+      manualMissing: false,
+      noWork: false,
+      calcVersion: 1,
+      ruleSnapshot: { ...BASE_RULE },
+      segments,
+      ...overrides,
+    };
+  }
+
+  function wrapDbWithTxSpy(baseDb) {
+    const openedStores = [];
+    const wrapped = {
+      stores: baseDb.stores,
+      transaction(storeNames, mode) {
+        openedStores.push({ storeNames: [...storeNames], mode });
+        return baseDb.transaction(storeNames, mode);
+      },
+    };
+    return { db: wrapped, openedStores };
+  }
+
+  it('U1: previewPhotoEditWorkHours computes before vs after hours without mutating input', async () => {
+    const { previewPhotoEditWorkHours, RECORD_STATUS } = await import('../src/core/status.js');
+    const rec = makeS4Record('2026-12-10', [
+      {
+        id: 'seg_1',
+        clockIn: '08:00',
+        clockInAt: new Date(2026, 11, 10, 8, 0, 0).getTime(),
+        clockOut: '17:00',
+        clockOutAt: new Date(2026, 11, 10, 17, 0, 0).getTime(),
+        inPhotoId: 'p1',
+        outPhotoId: 'p2',
+        inPhotoState: 'present',
+        outPhotoState: 'present',
+      },
+    ]);
+    const snapshot = JSON.stringify(rec);
+
+    const preview = previewPhotoEditWorkHours({
+      targetRecord: rec,
+      targetSegmentId: 'seg_1',
+      targetSlot: 'out',
+      nextTakenTime: '18:30',
+      nowMs: S4_NOW,
+    });
+
+    assert.equal(preview.valid, true);
+    assert.deepEqual(preview.errors, []);
+    assert.equal(preview.before.status, RECORD_STATUS.COMPLETE);
+    assert.equal(preview.before.totalMinutes, 480);
+    assert.equal(preview.after.status, RECORD_STATUS.COMPLETE);
+    assert.equal(preview.after.totalMinutes, 570);
+    assert.equal(preview.after.overtimeMinutes, 90);
+    assert.equal(preview.diffMinutes, 90);
+    assert.equal(preview.after.isCrossMidnight, false);
+    assert.equal(JSON.stringify(rec), snapshot);
+  });
+
+  it('U2: previewPhotoEditWorkHours handles cross-midnight shifts and missing clock-out completion', async () => {
+    const { previewPhotoEditWorkHours, RECORD_STATUS } = await import('../src/core/status.js');
+
+    // Cross-midnight
+    const nightRec = makeS4Record('2026-12-11', [
+      {
+        id: 'seg_1',
+        clockIn: '22:00',
+        clockInAt: new Date(2026, 11, 11, 22, 0, 0).getTime(),
+        clockOut: '23:30',
+        clockOutAt: new Date(2026, 11, 11, 23, 30, 0).getTime(),
+        inPhotoId: 'pn1',
+        outPhotoId: 'pn2',
+        inPhotoState: 'present',
+        outPhotoState: 'present',
+      },
+    ]);
+    const nightPreview = previewPhotoEditWorkHours({
+      targetRecord: nightRec,
+      targetSegmentId: 'seg_1',
+      targetSlot: 'out',
+      nextTakenTime: '02:30',
+      nowMs: S4_NOW,
+    });
+    assert.equal(nightPreview.valid, true);
+    assert.equal(nightPreview.after.isCrossMidnight, true);
+    assert.equal(nightPreview.after.totalMinutes, 270);
+    assert.equal(nightPreview.diffMinutes, 180);
+
+    // Missing clock-out completion
+    const missingRec = makeS4Record('2026-12-12', [
+      {
+        id: 'seg_1',
+        clockIn: '08:00',
+        clockInAt: new Date(2026, 11, 12, 8, 0, 0).getTime(),
+        clockOut: null,
+        clockOutAt: null,
+        inPhotoId: 'pm1',
+        outPhotoId: null,
+        inPhotoState: 'present',
+        outPhotoState: null,
+      },
+    ]);
+    const fillPreview = previewPhotoEditWorkHours({
+      targetRecord: missingRec,
+      targetSegmentId: 'seg_1',
+      targetSlot: 'out',
+      nextTakenTime: '18:00',
+      nowMs: S4_NOW,
+    });
+    assert.equal(fillPreview.valid, true);
+    assert.equal(fillPreview.before.status, RECORD_STATUS.MISSING);
+    assert.equal(fillPreview.before.totalMinutes, null);
+    assert.equal(fillPreview.after.status, RECORD_STATUS.COMPLETE);
+    assert.equal(fillPreview.after.totalMinutes, 540);
+    assert.equal(fillPreview.diffMinutes, null);
+  });
+
+  it('U3: previewPhotoEditWorkHours rejects overlap, reversed order, invalid time, and >=24h span', async () => {
+    const { previewPhotoEditWorkHours } = await import('../src/core/status.js');
+    const multiRec = makeS4Record('2026-12-13', [
+      {
+        id: 'seg_1',
+        clockIn: '08:00',
+        clockInAt: new Date(2026, 11, 13, 8, 0, 0).getTime(),
+        clockOut: '12:00',
+        clockOutAt: new Date(2026, 11, 13, 12, 0, 0).getTime(),
+        inPhotoId: null,
+        outPhotoId: null,
+        inPhotoState: 'missing_photo',
+        outPhotoState: 'missing_photo',
+      },
+      {
+        id: 'seg_2',
+        clockIn: '13:00',
+        clockInAt: new Date(2026, 11, 13, 13, 0, 0).getTime(),
+        clockOut: '17:00',
+        clockOutAt: new Date(2026, 11, 13, 17, 0, 0).getTime(),
+        inPhotoId: null,
+        outPhotoId: null,
+        inPhotoState: 'missing_photo',
+        outPhotoState: 'missing_photo',
+      },
+    ]);
+
+    // Multi-segment overlap
+    const overlap = previewPhotoEditWorkHours({
+      targetRecord: multiRec,
+      targetSegmentId: 'seg_1',
+      targetSlot: 'out',
+      nextTakenTime: '14:00',
+      nowMs: S4_NOW,
+    });
+    assert.equal(overlap.valid, false);
+    assert.ok(overlap.errors.length > 0);
+
+    // Invalid time format
+    const badTime = previewPhotoEditWorkHours({
+      targetRecord: multiRec,
+      targetSegmentId: 'seg_1',
+      targetSlot: 'in',
+      nextTakenTime: '25:99',
+      nowMs: S4_NOW,
+    });
+    assert.equal(badTime.valid, false);
+
+    // Missing segmentId on multi-segment record
+    const ambiguous = previewPhotoEditWorkHours({
+      targetRecord: multiRec,
+      targetSlot: 'in',
+      nextTakenTime: '08:15',
+      nowMs: S4_NOW,
+    });
+    assert.equal(ambiguous.valid, false);
+
+    // >= 24h span (seg_1 starts 08:00, seg_2 ends next day 08:00 -> span == 1440min)
+    const over24 = previewPhotoEditWorkHours({
+      targetRecord: multiRec,
+      targetSegmentId: 'seg_2',
+      targetSlot: 'out',
+      nextTakenTime: '08:00',
+      nowMs: S4_NOW,
+    });
+    assert.equal(over24.valid, false);
+  });
+
+  it('T1: same-day takenTime-only edit never opens photo_blobs and keeps records intact', async () => {
+    const { updatePhotoMetadataTransaction } = await import('../src/core/storage.js');
+    const dateA = '2026-12-10';
+    const origBlob = new Blob([new Uint8Array([0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9])], {
+      type: 'image/jpeg',
+    });
+    const baseDb = createMockAppDb({
+      records: [
+        makeS4Record(dateA, [
+          {
+            id: 'seg_1',
+            clockIn: '08:00',
+            clockInAt: new Date(2026, 11, 10, 8, 0, 0).getTime(),
+            clockOut: '17:00',
+            clockOutAt: new Date(2026, 11, 10, 17, 0, 0).getTime(),
+            inPhotoId: 'photo_1',
+            outPhotoId: null,
+            inPhotoState: 'present',
+            outPhotoState: 'missing_photo',
+          },
+        ]),
+      ],
+      photos: [
+        {
+          id: 'photo_1',
+          workDate: dateA,
+          purpose: 'clock_in',
+          takenTime: '08:00',
+          contentHash: 'hash_orig_1',
+          blobHash: 'blob_orig_1',
+          byteSize: 6,
+          width: 100,
+          height: 100,
+          mime: 'image/jpeg',
+          cleaned: false,
+          missingFile: false,
+        },
+      ],
+      photoBlobs: [{ id: 'photo_1', blob: origBlob }],
+    });
+    const { db, openedStores } = wrapDbWithTxSpy(baseDb);
+
+    const res = await updatePhotoMetadataTransaction(
+      {
+        photoId: 'photo_1',
+        workDate: dateA,
+        takenTime: '08:12',
+        purpose: 'clock_in',
+        segmentId: 'seg_1',
+        slot: 'in',
+        syncWorkTime: false,
+        expectedSourceWorkDate: dateA,
+        expectedSourcePurpose: 'clock_in',
+        expectedSourceBinding: { segmentId: 'seg_1', slot: 'in' },
+        nowMs: S4_NOW,
+      },
+      db,
+    );
+
+    assert.equal(res.photo.id, 'photo_1');
+    assert.equal(res.photo.takenTime, '08:12');
+    assert.equal(res.photo.contentHash, 'hash_orig_1');
+    assert.equal(res.photo.blobHash, 'blob_orig_1');
+    assert.equal(baseDb.stores.records.get(dateA).segments[0].clockIn, '08:00');
+    assert.equal(baseDb.stores.photo_blobs.get('photo_1').blob, origBlob);
+    assert.equal(
+      openedStores.some((call) => call.storeNames.includes('photo_blobs')),
+      false,
+    );
+  });
+
+  it('T2: cross-day move without syncWorkTime unbinds source, binds target, preserves both days times', async () => {
+    const { updatePhotoMetadataTransaction } = await import('../src/core/storage.js');
+    const dateA = '2026-12-10';
+    const dateB = '2026-12-11';
+    const mockDb = createMockAppDb({
+      records: [
+        makeS4Record(dateA, [
+          {
+            id: 'seg_a1',
+            clockIn: '08:00',
+            clockInAt: new Date(2026, 11, 10, 8, 0, 0).getTime(),
+            clockOut: '17:00',
+            clockOutAt: new Date(2026, 11, 10, 17, 0, 0).getTime(),
+            inPhotoId: 'photo_move',
+            outPhotoId: null,
+            inPhotoState: 'present',
+            outPhotoState: 'missing_photo',
+          },
+        ]),
+        makeS4Record(dateB, [
+          {
+            id: 'seg_b1',
+            clockIn: '09:00',
+            clockInAt: new Date(2026, 11, 11, 9, 0, 0).getTime(),
+            clockOut: '18:00',
+            clockOutAt: new Date(2026, 11, 11, 18, 0, 0).getTime(),
+            inPhotoId: null,
+            outPhotoId: null,
+            inPhotoState: 'missing_photo',
+            outPhotoState: 'missing_photo',
+          },
+        ]),
+      ],
+      photos: [
+        {
+          id: 'photo_move',
+          workDate: dateA,
+          purpose: 'clock_in',
+          takenTime: '08:05',
+          cleaned: false,
+          missingFile: false,
+        },
+      ],
+    });
+
+    const res = await updatePhotoMetadataTransaction(
+      {
+        photoId: 'photo_move',
+        workDate: dateB,
+        takenTime: '09:05',
+        purpose: 'clock_out',
+        segmentId: 'seg_b1',
+        slot: 'out',
+        syncWorkTime: false,
+        expectedSourceWorkDate: dateA,
+        expectedSourcePurpose: 'clock_in',
+        expectedSourceBinding: { segmentId: 'seg_a1', slot: 'in' },
+        nowMs: S4_NOW,
+      },
+      mockDb,
+    );
+
+    assert.equal(res.photo.id, 'photo_move');
+    assert.equal(res.photo.workDate, dateB);
+    assert.equal(res.photo.purpose, 'clock_out');
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].inPhotoId, null);
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].inPhotoState, 'missing_photo');
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].clockIn, '08:00');
+    assert.equal(mockDb.stores.records.get(dateB).segments[0].outPhotoId, 'photo_move');
+    assert.equal(mockDb.stores.records.get(dateB).segments[0].outPhotoState, 'present');
+    assert.equal(mockDb.stores.records.get(dateB).segments[0].clockOut, '18:00');
+  });
+
+  it('T3: cross-day move with syncWorkTime updates target time & survives purgeOrphanPhotos', async () => {
+    const { updatePhotoMetadataTransaction, purgeOrphanPhotos } = await import(
+      '../src/core/storage.js'
+    );
+    const dateA = '2026-12-10';
+    const dateB = '2026-12-11';
+    const mockDb = createMockAppDb({
+      records: [
+        makeS4Record(dateA, [
+          {
+            id: 'seg_a1',
+            clockIn: '08:00',
+            clockInAt: new Date(2026, 11, 10, 8, 0, 0).getTime(),
+            clockOut: '17:00',
+            clockOutAt: new Date(2026, 11, 10, 17, 0, 0).getTime(),
+            inPhotoId: null,
+            outPhotoId: 'photo_sync',
+            inPhotoState: 'missing_photo',
+            outPhotoState: 'present',
+          },
+        ]),
+        makeS4Record(dateB, [
+          {
+            id: 'seg_b1',
+            clockIn: '08:00',
+            clockInAt: new Date(2026, 11, 11, 8, 0, 0).getTime(),
+            clockOut: null,
+            clockOutAt: null,
+            inPhotoId: null,
+            outPhotoId: null,
+            inPhotoState: 'missing_photo',
+            outPhotoState: null,
+          },
+        ]),
+      ],
+      photos: [
+        {
+          id: 'photo_sync',
+          workDate: dateA,
+          purpose: 'clock_out',
+          takenTime: '17:00',
+          cleaned: false,
+          missingFile: false,
+        },
+      ],
+      photoBlobs: [
+        { id: 'photo_sync', blob: new Blob([new Uint8Array([1, 2, 3])], { type: 'image/jpeg' }) },
+      ],
+    });
+
+    await updatePhotoMetadataTransaction(
+      {
+        photoId: 'photo_sync',
+        workDate: dateB,
+        takenTime: '19:30',
+        purpose: 'makeup',
+        segmentId: 'seg_b1',
+        slot: 'out',
+        syncWorkTime: true,
+        expectedSourceWorkDate: dateA,
+        expectedSourcePurpose: 'clock_out',
+        expectedSourceBinding: { segmentId: 'seg_a1', slot: 'out' },
+        nowMs: S4_NOW,
+      },
+      mockDb,
+    );
+
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].outPhotoId, null);
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].clockOut, '17:00');
+    assert.equal(mockDb.stores.records.get(dateB).segments[0].clockOut, '19:30');
+    assert.equal(mockDb.stores.records.get(dateB).segments[0].outPhotoId, 'photo_sync');
+    assert.equal(mockDb.stores.photos.get('photo_sync').purpose, 'clock_out');
+
+    const purgeRes = await purgeOrphanPhotos(mockDb);
+    assert.equal(purgeRes.purgedPhotos, 0);
+    assert.equal(purgeRes.purgedBlobs, 0);
+    assert.ok(mockDb.stores.photos.has('photo_sync'));
+    assert.ok(mockDb.stores.photo_blobs.has('photo_sync'));
+  });
+
+  it('T4: occupied target slot blocks unauthorized replace and preserves P2 on authorized replace', async () => {
+    const { updatePhotoMetadataTransaction } = await import('../src/core/storage.js');
+    const dateA = '2026-12-10';
+    const mockDb = createMockAppDb({
+      records: [
+        makeS4Record(dateA, [
+          {
+            id: 'seg_1',
+            clockIn: '08:00',
+            clockInAt: new Date(2026, 11, 10, 8, 0, 0).getTime(),
+            clockOut: '17:00',
+            clockOutAt: new Date(2026, 11, 10, 17, 0, 0).getTime(),
+            inPhotoId: 'p1',
+            outPhotoId: 'p2',
+            inPhotoState: 'present',
+            outPhotoState: 'present',
+          },
+        ]),
+      ],
+      photos: [
+        { id: 'p1', workDate: dateA, purpose: 'clock_in', takenTime: '08:00', cleaned: false, missingFile: false },
+        { id: 'p2', workDate: dateA, purpose: 'clock_out', takenTime: '17:00', cleaned: false, missingFile: false },
+      ],
+      photoBlobs: [
+        { id: 'p1', blob: new Blob([new Uint8Array([1])], { type: 'image/jpeg' }) },
+        { id: 'p2', blob: new Blob([new Uint8Array([2])], { type: 'image/jpeg' }) },
+      ],
+    });
+
+    await assert.rejects(
+      () =>
+        updatePhotoMetadataTransaction(
+          {
+            photoId: 'p1',
+            workDate: dateA,
+            takenTime: '17:00',
+            purpose: 'clock_out',
+            segmentId: 'seg_1',
+            slot: 'out',
+            syncWorkTime: false,
+            allowReplace: false,
+            nowMs: S4_NOW,
+          },
+          mockDb,
+        ),
+      (err) => err?.code === 'SLOT_OCCUPIED',
+    );
+    // Zero writes on rejected replace
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].inPhotoId, 'p1');
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].outPhotoId, 'p2');
+    assert.equal(mockDb.stores.photos.get('p1').purpose, 'clock_in');
+
+    // Authorized replace preserves p2 in photos & photo_blobs
+    await updatePhotoMetadataTransaction(
+      {
+        photoId: 'p1',
+        workDate: dateA,
+        takenTime: '17:00',
+        purpose: 'clock_out',
+        segmentId: 'seg_1',
+        slot: 'out',
+        syncWorkTime: false,
+        allowReplace: true,
+        expectedPhotoId: 'p2',
+        nowMs: S4_NOW,
+      },
+      mockDb,
+    );
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].inPhotoId, null);
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].outPhotoId, 'p1');
+    assert.ok(mockDb.stores.photos.has('p2'));
+    assert.ok(mockDb.stores.photo_blobs.has('p2'));
+  });
+
+  it('T5: rejects missing target record, noWork target, ambiguous multi-segment, and overlapping sync time with zero writes', async () => {
+    const { updatePhotoMetadataTransaction } = await import('../src/core/storage.js');
+    const dateA = '2026-12-10';
+    const dateNoWork = '2026-12-11';
+    const dateMulti = '2026-12-12';
+    const dateMissing = '2026-12-13';
+    const mockDb = createMockAppDb({
+      records: [
+        makeS4Record(dateA, [
+          {
+            id: 'seg_a1',
+            clockIn: '08:00',
+            clockInAt: new Date(2026, 11, 10, 8, 0, 0).getTime(),
+            clockOut: '17:00',
+            clockOutAt: new Date(2026, 11, 10, 17, 0, 0).getTime(),
+            inPhotoId: 'p_err',
+            outPhotoId: null,
+            inPhotoState: 'present',
+            outPhotoState: 'missing_photo',
+          },
+        ]),
+        makeS4Record(dateNoWork, [], { noWork: true }),
+        makeS4Record(dateMulti, [
+          {
+            id: 'seg_m1',
+            clockIn: '08:00',
+            clockInAt: new Date(2026, 11, 12, 8, 0, 0).getTime(),
+            clockOut: '12:00',
+            clockOutAt: new Date(2026, 11, 12, 12, 0, 0).getTime(),
+            inPhotoId: null,
+            outPhotoId: null,
+            inPhotoState: 'missing_photo',
+            outPhotoState: 'missing_photo',
+          },
+          {
+            id: 'seg_m2',
+            clockIn: '13:00',
+            clockInAt: new Date(2026, 11, 12, 13, 0, 0).getTime(),
+            clockOut: '17:00',
+            clockOutAt: new Date(2026, 11, 12, 17, 0, 0).getTime(),
+            inPhotoId: null,
+            outPhotoId: null,
+            inPhotoState: 'missing_photo',
+            outPhotoState: 'missing_photo',
+          },
+        ]),
+      ],
+      photos: [
+        { id: 'p_err', workDate: dateA, purpose: 'clock_in', takenTime: '08:00', cleaned: false, missingFile: false },
+      ],
+    });
+
+    await assert.rejects(
+      () =>
+        updatePhotoMetadataTransaction(
+          { photoId: 'p_err', workDate: dateMissing, purpose: 'field', nowMs: S4_NOW },
+          mockDb,
+        ),
+      (err) => err?.code === 'NO_SAVED_RECORD',
+    );
+    await assert.rejects(
+      () =>
+        updatePhotoMetadataTransaction(
+          { photoId: 'p_err', workDate: dateNoWork, purpose: 'clock_in', nowMs: S4_NOW },
+          mockDb,
+        ),
+      (err) => err?.code === 'NO_SAVED_RECORD',
+    );
+    await assert.rejects(
+      () =>
+        updatePhotoMetadataTransaction(
+          { photoId: 'p_err', workDate: dateMulti, purpose: 'clock_in', nowMs: S4_NOW },
+          mockDb,
+        ),
+      (err) => err?.code === 'AMBIGUOUS_TARGET_SEGMENT',
+    );
+    await assert.rejects(
+      () =>
+        updatePhotoMetadataTransaction(
+          {
+            photoId: 'p_err',
+            workDate: dateMulti,
+            takenTime: '14:00',
+            purpose: 'clock_out',
+            segmentId: 'seg_m1',
+            slot: 'out',
+            syncWorkTime: true,
+            nowMs: S4_NOW,
+          },
+          mockDb,
+        ),
+      (err) => err?.code === 'INVALID_WORK_TIME',
+    );
+
+    assert.equal(mockDb.stores.photos.get('p_err').workDate, dateA);
+    assert.equal(mockDb.stores.records.get(dateA).segments[0].inPhotoId, 'p_err');
+    assert.equal(mockDb.stores.records.get(dateMulti).segments[0].clockOut, '12:00');
+  });
+
+  it('S1: cross-month edit with syncWorkTime keeps CSV export minutes consistent with updated records', async () => {
+    const { updatePhotoMetadataTransaction } = await import('../src/core/storage.js');
+    const { exportRecordsToCsv } = await import('../src/core/export.js');
+    const novDate = '2026-11-30';
+    const decDate = '2026-12-01';
+    const mockDb = createMockAppDb({
+      records: [
+        makeS4Record(novDate, [
+          {
+            id: 'seg_n1',
+            clockIn: '08:00',
+            clockInAt: new Date(2026, 10, 30, 8, 0, 0).getTime(),
+            clockOut: '17:00',
+            clockOutAt: new Date(2026, 10, 30, 17, 0, 0).getTime(),
+            inPhotoId: null,
+            outPhotoId: 'p_xm',
+            inPhotoState: 'missing_photo',
+            outPhotoState: 'present',
+          },
+        ]),
+        makeS4Record(decDate, [
+          {
+            id: 'seg_d1',
+            clockIn: '08:00',
+            clockInAt: new Date(2026, 11, 1, 8, 0, 0).getTime(),
+            clockOut: '17:00',
+            clockOutAt: new Date(2026, 11, 1, 17, 0, 0).getTime(),
+            inPhotoId: null,
+            outPhotoId: null,
+            inPhotoState: 'missing_photo',
+            outPhotoState: 'missing_photo',
+          },
+        ]),
+      ],
+      photos: [
+        {
+          id: 'p_xm',
+          workDate: novDate,
+          purpose: 'clock_out',
+          takenTime: '17:00',
+          cleaned: false,
+          missingFile: false,
+        },
+      ],
+    });
+
+    await updatePhotoMetadataTransaction(
+      {
+        photoId: 'p_xm',
+        workDate: decDate,
+        takenTime: '19:00',
+        purpose: 'clock_out',
+        segmentId: 'seg_d1',
+        slot: 'out',
+        syncWorkTime: true,
+        nowMs: S4_NOW,
+      },
+      mockDb,
+    );
+
+    const allRecords = [...mockDb.stores.records.values()];
+    const csv = exportRecordsToCsv(allRecords, { nowMs: S4_NOW });
+    assert.ok(csv.includes('2026-11-30') && csv.includes('480'));
+    assert.ok(csv.includes('2026-12-01') && csv.includes('600') && csv.includes('120'));
+  });
+});
+
+// ============================================================
+// S6 — OCR 提速正式优化单测（共享 Worker / 条件跳过 chi / 解码复用 / 有限流水线 / 懒加载缩略图）
+// ============================================================
+describe('S6 OCR speed optimization regressions', () => {
+  it('S6-1: compressGalleryPhoto reuses caller cleanImage without releasing caller handle', async () => {
+    const { compressGalleryPhoto } = await import('../src/core/watermark.js');
+    const prevOffscreen = globalThis.OffscreenCanvas;
+    let drawCalls = 0;
+    let released = false;
+    const fakeBlob = new Blob([new Uint8Array([0xff, 0xd8, 0xff, 0xd9])], { type: 'image/jpeg' });
+    globalThis.OffscreenCanvas = class FakeOffscreenCanvas {
+      constructor(w, h) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return {
+          fillStyle: '#ffffff',
+          fillRect: () => {},
+          drawImage: () => {
+            drawCalls += 1;
+          },
+        };
+      }
+      async convertToBlob() {
+        return fakeBlob;
+      }
+    };
+
+    try {
+      const fakeCleanImage = {
+        bitmap: { tag: 'reused-bitmap' },
+        width: 640,
+        height: 480,
+        release() {
+          released = true;
+        },
+      };
+      const res = await compressGalleryPhoto(null, { cleanImage: fakeCleanImage });
+      assert.equal(drawCalls, 1);
+      assert.equal(released, false, 'caller-owned cleanImage must not be released by compressGalleryPhoto');
+      assert.equal(res.mime, 'image/jpeg');
+      assert.equal(res.width, 640);
+      assert.equal(res.height, 480);
+      assert.equal(typeof res.blobHash, 'string');
+      assert.equal(res.blobHash.length, 64);
+    } finally {
+      if (prevOffscreen === undefined) {
+        delete globalThis.OffscreenCanvas;
+      } else {
+        globalThis.OffscreenCanvas = prevOffscreen;
+      }
+    }
+  });
+
+  it('S6-2: parseSinglePhoto skips chi_sim_fast when EXIF GPS hits savedLocations geofence and cleans up shared workers', async () => {
+    const { parseSinglePhoto, terminateIdleOcrWorkers } = await import('../src/core/photo-parse.js');
+    const { buildExifJpeg } = await import('./fixtures/exif-jpeg.js');
+    const jpegBytes = buildExifJpeg({
+      dateTimeOriginal: '2026:04:15 08:20:00',
+      gps: { lat: 29.8683, lng: 121.544 },
+    });
+    const file = new Blob([jpegBytes], { type: 'image/jpeg' });
+    file.name = 's6-gps-geofence.jpg';
+
+    const savedLocations = [
+      { id: 'loc-nb', name: '宁波东部新城工地', lat: 29.8683, lng: 121.544, radius: 300 },
+    ];
+    try {
+      const parsed = await parseSinglePhoto(file, {
+        savedLocations,
+        nowMs: Date.parse('2026-04-20T12:00:00+08:00'),
+      });
+      assert.equal(parsed.workDate, '2026-04-15');
+      assert.equal(parsed.time, '08:20');
+      assert.equal(parsed.locationName, '宁波东部新城工地');
+      assert.equal(parsed.locationSource, 'gps');
+      assert.equal(typeof parsed.contentHash, 'string');
+    } finally {
+      await terminateIdleOcrWorkers();
+    }
+  });
+
+  it('S6-3: parseBatchPhotosSerial 1-step lookahead preserves order, deduplication, and abort cleanup', async () => {
+    const { parseBatchPhotosSerial, terminateIdleOcrWorkers } = await import('../src/core/photo-parse.js');
+    const { embedJpegCommentMeta } = await import('../src/core/watermark.js');
+    const { buildExifJpeg } = await import('./fixtures/exif-jpeg.js');
+
+    const makeWhmetaFile = async (workDate, time, name) => {
+      const base = new Blob([buildExifJpeg({ dateTimeOriginal: `${workDate.replace(/-/g, ':')} ${time}:00` })], {
+        type: 'image/jpeg',
+      });
+      const embedded = await embedJpegCommentMeta(base, { workDate, time, locationName: '测试工地' });
+      embedded.name = name;
+      return embedded;
+    };
+
+    const f1 = await makeWhmetaFile('2026-04-10', '08:00', 'a.jpg');
+    const f2 = await makeWhmetaFile('2026-04-10', '17:30', 'b.jpg');
+    const f1Dup = new Blob([await f1.arrayBuffer()], { type: 'image/jpeg' });
+    f1Dup.name = 'a-dup.jpg';
+
+    try {
+      const res = await parseBatchPhotosSerial([f1, f1Dup, f2], {
+        reuseWorkers: true,
+        nowMs: Date.parse('2026-04-20T12:00:00+08:00'),
+      });
+      assert.equal(res.cancelled, false);
+      assert.equal(res.items.length, 2);
+      assert.equal(res.duplicates.length, 1);
+      assert.deepEqual(
+        res.items.map((x) => x.fileName),
+        ['a.jpg', 'b.jpg'],
+      );
+      assert.equal(res.items[0].time, '08:00');
+      assert.equal(res.items[1].time, '17:30');
+
+      const ac = new AbortController();
+      const abortRes = await parseBatchPhotosSerial([f1, f2], {
+        signal: ac.signal,
+        reuseWorkers: true,
+        nowMs: Date.parse('2026-04-20T12:00:00+08:00'),
+        onProgress: ({ index }) => {
+          if (index === 1) ac.abort();
+        },
+      });
+      assert.equal(abortRes.cancelled, true);
+      assert.equal(abortRes.items.length, 1);
+    } finally {
+      await terminateIdleOcrWorkers();
+    }
+  });
+
+  it('S6-4: batch-flow thumbnails use loading="lazy" and photo-parse reuses shared OCR session', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const batchSrc = fs.readFileSync(path.resolve('src/ui/batch-flow.js'), 'utf8');
+    const parseSrc = fs.readFileSync(path.resolve('src/core/photo-parse.js'), 'utf8');
+
+    const imgTags = batchSrc.match(/<img\b[^>]*>/g) || [];
+    assert.ok(imgTags.length >= 2, 'expected at least 2 thumbnail img tags in batch-flow.js');
+    for (const tag of imgTags) {
+      assert.ok(tag.includes('loading="lazy"'), `thumbnail img missing loading="lazy": ${tag}`);
+    }
+    assert.ok(parseSrc.includes('acquireSharedOcrSession'), 'photo-parse.js must use acquireSharedOcrSession');
+    assert.ok(parseSrc.includes('hasSavedGeofenceHit'), 'photo-parse.js must guard chi_sim_fast with hasSavedGeofenceHit');
+  });
+});
 
 
 

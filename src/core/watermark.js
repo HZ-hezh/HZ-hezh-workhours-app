@@ -1032,10 +1032,24 @@ export async function renderWatermarkedPreview(cleanImage, meta = {}) {
 
 /**
  * Compresses a gallery or batch-imported photo with single EXIF orientation correction
- * and ZERO added watermark. Always releases the decoded bitmap in `finally`.
+ * and ZERO added watermark. Supports reusing a caller-supplied decoded `cleanImage`
+ * (in which case the caller owns its lifecycle); otherwise decodes and releases in `finally`.
  */
-export async function compressGalleryPhoto(fileOrBlob) {
-  const cleanImage = await decodeCleanImage(fileOrBlob);
+export async function compressGalleryPhoto(fileOrBlob, options = {}) {
+  const provided = options && typeof options === 'object' ? options.cleanImage || null : null;
+  let cleanImage = null;
+  let ownsCleanImage = false;
+  if (provided && typeof provided === 'object') {
+    if (provided.bitmap && provided.width > 0 && provided.height > 0) {
+      cleanImage = provided;
+    } else if (provided.width > 0 && provided.height > 0) {
+      cleanImage = { bitmap: provided, width: provided.width, height: provided.height };
+    }
+  }
+  if (!cleanImage) {
+    cleanImage = await decodeCleanImage(fileOrBlob);
+    ownsCleanImage = true;
+  }
   try {
     const compressed = await compressCanvasStepped(
       (ctx, targetW, targetH) => {
@@ -1056,7 +1070,9 @@ export async function compressGalleryPhoto(fileOrBlob) {
       exceededTarget: compressed.exceededTarget,
     };
   } finally {
-    cleanImage.release();
+    if (ownsCleanImage) {
+      cleanImage.release();
+    }
   }
 }
 

@@ -29,6 +29,7 @@ import {
   formatMegabytes,
 } from './components.js';
 import { pwaInstallController } from '../core/pwa-install.js';
+import { openMonthlyTimesheetSheet } from './timesheet-sheet.js';
 
 /**
  * Clears ONLY static Cache Storage entries and Service Worker registrations.
@@ -873,6 +874,7 @@ export function renderSettingsTab(containerEl, store) {
         </select>
       </div>
       <button type="button" class="btn btn-secondary btn-block" data-testid="btn-export-csv">导出工时表格（CSV）</button>
+      <button type="button" class="btn btn-ghost btn-block ts-settings-btn" data-testid="btn-settings-timesheet">查看/分享月度工时表（PNG）</button>
       <div class="settings-hint">${escapeHtml(CSV_PRECISION_NOTE)}</div>
     </div>
 
@@ -928,6 +930,11 @@ export function renderSettingsTab(containerEl, store) {
     } catch {
       showToast('导出表格失败，请稍后重试', 'error');
     }
+  });
+
+  exportCard.querySelector('[data-testid="btn-settings-timesheet"]').addEventListener('click', () => {
+    const selectedMonth = csvMonthSel.value || settingsUiState.csvMonth || currentAppMonth;
+    openMonthlyTimesheetSheet({ store, initialMonth: selectedMonth });
   });
 
   exportCard.querySelector('[data-testid="btn-export-json"]').addEventListener('click', async () => {

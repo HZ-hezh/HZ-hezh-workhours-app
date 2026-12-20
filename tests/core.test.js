@@ -118,6 +118,19 @@ import {
   exportRecordsToCsv,
 } from '../src/core/export.js';
 
+import {
+  TIMESHEET_LAYOUT,
+  buildMonthlyTimesheetModel,
+  getTimesheetRowHeight,
+  paginateTimesheetRows,
+} from '../src/core/timesheet.js';
+
+import {
+  ensurePngFilename,
+  createPngShareFileSync,
+  sharePngFiles,
+} from '../src/core/media-share.js';
+
 function makeRecord(overrides = {}) {
   const workDate = overrides.workDate ?? '2026-05-11';
   const clockIn = overrides.clockIn !== undefined ? overrides.clockIn : '08:00';
@@ -2880,6 +2893,331 @@ describe('S3-B Batch pending guard, gallery takenTime sync, default CSV month & 
     assert.ok(csv.includes('2026-12-10,工作日,正常出勤'));
     assert.ok(csv.includes('2086-12-10,工作日,缺卡'));
     assert.ok(csv.includes('17:03,,0,'));
+  });
+});
+
+// ============================================================================
+// R1: Monthly Timesheet Model, Privacy Whitelist, Pagination & PNG Share
+// ============================================================================
+describe('R1 Monthly Timesheet & PNG Share', () => {
+  const fixedNowMs = buildLocalMinuteTimestamp('2026-12-20', '12:00');
+
+  it('aligns totals 100% with summarizeWorkRecords and exportRecordsToCsv using Chinese duration format', () => {
+    const records = [
+      makeRecord({ workDate: '2026-12-01', clockIn: '08:00', clockOut: '17:00', workerName: '张三' }),
+      makeRecord({ workDate: '2026-12-02', clockIn: '08:00', clockOut: '19:30', workerName: '张三' }),
+      makeRecord({ workDate: '2026-12-03', clockIn: '08:00', clockOut: null, manualMissing: true, workerName: '张三' }),
+      makeRecord({
+        workDate: '2026-12-04',
+        clockIn: null,
+        clockInAt: null,
+        clockOut: null,
+        clockOutAt: null,
+        noWork: true,
+        workerName: '张三',
+      }),
+      makeRecord({
+        workDate: '2026-12-20',
+        clockIn: '08:00',
+        clockOut: null,
+        clockOutAt: null,
+        manualMissing: false,
+        workerName: '张三',
+      }),
+    ];
+
+    const model = buildMonthlyTimesheetModel({
+      records,
+      month: '2026-12',
+      workerName: '张三',
+      nowMs: fixedNowMs,
+    });
+    const expected = summarizeWorkRecords(records, fixedNowMs);
+
+    assert.equal(model.summary.totalMinutes, expected.totalMinutes);
+    assert.equal(model.summary.regularMinutes, expected.regularMinutes);
+    assert.equal(model.summary.overtimeMinutes, expected.overtimeMinutes);
+    assert.equal(model.summary.completeDays, expected.completeDays);
+    assert.equal(model.summary.missingDays, 1);
+    assert.equal(model.summary.noWorkDays, 1);
+    assert.equal(model.summary.activeDays, 1);
+
+    // Cross-check against CSV exported integer minutes
+    const csvRows = parseRfc4180Csv(exportRecordsToCsv(records, { nowMs: fixedNowMs })).slice(1);
+    const csvTotal = csvRows.reduce((s, r) => s + Number(r[8]), 0);
+    const csvReg = csvRows.reduce((s, r) => s + Number(r[9]), 0);
+    const csvOt = csvRows.reduce((s, r) => s + Number(r[10]), 0);
+    assert.equal(model.summary.totalMinutes, csvTotal);
+    assert.equal(model.summary.regularMinutes, csvReg);
+    assert.equal(model.summary.overtimeMinutes, csvOt);
+
+    // Non-complete days contribute 0 minutes and render '—'
+    for (const dateStr of ['2026-12-03', '2026-12-04', '2026-12-20', '2026-12-05']) {
+      const row = model.rows.find((r) => r.date === dateStr);
+      assert.equal(row.totalMinutes, 0);
+      assert.equal(row.regularText, '—');
+      assert.equal(row.overtimeText, '—');
+    }
+
+    // Chinese duration only (no 'h'/'m')
+    const durationSamples = [
+      model.summary.totalText,
+      model.summary.regularText,
+      model.summary.overtimeText,
+      ...model.rows.flatMap((r) => [r.regularText, r.overtimeText]).filter((t) => t !== '—'),
+    ];
+    for (const text of durationSamples) {
+      assert.match(text, /^(?:\d+小时(?:\d+分)?|\d+分)$/);
+      assert.ok(!/[hm]/i.test(text), `Unexpected h/m unit in ${text}`);
+    }
+  });
+
+  it('strictly strips privacy fields (locationName, GPS, photos, note, dayNotes, ruleSnapshot)', () => {
+    const secretRecord = makeRecord({
+      workDate: '2026-12-08',
+      workerName: '李四',
+      locationName: '隐私工地_东三环88号',
+      lat: 39.912345,
+      lng: 116.456789,
+      gps: { lat: 39.91, lng: 116.45 },
+      note: '秘密备注内容不应出现',
+      photos: [{ id: 'p_secret_1', dataUrl: 'data:image/jpeg;base64,AAAA' }],
+      photoIds: ['p_secret_1'],
+    });
+
+    const model = buildMonthlyTimesheetModel({
+      records: [secretRecord],
+      month: '2026-12',
+      workerName: '李四',
+      dayNotes: { '2026-12-08': '当日私密备忘录' },
+      nowMs: fixedNowMs,
+    });
+
+    const serialized = JSON.stringify(model);
+    for (const forbidden of [
+      '隐私工地_东三环88号',
+      '39.912345',
+      '116.456789',
+      '秘密备注内容不应出现',
+      '当日私密备忘录',
+      'p_secret_1',
+      'locationName',
+      'ruleSnapshot',
+      'dayNotes',
+      'photoIds',
+      '"photos"',
+      '"note"',
+      '"gps"',
+    ]) {
+      assert.ok(!serialized.includes(forbidden), `Leaked forbidden field/value: ${forbidden}`);
+    }
+  });
+
+  it('dynamically paginates 28/30/31-day months with multi-segment shifts without losing or clipping rows', () => {
+    const multiSegRecord = makeRecord({
+      workDate: '2026-02-10',
+      segments: [
+        {
+          id: 's1',
+          clockIn: '08:00',
+          clockInAt: buildLocalMinuteTimestamp('2026-02-10', '08:00'),
+          clockOut: '11:30',
+          clockOutAt: buildLocalMinuteTimestamp('2026-02-10', '11:30'),
+        },
+        {
+          id: 's2',
+          clockIn: '13:00',
+          clockInAt: buildLocalMinuteTimestamp('2026-02-10', '13:00'),
+          clockOut: '17:00',
+          clockOutAt: buildLocalMinuteTimestamp('2026-02-10', '17:00'),
+        },
+        {
+          id: 's3',
+          clockIn: '18:30',
+          clockInAt: buildLocalMinuteTimestamp('2026-02-10', '18:30'),
+          clockOut: '21:00',
+          clockOutAt: buildLocalMinuteTimestamp('2026-02-10', '21:00'),
+        },
+      ],
+    });
+
+    for (const [ym, expectedDays] of [
+      ['2026-02', 28],
+      ['2026-04', 30],
+      ['2026-12', 31],
+    ]) {
+      const model = buildMonthlyTimesheetModel({
+        records: ym === '2026-02' ? [multiSegRecord] : [],
+        month: ym,
+        nowMs: fixedNowMs,
+      });
+
+      const flattened = model.pages.flatMap((p) => p.rows);
+      assert.equal(flattened.length, expectedDays);
+      assert.deepEqual(
+        flattened.map((r) => r.date),
+        model.rows.map((r) => r.date),
+      );
+
+      for (let i = 0; i < model.pages.length; i += 1) {
+        const page = model.pages[i];
+        assert.equal(page.pageNumber, i + 1);
+        assert.equal(page.totalPages, model.pages.length);
+        assert.equal(page.pageLabel, `第 ${i + 1} / ${model.pages.length} 页`);
+        assert.equal(page.showSummary, i === 0);
+
+        const used = page.rows.reduce((sum, r) => sum + r.rowHeight, 0);
+        const fixed =
+          TIMESHEET_LAYOUT.padY * 2 +
+          TIMESHEET_LAYOUT.headerHeight +
+          TIMESHEET_LAYOUT.headerGap +
+          TIMESHEET_LAYOUT.tableHeaderHeight +
+          TIMESHEET_LAYOUT.footerGap +
+          TIMESHEET_LAYOUT.footerHeight +
+          (page.showSummary ? TIMESHEET_LAYOUT.summaryHeight + TIMESHEET_LAYOUT.summaryGap : 0);
+        assert.ok(used <= TIMESHEET_LAYOUT.height - fixed, `Page ${i + 1} overflowed canvas height`);
+      }
+
+      if (ym === '2026-02') {
+        const segRow = flattened.find((r) => r.date === '2026-02-10');
+        assert.equal(segRow.segmentCount, 3);
+        assert.equal(getTimesheetRowHeight(segRow), 26 + 3 * 18);
+      }
+    }
+
+    // Empty rows still produce one valid page
+    const emptyPages = paginateTimesheetRows([]);
+    assert.equal(emptyPages.length, 1);
+    assert.equal(emptyPages[0].pageLabel, '第 1 / 1 页');
+  });
+
+  it('handles PNG share success, silent AbortError cancel, partial multi-page fallback, and download fallback', async () => {
+    assert.equal(ensurePngFilename('月度工时表 2026-12.jpg'), '2026-12.png');
+    const blob1 = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+    const blob2 = new Blob([new Uint8Array([137, 80, 78, 71, 13])], { type: 'image/png' });
+    const file1 = createPngShareFileSync(blob1, 'timesheet_202612_p1.png');
+    const file2 = createPngShareFileSync(blob2, 'timesheet_202612_p2.png');
+    assert.equal(file1.type, 'image/png');
+    assert.equal(file1.name, 'timesheet_202612_p1.png');
+
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const origDocDesc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    const origCreateUrl = URL.createObjectURL;
+    const origRevokeUrl = URL.revokeObjectURL;
+
+    const setNavigator = (mockNav) => {
+      Object.defineProperty(globalThis, 'navigator', {
+        value: mockNav,
+        configurable: true,
+        writable: true,
+      });
+    };
+
+    try {
+      // 1. Web Share succeeds passing strictly { files }
+      let sharedPayload = null;
+      setNavigator({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
+        canShare: () => true,
+        share: async (payload) => {
+          sharedPayload = payload;
+        },
+      });
+      const okRes = await sharePngFiles([file1, file2]);
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.method, 'share');
+      assert.deepEqual(Object.keys(sharedPayload), ['files']);
+      assert.equal(sharedPayload.files.length, 2);
+      assert.equal(sharedPayload.files[0].type, 'image/png');
+      assert.ok(sharedPayload.files[0].name.endsWith('.png'));
+
+      // 2. AbortError cancels silently with empty message
+      setNavigator({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)',
+        canShare: () => true,
+        share: async () => {
+          const err = new Error('User cancelled');
+          err.name = 'AbortError';
+          throw err;
+        },
+      });
+      const cancelRes = await sharePngFiles([file1]);
+      assert.equal(cancelRes.ok, false);
+      assert.equal(cancelRes.cancelled, true);
+      assert.equal(cancelRes.reason, 'cancelled');
+      assert.equal(cancelRes.message, '');
+
+      // 3. Multi-file canShare=false falls back to current single page
+      let partialPayload = null;
+      setNavigator({
+        userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+        canShare: (data) => Array.isArray(data?.files) && data.files.length === 1,
+        share: async (payload) => {
+          partialPayload = payload;
+        },
+      });
+      const partialRes = await sharePngFiles([file1, file2], { currentPageIndex: 1 });
+      assert.equal(partialRes.ok, true);
+      assert.equal(partialRes.partialPage, true);
+      assert.equal(partialRes.sharedPageIndex, 1);
+      assert.equal(partialPayload.files.length, 1);
+      assert.equal(partialPayload.files[0].name, 'timesheet_202612_p2.png');
+
+      // 4. canShare=false falls back to PNG download with .png filename & image/png MIME
+      const downloads = [];
+      const createdUrls = [];
+      Object.defineProperty(globalThis, 'document', {
+        configurable: true,
+        writable: true,
+        value: {
+          body: {
+            appendChild: () => {},
+            removeChild: () => {},
+          },
+          createElement: () => {
+            const el = {
+              href: '',
+              download: '',
+              style: {},
+              click() {
+                downloads.push({ href: this.href, download: this.download });
+              },
+            };
+            return el;
+          },
+        },
+      });
+      URL.createObjectURL = (b) => {
+        createdUrls.push({ type: b.type, name: b.name });
+        return `blob:mock-${createdUrls.length}`;
+      };
+      URL.revokeObjectURL = () => {};
+
+      setNavigator({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        canShare: () => false,
+        share: async () => {
+          throw new Error('should not be called');
+        },
+      });
+      const dlRes = await sharePngFiles([file1]);
+      assert.equal(dlRes.ok, true);
+      assert.equal(dlRes.method, 'download');
+      assert.equal(downloads.length, 1);
+      assert.equal(downloads[0].download, 'timesheet_202612_p1.png');
+      assert.equal(createdUrls[0].type, 'image/png');
+    } finally {
+      if (origNavDesc) {
+        Object.defineProperty(globalThis, 'navigator', origNavDesc);
+      }
+      if (origDocDesc) {
+        Object.defineProperty(globalThis, 'document', origDocDesc);
+      } else {
+        delete globalThis.document;
+      }
+      URL.createObjectURL = origCreateUrl;
+      URL.revokeObjectURL = origRevokeUrl;
+    }
   });
 });
 

@@ -21,6 +21,7 @@ import {
   validateDayOverrides,
   validateDayNotes,
   validateLocation,
+  validateSegments,
   parseAndValidateBackupJson,
   migrateRecordToV2,
   migrateBackupPayloadToV2,
@@ -31,7 +32,7 @@ import {
   createRuleSnapshot,
   resolveRuleSnapshotForDate,
 } from './calc.js';
-import { normalizeRecordOnSave } from './status.js';
+import { normalizeRecordOnSave, applyTimeEdit } from './status.js';
 import { upsertLocationOnConfirm } from './location.js';
 import {
   CONFLICT_POLICIES,
@@ -1577,6 +1578,463 @@ export async function updatePhotoPurposeTransaction(
   }
 
   return { photo: updatedPhoto, record: updatedRecord, unchanged };
+}
+
+/**
+ * Atomically updates a photo's metadata (workDate, takenTime, purpose) across same-day or
+ * cross-day records inside ONE IndexedDB readwrite transaction on ['records', 'photos'].
+ * Never opens or modifies 'photo_blobs', preserves photo.id and all file metadata/hashes,
+ * never deletes replaced photos, and never alters the source date's work-hour times.
+ */
+export async function updatePhotoMetadataTransaction(
+  {
+    photoId,
+    workDate,
+    takenTime,
+    purpose,
+    segmentId = null,
+    slot = null,
+    syncWorkTime = false,
+    expectedPhotoId,
+    allowReplace = false,
+    expectedSourceWorkDate,
+    expectedSourcePurpose,
+    expectedSourceBinding,
+    nowMs = Date.now(),
+  } = {},
+  dbOverride = null,
+) {
+  if (typeof photoId !== 'string' || photoId.trim().length === 0) {
+    throw new RangeError(`Invalid photoId: ${String(photoId)}`);
+  }
+  const cleanPhotoId = photoId.trim();
+  if (slot !== null && slot !== 'in' && slot !== 'out') {
+    throw new RangeError(`Invalid segment photo slot: ${String(slot)}`);
+  }
+  if (workDate !== undefined && !isValidDateString(workDate)) {
+    throw new RangeError(`Invalid target workDate: ${String(workDate)}`);
+  }
+  if (
+    takenTime !== undefined &&
+    takenTime !== null &&
+    takenTime !== '' &&
+    (typeof takenTime !== 'string' || parseTimeToMinutes(takenTime.trim()) === null)
+  ) {
+    const err = new Error('请输入有效的拍照时间（HH:MM）');
+    err.code = 'INVALID_WORK_TIME';
+    throw err;
+  }
+
+  const effectiveNowMs = isValidInteger(nowMs) ? nowMs : Date.now();
+  const db = dbOverride || (await openAppDb());
+  const tx = db.transaction(['records', 'photos'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+
+  let updatedPhoto = null;
+  let updatedSourceRecord = null;
+  let updatedTargetRecord = null;
+  let unchanged = false;
+
+  try {
+    const photosStore = tx.objectStore('photos');
+    const recordsStore = tx.objectStore('records');
+
+    // 1. Validate source photo & optimistic locks BEFORE any write
+    const existingPhoto = await photosStore.get(cleanPhotoId);
+    if (!existingPhoto) {
+      throw new Error('未找到该照片记录');
+    }
+    if (
+      expectedSourceWorkDate !== undefined &&
+      existingPhoto.workDate !== expectedSourceWorkDate
+    ) {
+      const err = new Error('原照片日期已发生变化，请刷新后重试');
+      err.code = 'SOURCE_DATE_MISMATCH';
+      throw err;
+    }
+    if (
+      expectedSourcePurpose !== undefined &&
+      existingPhoto.purpose !== expectedSourcePurpose
+    ) {
+      const err = new Error('原照片用途已发生变化，请刷新后重试');
+      err.code = 'SOURCE_PURPOSE_MISMATCH';
+      throw err;
+    }
+
+    const sourceDate = existingPhoto.workDate;
+    const targetDate = workDate !== undefined ? workDate : sourceDate;
+    const nextPurpose =
+      purpose !== undefined ? String(purpose).trim() : String(existingPhoto.purpose || '').trim();
+    if (!nextPurpose) {
+      throw new RangeError('Invalid photo purpose');
+    }
+    const nextTakenTime =
+      takenTime === undefined
+        ? (existingPhoto.takenTime ?? null)
+        : takenTime === null || takenTime === ''
+          ? null
+          : takenTime.trim();
+
+    const isSlotTargetPurpose =
+      nextPurpose === 'clock_in' || nextPurpose === 'clock_out' || nextPurpose === 'makeup';
+    const wantSyncWorkTime = Boolean(syncWorkTime);
+
+    let effectivePurpose = nextPurpose;
+    let targetSlot = null;
+    if (nextPurpose === 'clock_in') {
+      targetSlot = 'in';
+      if (slot !== null && slot !== targetSlot) {
+        throw new RangeError(`Purpose clock_in conflicts with slot: ${slot}`);
+      }
+    } else if (nextPurpose === 'clock_out') {
+      targetSlot = 'out';
+      if (slot !== null && slot !== targetSlot) {
+        throw new RangeError(`Purpose clock_out conflicts with slot: ${slot}`);
+      }
+    } else if (nextPurpose === 'makeup') {
+      if (slot !== 'in' && slot !== 'out') {
+        const err = new Error('补卡用途必须明确指定上班或下班槽位');
+        err.code = 'SLOT_REQUIRED';
+        throw err;
+      }
+      targetSlot = slot;
+      effectivePurpose = slot === 'in' ? 'clock_in' : 'clock_out';
+    }
+
+    if (wantSyncWorkTime && !isSlotTargetPurpose) {
+      const err = new Error('仅上下班或补卡照片支持同步更新实际工时');
+      err.code = 'SYNC_WORK_TIME_REQUIRES_SLOT';
+      throw err;
+    }
+
+    // 2. Load source record & verify expectedSourceBinding across ALL segments
+    let sourceMigrated = null;
+    const actualBindings = [];
+    if (typeof sourceDate === 'string' && isValidDateString(sourceDate)) {
+      const existingSourceRec = await recordsStore.get(sourceDate);
+      if (existingSourceRec) {
+        const sourceDayPhotos = await photosStore.index('by_workDate').getAll(sourceDate);
+        sourceMigrated = migrateRecordToV2(existingSourceRec, { dayPhotos: sourceDayPhotos });
+        for (const seg of sourceMigrated.segments) {
+          if (seg.inPhotoId === cleanPhotoId) {
+            actualBindings.push({ segmentId: seg.id, slot: 'in' });
+          }
+          if (seg.outPhotoId === cleanPhotoId) {
+            actualBindings.push({ segmentId: seg.id, slot: 'out' });
+          }
+        }
+      }
+    }
+
+    if (expectedSourceBinding !== undefined) {
+      if (expectedSourceBinding === null) {
+        if (actualBindings.length > 0) {
+          const err = new Error('原照片绑定关系已发生变化，请刷新后重试');
+          err.code = 'SOURCE_BINDING_MISMATCH';
+          throw err;
+        }
+      } else {
+        const expSegId =
+          typeof expectedSourceBinding?.segmentId === 'string'
+            ? expectedSourceBinding.segmentId.trim()
+            : '';
+        const expSlot = expectedSourceBinding?.slot;
+        const matches =
+          actualBindings.length === 1 &&
+          actualBindings[0].segmentId === expSegId &&
+          actualBindings[0].slot === expSlot;
+        if (!matches) {
+          const err = new Error('原照片来源槽位已发生变化，请刷新后重试');
+          err.code = 'SOURCE_BINDING_MISMATCH';
+          throw err;
+        }
+      }
+    }
+
+    // 3. Load & validate target record (must exist and not be noWork, even for attachments,
+    //    so purgeOrphanPhotos cannot silently delete photos moved to a record-less date)
+    const isCrossDay = targetDate !== sourceDate;
+    let targetMigrated = null;
+    if (isCrossDay) {
+      const existingTargetRec = await recordsStore.get(targetDate);
+      if (existingTargetRec) {
+        const targetDayPhotos = await photosStore.index('by_workDate').getAll(targetDate);
+        targetMigrated = migrateRecordToV2(existingTargetRec, { dayPhotos: targetDayPhotos });
+      }
+    } else {
+      targetMigrated = sourceMigrated;
+    }
+
+    if (!targetMigrated || targetMigrated.noWork === true) {
+      const err = new Error('目标日期暂无已保存的班次记录，请先保存班次后再移动或绑定照片');
+      err.code = 'NO_SAVED_RECORD';
+      throw err;
+    }
+
+    // 4. Validate target segment, slot occupation, and optional work-time sync BEFORE any write
+    let targetIdx = -1;
+    let previewedTargetRecord = null;
+    if (isSlotTargetPurpose) {
+      if (targetMigrated.segments.length === 0) {
+        const err = new Error('目标日期暂无已保存的班次段，无法绑定为上下班照片');
+        err.code = 'NO_SAVED_RECORD';
+        throw err;
+      }
+
+      const cleanSegId =
+        typeof segmentId === 'string' && segmentId.trim().length > 0 ? segmentId.trim() : '';
+      if (cleanSegId) {
+        targetIdx = targetMigrated.segments.findIndex((s) => s.id === cleanSegId);
+        if (targetIdx === -1) {
+          const err = new Error(`未找到目标班次段：${cleanSegId}`);
+          err.code = 'SEGMENT_NOT_FOUND';
+          throw err;
+        }
+      } else if (targetMigrated.segments.length === 1) {
+        targetIdx = 0;
+      } else {
+        const err = new Error('存在多个班次段，必须明确指定目标班次');
+        err.code = 'AMBIGUOUS_TARGET_SEGMENT';
+        throw err;
+      }
+
+      const targetSeg = targetMigrated.segments[targetIdx];
+      const currentTargetPhotoId =
+        targetSlot === 'in' ? (targetSeg.inPhotoId ?? null) : (targetSeg.outPhotoId ?? null);
+      const hasExpected = expectedPhotoId !== undefined;
+      const normExpected =
+        typeof expectedPhotoId === 'string' && expectedPhotoId.trim().length > 0
+          ? expectedPhotoId.trim()
+          : null;
+
+      if (currentTargetPhotoId !== null && currentTargetPhotoId !== cleanPhotoId) {
+        if (!allowReplace) {
+          const err = new Error('目标班次槽位已有照片，需先确认替换');
+          err.code = 'SLOT_OCCUPIED';
+          throw err;
+        }
+        if (!hasExpected || currentTargetPhotoId !== normExpected) {
+          const err = new Error('目标班次原照片已变化，请刷新后重新确认替换');
+          err.code = 'EXPECTED_PHOTO_MISMATCH';
+          throw err;
+        }
+      } else if (currentTargetPhotoId === null && hasExpected && normExpected !== null) {
+        const err = new Error('目标槽位状态已变化，请刷新后重试');
+        err.code = 'EXPECTED_PHOTO_MISMATCH';
+        throw err;
+      }
+
+      if (wantSyncWorkTime) {
+        if (!nextTakenTime || parseTimeToMinutes(nextTakenTime) === null) {
+          const err = new Error('同步更新实际工时必须填写有效的拍照时间（HH:MM）');
+          err.code = 'INVALID_WORK_TIME';
+          throw err;
+        }
+      } else {
+        const slotTime = targetSlot === 'in' ? targetSeg.clockIn : targetSeg.clockOut;
+        if (parseTimeToMinutes(slotTime) === null) {
+          const err = new Error(
+            `目标班次段缺少有效的${targetSlot === 'in' ? '上班' : '下班'}时间，无法绑定`,
+          );
+          err.code = 'SLOT_TIME_MISSING';
+          throw err;
+        }
+      }
+    }
+
+    const photoState = existingPhoto.cleaned
+      ? 'cleaned'
+      : existingPhoto.missingFile
+        ? 'restored_no_photo'
+        : 'present';
+
+    const photoMetaChanged =
+      existingPhoto.workDate !== targetDate ||
+      (existingPhoto.takenTime ?? null) !== nextTakenTime ||
+      existingPhoto.purpose !== effectivePurpose;
+
+    const alreadySameSlotOnly =
+      !isCrossDay &&
+      (!isSlotTargetPurpose ||
+        (actualBindings.length === 1 &&
+          actualBindings[0].segmentId === targetMigrated.segments[targetIdx].id &&
+          actualBindings[0].slot === targetSlot));
+
+    const sameSlotTimeUnchanged =
+      !wantSyncWorkTime ||
+      (targetSlot === 'in'
+        ? targetMigrated.segments[targetIdx]?.clockIn === nextTakenTime
+        : targetMigrated.segments[targetIdx]?.clockOut === nextTakenTime);
+
+    const sameSlotStateMatches =
+      !isSlotTargetPurpose ||
+      (targetSlot === 'in'
+        ? targetMigrated.segments[targetIdx]?.inPhotoState === photoState
+        : targetMigrated.segments[targetIdx]?.outPhotoState === photoState);
+
+    if (
+      !photoMetaChanged &&
+      alreadySameSlotOnly &&
+      sameSlotTimeUnchanged &&
+      sameSlotStateMatches &&
+      (isSlotTargetPurpose || actualBindings.length === 0)
+    ) {
+      updatedPhoto = existingPhoto;
+      updatedSourceRecord = sourceMigrated;
+      updatedTargetRecord = targetMigrated;
+      unchanged = true;
+    } else {
+      // Pre-validate target record edits in memory BEFORE any write
+      let sourceNextSegments = null;
+      let sourceChanged = false;
+      if (isCrossDay && sourceMigrated) {
+        sourceNextSegments = sourceMigrated.segments.map((seg) => {
+          let nextSeg = seg;
+          if (nextSeg.inPhotoId === cleanPhotoId) {
+            nextSeg = {
+              ...nextSeg,
+              inPhotoId: null,
+              inPhotoState: nextSeg.clockIn ? 'missing_photo' : null,
+            };
+            sourceChanged = true;
+          }
+          if (nextSeg.outPhotoId === cleanPhotoId) {
+            nextSeg = {
+              ...nextSeg,
+              outPhotoId: null,
+              outPhotoState: nextSeg.clockOut ? 'missing_photo' : null,
+            };
+            sourceChanged = true;
+          }
+          return nextSeg;
+        });
+      }
+
+      let targetChanged = false;
+      let targetNextSegments = targetMigrated.segments.map((seg, idx) => {
+        let nextSeg = { ...seg };
+        const isTargetSeg = isSlotTargetPurpose && idx === targetIdx;
+
+        // Unbind this photoId from every non-target slot (prevents one-photo-multi-slot)
+        if (nextSeg.inPhotoId === cleanPhotoId && !(isTargetSeg && targetSlot === 'in')) {
+          nextSeg.inPhotoId = null;
+          nextSeg.inPhotoState = nextSeg.clockIn ? 'missing_photo' : null;
+          targetChanged = true;
+        }
+        if (nextSeg.outPhotoId === cleanPhotoId && !(isTargetSeg && targetSlot === 'out')) {
+          nextSeg.outPhotoId = null;
+          nextSeg.outPhotoState = nextSeg.clockOut ? 'missing_photo' : null;
+          targetChanged = true;
+        }
+
+        if (isTargetSeg) {
+          if (wantSyncWorkTime) {
+            if (targetSlot === 'in' && nextSeg.clockIn !== nextTakenTime) {
+              nextSeg.clockIn = nextTakenTime;
+              targetChanged = true;
+            } else if (targetSlot === 'out' && nextSeg.clockOut !== nextTakenTime) {
+              nextSeg.clockOut = nextTakenTime;
+              targetChanged = true;
+            }
+          }
+          if (targetSlot === 'in') {
+            if (nextSeg.inPhotoId !== cleanPhotoId || nextSeg.inPhotoState !== photoState) {
+              nextSeg.inPhotoId = cleanPhotoId;
+              nextSeg.inPhotoState = photoState;
+              targetChanged = true;
+            }
+          } else if (nextSeg.outPhotoId !== cleanPhotoId || nextSeg.outPhotoState !== photoState) {
+            nextSeg.outPhotoId = cleanPhotoId;
+            nextSeg.outPhotoState = photoState;
+            targetChanged = true;
+          }
+        }
+
+        return nextSeg;
+      });
+
+      if (targetChanged) {
+        if (wantSyncWorkTime) {
+          let edited;
+          try {
+            edited = applyTimeEdit(
+              targetMigrated,
+              { segments: targetNextSegments, updatedAt: effectiveNowMs },
+              effectiveNowMs,
+            );
+          } catch (err) {
+            const invalidErr = new Error(err?.message || '同步后的班次时间校验未通过');
+            invalidErr.code = 'INVALID_WORK_TIME';
+            throw invalidErr;
+          }
+          const segCheck = validateSegments(edited.record.segments);
+          if (!segCheck.valid) {
+            const invalidErr = new Error(`同步后的班次时间无效：${segCheck.errors.join('；')}`);
+            invalidErr.code = 'INVALID_WORK_TIME';
+            throw invalidErr;
+          }
+          previewedTargetRecord = edited.record;
+        } else {
+          previewedTargetRecord = normalizeRecordOnSave({
+            ...targetMigrated,
+            segments: targetNextSegments,
+            updatedAt: effectiveNowMs,
+          });
+        }
+      }
+
+      // 5. All checks passed -> apply writes atomically in ONE transaction
+      updatedPhoto = {
+        ...existingPhoto,
+        workDate: targetDate,
+        takenTime: nextTakenTime,
+        purpose: effectivePurpose,
+      };
+      await photosStore.put(updatedPhoto);
+
+      if (isCrossDay && sourceMigrated) {
+        if (sourceChanged) {
+          updatedSourceRecord = normalizeRecordOnSave({
+            ...sourceMigrated,
+            segments: sourceNextSegments,
+            updatedAt: effectiveNowMs,
+          });
+          await recordsStore.put(updatedSourceRecord);
+        } else {
+          updatedSourceRecord = sourceMigrated;
+        }
+      }
+
+      if (targetChanged && previewedTargetRecord) {
+        updatedTargetRecord = previewedTargetRecord;
+        await recordsStore.put(updatedTargetRecord);
+      } else {
+        updatedTargetRecord = targetMigrated;
+      }
+
+      if (!isCrossDay) {
+        updatedSourceRecord = updatedTargetRecord;
+      }
+    }
+
+    await donePromise;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // Ignore already-aborted transaction.
+    }
+    throw normalizeStorageError(err);
+  }
+
+  return {
+    photo: updatedPhoto,
+    sourceRecord: updatedSourceRecord,
+    targetRecord: updatedTargetRecord,
+    record: updatedTargetRecord,
+    unchanged,
+  };
 }
 
 /**

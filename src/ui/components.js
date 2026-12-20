@@ -829,6 +829,7 @@ export function openPhotoViewer({
   title = '照片预览',
   subtitle = '',
   highlightNotice = '',
+  onEdit = null,
   onDelete = null,
 } = {}) {
   let closed = false;
@@ -875,12 +876,14 @@ export function openPhotoViewer({
             <div class="photo-lightbox-actions">
               <button type="button" class="btn btn-primary btn-sm" data-action="share" data-testid="photo-viewer-share-btn">${escapeHtml(guidance.shareButtonLabel || '分享图片')}</button>
               <button type="button" class="btn btn-secondary btn-sm" data-action="download" data-testid="photo-viewer-download-btn">${escapeHtml(guidance.downloadButtonLabel || '保存到相册')}</button>
+              ${onEdit ? '<button type="button" class="btn btn-secondary btn-sm" data-action="edit" data-testid="photo-viewer-edit-btn">编辑信息</button>' : ''}
               ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除</button>' : ''}
             </div>
             <div class="photo-lightbox-path-hint" data-testid="photo-viewer-save-path">当前保存路径：${escapeHtml(getPhotoSavePathLabel())}</div>
           `
           : `
             <div class="photo-lightbox-actions">
+              ${onEdit ? '<button type="button" class="btn btn-secondary btn-sm" data-action="edit" data-testid="photo-viewer-edit-btn">编辑信息</button>' : ''}
               ${onDelete ? '<button type="button" class="btn btn-danger btn-sm" data-action="delete">删除</button>' : ''}
               <button type="button" class="btn btn-secondary btn-sm" data-action="close-bottom">关闭</button>
             </div>
@@ -1294,6 +1297,14 @@ export function openPhotoViewer({
       } finally {
         saving = false;
       }
+    });
+  }
+
+  const editBtn = backdrop.querySelector('[data-action="edit"]');
+  if (editBtn && typeof onEdit === 'function') {
+    editBtn.addEventListener('click', async () => {
+      close();
+      await onEdit();
     });
   }
 
