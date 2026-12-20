@@ -357,8 +357,45 @@ export function renderHomeTab(containerEl, store) {
     heroCard.appendChild(idlePanel);
   }
 
-  // Lightweight 1-second live tick updating ONLY the text node (auto-stops when leaving Home tab)
+  const todaySettledRow = document.createElement('div');
+  todaySettledRow.className = 'home-hero-today-row';
+  todaySettledRow.innerHTML = `
+    <span class="home-hero-today-label">今日已结算</span>
+    <strong class="home-hero-today-value" data-testid="stat-today">${escapeHtml(formatMinutesToChineseDuration(stats.today?.totalMinutes ?? 0))}</strong>
+  `;
+  heroCard.appendChild(todaySettledRow);
+
+  // 3. Equal-Weight Formal Metrics Cards (本周 / 本月) + isolated active preview subtitle
+  const initialActivePreviewMins =
+    activeCount === 1
+      ? (getActivePreviewCalc(activeRecords[0], nowMs)?.totalMinutes ?? 0)
+      : 0;
+  const activeSubText =
+    activeCount === 1
+      ? `含今日进行中约 +${formatMinutesToChineseDuration(initialActivePreviewMins)}`
+      : '';
+
+  const statsGrid = document.createElement('section');
+  statsGrid.className = 'home-metrics-grid';
+  statsGrid.setAttribute('aria-label', '工时统计');
+  statsGrid.innerHTML = `
+    <div class="home-metric-card">
+      <span class="home-metric-label">本周</span>
+      <strong class="home-metric-value" data-testid="stat-week">${escapeHtml(formatMinutesToChineseDuration(stats.week?.totalMinutes ?? 0))}</strong>
+      ${activeCount === 1 ? `<div class="home-metric-sub" data-role="week-active-sub">${escapeHtml(activeSubText)}</div>` : ''}
+    </div>
+    <div class="home-metric-card">
+      <span class="home-metric-label">本月</span>
+      <strong class="home-metric-value" data-testid="stat-month">${escapeHtml(formatMinutesToChineseDuration(stats.month?.totalMinutes ?? 0))}</strong>
+      ${activeCount === 1 ? `<div class="home-metric-sub" data-role="month-active-sub">${escapeHtml(activeSubText)}</div>` : ''}
+    </div>
+  `;
+  const weekSubEl = statsGrid.querySelector('[data-role="week-active-sub"]');
+  const monthSubEl = statsGrid.querySelector('[data-role="month-active-sub"]');
+
+  // Lightweight 1-second live tick updating ONLY text nodes (auto-stops when leaving Home tab)
   if (liveTargetEl && typeof window !== 'undefined') {
+    let lastSubText = activeSubText;
     homeLiveTickTimerId = window.setInterval(() => {
       if (!document.body.contains(liveTargetEl)) {
         clearHomeLiveTimer();
@@ -367,11 +404,16 @@ export function renderHomeTab(containerEl, store) {
       const tickMs = getLiveNowMs(store, store.getState());
       if (liveActiveRec) {
         const nextPreview = getActivePreviewCalc(liveActiveRec, tickMs);
-        const nextText = formatActiveDurationWithSeconds(
-          nextPreview ? nextPreview.totalMinutes : 0,
-          tickMs,
-        );
+        const nextMins = nextPreview ? nextPreview.totalMinutes : 0;
+        const nextText = formatActiveDurationWithSeconds(nextMins, tickMs);
         liveTargetEl.textContent = `预计 ${nextText}`;
+
+        const nextSub = `含今日进行中约 +${formatMinutesToChineseDuration(nextMins)}`;
+        if (nextSub !== lastSubText) {
+          lastSubText = nextSub;
+          if (weekSubEl) weekSubEl.textContent = nextSub;
+          if (monthSubEl) monthSubEl.textContent = nextSub;
+        }
       } else {
         liveTargetEl.textContent = formatLiveTimeWithSeconds(new Date(tickMs));
       }
@@ -459,44 +501,35 @@ export function renderHomeTab(containerEl, store) {
     actionsWrap.appendChild(secondaryRow);
   }
 
+  // Hierarchy: Hero > Primary Punch Actions > Week/Month Formal Metrics > Grouped Tools
   containerEl.appendChild(heroCard);
+  containerEl.appendChild(actionsWrap);
+  containerEl.appendChild(statsGrid);
 
-  // 3. Flat Ledger Metrics Strip (今日 / 本周 / 本月)
-  const statsBar = document.createElement('section');
-  statsBar.className = 'stats-strip home-metrics';
-  statsBar.setAttribute('aria-label', '工时统计');
-  statsBar.innerHTML = `
-    <div class="stat-item">
-      <span class="stat-label">今日</span>
-      <strong class="stat-value" data-testid="stat-today">${escapeHtml(formatMinutesToChineseDuration(stats.today?.totalMinutes ?? 0))}</strong>
-    </div>
-    <div class="stat-item">
-      <span class="stat-label">本周</span>
-      <strong class="stat-value" data-testid="stat-week">${escapeHtml(formatMinutesToChineseDuration(stats.week?.totalMinutes ?? 0))}</strong>
-    </div>
-    <div class="stat-item">
-      <span class="stat-label">本月</span>
-      <strong class="stat-value" data-testid="stat-month">${escapeHtml(formatMinutesToChineseDuration(stats.month?.totalMinutes ?? 0))}</strong>
-    </div>
+  // 4. iOS Settings Grouped Utility List (调休 / 批量导图)
+  const chevronSvg = `
+    <svg class="home-tool-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <polyline points="9 18 15 12 9 6"></polyline>
+    </svg>
   `;
-  containerEl.appendChild(statsBar);
 
-  // 4. Clean Grouped Utility Row (调休 + 批量导图)
   const quickActions = document.createElement('section');
   quickActions.className = 'home-tools-bar';
+  quickActions.setAttribute('aria-label', '快捷工具');
 
   const compOffBtn = document.createElement('button');
   compOffBtn.type = 'button';
   compOffBtn.className = 'home-tool-btn';
   compOffBtn.dataset.testid = 'btn-comp-off';
   compOffBtn.innerHTML = `
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <svg class="home-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <rect x="3" y="4" width="18" height="18" rx="2"></rect>
       <line x1="16" y1="2" x2="16" y2="6"></line>
       <line x1="8" y1="2" x2="8" y2="6"></line>
       <line x1="3" y1="10" x2="21" y2="10"></line>
     </svg>
-    <span>调休</span>
+    <span class="home-tool-label">调休</span>
+    ${chevronSvg}
   `;
   compOffBtn.addEventListener('click', () => openCompOffFlow(store));
 
@@ -505,19 +538,17 @@ export function renderHomeTab(containerEl, store) {
   batchBtn.className = 'home-tool-btn';
   batchBtn.dataset.testid = 'btn-batch-import';
   batchBtn.innerHTML = `
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <svg class="home-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <rect x="3" y="5" width="18" height="14" rx="2"></rect>
       <circle cx="8.5" cy="10.5" r="1.5"></circle>
       <path d="M21 15l-5-5L5 19"></path>
     </svg>
-    <span>批量导图</span>
+    <span class="home-tool-label">批量导图</span>
+    ${chevronSvg}
   `;
   batchBtn.addEventListener('click', () => openBatchImportFlow(store));
 
   quickActions.appendChild(compOffBtn);
   quickActions.appendChild(batchBtn);
   containerEl.appendChild(quickActions);
-
-  // 5. Bottom Thumb-Zone Primary Punch Action Dock
-  containerEl.appendChild(actionsWrap);
 }

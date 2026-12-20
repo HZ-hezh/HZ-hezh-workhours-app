@@ -7,56 +7,57 @@
 :root {
   color-scheme: light;
 
-  /* Warm Studio Paper Neutral Ramp */
-  --bg-outer: #eae6dd;
-  --bg-canvas: #f7f5f0;
+  /* iOS Native High-Contrast Neutral Ramp */
+  --bg-outer: #e5e5ea;
+  --bg-canvas: #f2f2f7;
   --bg-card: #ffffff;
-  --bg-subtle: #efece5;
-  --bg-hover: #f3f0e9;
+  --bg-subtle: #ebebf0;
+  --bg-hover: #e8e8ee;
   --bg-input: #ffffff;
 
-  /* Deep Moss Teal Primary (WCAG AA >= 7:1 with white ink) */
-  --primary: #0f5c4d;
-  --primary-hover: #0b4a3e;
+  /* Brand Accent (non-text emphasis only) & Accessible Action Blue (WCAG AA >= 6:1) */
+  --brand-accent: #007aff;
+  --primary: #005fcc;
+  --primary-hover: #004ca6;
   --primary-ink: #ffffff;
-  --primary-text: #0d5244;
-  --primary-soft: #e8f3ef;
-  --primary-border: #b7d8ce;
+  --primary-text: #005fcc;
+  --primary-soft: #ebf3ff;
+  --primary-border: #b8d4ff;
 
-  /* 3-Tier Warm Ink Ramp (WCAG AA >= 4.5:1) */
-  --ink: #1c1917;
-  --ink-secondary: #44403c;
-  --ink-muted: #6e6861;
+  /* 3-Tier High-Contrast Ink Ramp (WCAG AA >= 4.5:1; never #8E8E93 for readable text) */
+  --ink: #1c1c1e;
+  --ink-secondary: #3a3a3c;
+  --ink-muted: #636366;
 
-  /* Crisp 1px Warm Paper Hairlines */
-  --border: #e5dfd5;
-  --border-card: #e5dfd5;
-  --border-strong: #d1c9bc;
+  /* Crisp 1px Hairlines & Dividers */
+  --border: #d1d1d6;
+  --border-card: #dcdce1;
+  --border-strong: #c7c7cc;
 
-  /* Semantic Status Palette (Always Paired With Text Labels/Badges) */
-  --red: #c23b2b;
-  --red-hover: #a12e20;
-  --red-soft: #fdf2f0;
-  --red-border: #f5c7c0;
+  /* Semantic Status Palette (WCAG AA >= 4.5:1, Always Paired With Text Labels) */
+  --red: #c62828;
+  --red-hover: #a61f1f;
+  --red-soft: #fdf0f0;
+  --red-border: #f3c6c6;
 
-  --amber: #b45309;
-  --amber-soft: #fef7ec;
-  --amber-border: #f4d09b;
+  --amber: #a14b00;
+  --amber-soft: #fff6eb;
+  --amber-border: #f3cfa0;
 
-  --green: #0f5c4d;
-  --green-soft: #e8f3ef;
-  --green-border: #b7d8ce;
+  --green: #16763a;
+  --green-soft: #ecf8f0;
+  --green-border: #b6e0c5;
 
-  --indigo: #314e7a;
-  --indigo-soft: #eff4fa;
-  --indigo-border: #c3d4ec;
+  --indigo: #2c4a8c;
+  --indigo-soft: #eef3fb;
+  --indigo-border: #c2d2ee;
 
-  --rest: #6e6861;
-  --rest-soft: #f1efe9;
-  --rest-border: #e2ddd3;
+  --rest: #636366;
+  --rest-soft: #efeff4;
+  --rest-border: #dcdce1;
 
-  /* Subtle Warm Surface Elevation */
-  --card-shadow: 0 1px 2px rgba(28, 25, 23, 0.04);
+  /* Subtle Surface Elevation */
+  --card-shadow: 0 1px 2px rgba(28, 28, 30, 0.04);
 
   /* Strict 4/8px Spacing Scale */
   --space-1: 4px;
@@ -67,27 +68,26 @@
   --space-6: 24px;
   --space-8: 32px;
 
-  /* Layout & Nested Radii */
+  /* Layout & iOS Radii */
   --app-max-width: 480px;
-  --radius-xs: 6px;
-  --radius-sm: 10px;
-  --radius-md: 12px;
-  --radius-lg: 14px;
+  --radius-xs: 8px;
+  --radius-sm: 12px;
+  --radius-md: 14px;
+  --radius-lg: 16px;
   --radius-xl: 20px;
   --radius-pill: 999px;
 
-  /* Emil Kowalski Motion Tokens (Transform & Opacity Only, Ease-Out <= 300ms) */
+  /* Motion Tokens (Transform / Opacity / Background, Ease-Out <= 300ms) */
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --dur-quick: 90ms;
+  --dur-quick: 100ms;
   --dur-press: 120ms;
   --dur-modal: 180ms;
   --dur-dropdown: 190ms;
   --dur-sheet: 240ms;
 
-  /* Native Offline CJK Typography */
-  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
-    "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI", Roboto, "Helvetica Neue",
-    Arial, sans-serif;
+  /* Native System CJK Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", sans-serif;
 
   /* Mobile Safe Areas */
   --safe-top: env(safe-area-inset-top, 0px);
@@ -251,10 +251,10 @@ body,
   gap: var(--space-3);
   padding: calc(var(--space-3) + var(--safe-top)) calc(var(--space-4) + var(--safe-right))
     var(--space-3) calc(var(--space-4) + var(--safe-left));
-  background: rgba(247, 245, 240, 0.94);
+  background: rgba(242, 242, 247, 0.9);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
-  border-bottom: 1px solid var(--border-card);
+  border-bottom: 1px solid var(--border);
 }
 
 .app-header-left {
@@ -341,10 +341,10 @@ body,
   grid-template-columns: repeat(3, 1fr);
   align-items: stretch;
   gap: var(--space-1);
-  background: rgba(255, 255, 255, 0.96);
+  background: rgba(255, 255, 255, 0.92);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border-top: 1px solid var(--border-card);
+  border-top: 1px solid var(--border);
   padding: 6px calc(var(--space-2) + var(--safe-right))
     max(10px, calc(var(--space-2) + var(--safe-bottom)))
     calc(var(--space-2) + var(--safe-left));
@@ -524,30 +524,19 @@ body,
 }
 
 /* ==========================================================================
-   2. Home Tab — Warm Paper Timeclock Desk, Tabular Ledger & Thumb Dock
+   2. Home Tab — iOS Native Hierarchy (Hero > CTA > Week/Month > Grouped Tools)
    ========================================================================== */
 
 .home-hero {
   position: relative;
-  overflow: hidden;
   background: var(--bg-card);
   border: 1px solid var(--border-card);
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-xl);
   box-shadow: var(--card-shadow);
   padding: var(--space-5);
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-}
-
-.home-hero::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 3px;
-  background: var(--primary);
 }
 
 .home-hero-body {
@@ -561,22 +550,23 @@ body,
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+  flex-wrap: wrap;
 }
 
 .home-hero-date {
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
 }
 
 .home-status-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 10px;
-  border-radius: var(--radius-pill);
+  padding: 4px 10px;
+  border-radius: var(--radius-xs);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   line-height: 1.3;
   white-space: nowrap;
   border: 1px solid var(--border-card);
@@ -615,26 +605,29 @@ body,
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--primary);
+  background: var(--brand-accent);
   flex: 0 0 7px;
 }
 
 .home-hero-clock {
-  font-size: 46px;
+  font-size: clamp(32px, 9.6vw, 40px);
   font-weight: 700;
-  letter-spacing: -0.03em;
-  line-height: 1.05;
+  letter-spacing: -0.025em;
+  line-height: 1.1;
   color: var(--ink);
+  font-variant-numeric: tabular-nums;
   margin-top: var(--space-1);
 }
 
 .home-hero-figure {
-  font-size: 32px;
+  font-size: clamp(26px, 7.6vw, 36px);
   font-weight: 700;
   letter-spacing: -0.02em;
-  line-height: 1.15;
+  line-height: 1.18;
   color: var(--ink);
+  font-variant-numeric: tabular-nums;
   margin-top: var(--space-1);
+  overflow-wrap: anywhere;
 }
 
 .home-hero-meta {
@@ -642,11 +635,36 @@ body,
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-  font-size: 13px;
+  font-size: 14px;
+  color: var(--ink-muted);
+  line-height: 1.4;
+}
+
+.home-hero-today-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+}
+
+.home-hero-today-label {
+  font-size: 14px;
+  font-weight: 500;
   color: var(--ink-muted);
 }
 
-/* 3-Column Metrics Strip */
+.home-hero-today-value {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* 3-Column Metrics Strip (shared class kept for compatibility) */
 .stats-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -666,7 +684,6 @@ body,
   padding: 0 var(--space-1);
   position: relative;
   min-width: 0;
-  overflow: hidden;
 }
 
 .stat-item + .stat-item::before {
@@ -676,7 +693,7 @@ body,
   top: 12%;
   bottom: 12%;
   width: 1px;
-  background: var(--border-card);
+  background: var(--border);
 }
 
 .stat-label {
@@ -693,10 +710,60 @@ body,
   color: var(--ink);
   letter-spacing: -0.02em;
   line-height: 1.2;
-  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+}
+
+/* Home Equal-Weight Week & Month Formal Metrics Cards */
+.home-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+@media (max-width: 359px) {
+  .home-metrics-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.home-metric-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-card);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.home-metric-label {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  line-height: 1.3;
+}
+
+.home-metric-value {
+  font-size: clamp(20px, 5.6vw, 26px);
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.home-metric-sub {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--primary-text);
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 
 /* Multi-Active Shift Conflict Banner */
@@ -710,7 +777,7 @@ body,
   flex-direction: column;
   gap: var(--space-3);
   color: #7f1d1d;
-  font-size: 13.5px;
+  font-size: 14px;
 }
 
 .conflict-banner strong {
@@ -718,77 +785,98 @@ body,
   font-size: 15px;
 }
 
-/* Grouped Utility Bar (调休 | 批量导图) */
+/* iOS Settings Grouped Utility List (调休 / 批量导图) */
 .home-tools-bar {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: flex;
+  flex-direction: column;
   background: var(--bg-card);
   border: 1px solid var(--border-card);
   border-radius: var(--radius-lg);
   box-shadow: var(--card-shadow);
-  overflow: hidden;
 }
 
 .home-tool-btn {
   appearance: none;
   border: none;
   background: transparent;
+  width: 100%;
   min-height: 52px;
-  padding: var(--space-3);
+  padding: var(--space-3) var(--space-4);
   color: var(--ink);
-  font-size: 14.5px;
-  font-weight: 600;
-  display: inline-flex;
+  font-size: 16px;
+  font-weight: 500;
+  display: flex;
   align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
-  white-space: nowrap;
+  justify-content: flex-start;
+  gap: var(--space-3);
+  text-align: left;
   position: relative;
-  transition: transform var(--dur-press) var(--ease-out);
+  transition: background-color var(--dur-quick) var(--ease-out);
+}
+
+.home-tool-btn:first-child {
+  border-top-left-radius: calc(var(--radius-lg) - 1px);
+  border-top-right-radius: calc(var(--radius-lg) - 1px);
+}
+
+.home-tool-btn:last-child {
+  border-bottom-left-radius: calc(var(--radius-lg) - 1px);
+  border-bottom-right-radius: calc(var(--radius-lg) - 1px);
 }
 
 .home-tool-btn + .home-tool-btn::before {
   content: "";
   position: absolute;
-  left: 0;
-  top: 20%;
-  bottom: 20%;
-  width: 1px;
-  background: var(--border-card);
+  left: 48px;
+  right: 0;
+  top: 0;
+  height: 1px;
+  background: var(--border);
 }
 
-.home-tool-btn svg {
+.home-tool-icon {
+  width: 20px;
+  height: 20px;
+  color: var(--primary);
+  flex: 0 0 20px;
+}
+
+.home-tool-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.home-tool-chevron {
   width: 18px;
   height: 18px;
-  color: var(--primary);
+  color: var(--ink-muted);
   flex: 0 0 18px;
 }
 
 .home-tool-btn:active {
-  transform: scale(0.97);
+  background: var(--bg-hover);
 }
 
-/* Bottom Thumb-Zone Primary Action Dock */
+/* Primary Punch Actions directly on Canvas (no nested card) */
 .home-action-dock {
-  margin-top: auto;
-  padding: var(--space-4);
-  background: var(--bg-card);
-  border: 1px solid var(--border-card);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-2);
 }
 
 .btn.home-cta-primary {
-  min-height: 58px;
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
-  border-radius: var(--radius-md);
-  transition: transform var(--dur-quick) var(--ease-out),
+  min-height: 56px;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  border-radius: 15px;
+  transition: transform var(--dur-press) var(--ease-out),
+    background-color var(--dur-quick) var(--ease-out),
     opacity var(--dur-quick) var(--ease-out);
+}
+
+.btn.home-cta-primary:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .home-cta-secondary-row {
@@ -805,13 +893,13 @@ body,
   min-height: 48px;
   font-size: 15px;
   font-weight: 600;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   white-space: nowrap;
 }
 
 .btn.home-cta-subtle {
   min-height: 44px;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--ink-muted);
 }
@@ -2875,7 +2963,7 @@ input[type="month"].input::-webkit-date-and-time-value {
   }
 
   .header-refresh-btn:hover:not(:disabled) {
-    background: #d7ebe4;
+    background: #dceaff;
   }
 
   .home-tool-btn:hover:not(:disabled) {
