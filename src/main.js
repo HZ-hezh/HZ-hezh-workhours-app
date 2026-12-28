@@ -174,6 +174,7 @@ async function bootstrap() {
     </div>
   `;
 
+  const shellEl = rootEl.querySelector('.app-shell');
   const headerTitleEl = rootEl.querySelector('[data-role="header-title"]');
   const headerSubtitleEl = rootEl.querySelector('[data-role="header-subtitle"]');
   const headerProfileBtn = rootEl.querySelector('[data-role="profile-switcher"]');
@@ -368,6 +369,7 @@ async function bootstrap() {
   function updateShellHeaderAndBanner(state) {
     const todayDate = state.todayDate || formatLocalDate(new Date(state.nowMs || Date.now()));
     const activeProfile = getActiveProfile();
+    shellEl.dataset.activeTab = activeTab;
     headerTitleEl.textContent = TAB_TITLES[activeTab] || '打卡记工时';
     headerSubtitleEl.textContent = `${todayDate} ${formatChineseWeekday(todayDate, true)}`;
     headerProfileBtn.textContent = activeProfile ? `${activeProfile.name} ▾` : '选择人员 ▾';

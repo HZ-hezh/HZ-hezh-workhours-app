@@ -177,10 +177,6 @@ function openConflictRepairSheet(store) {
   return sheet;
 }
 
-/**
- * Renders the Home (打卡) tab with a crisp utilitarian focal card, clear primary/secondary hierarchy,
- * flat 3-column metrics ledger, and compact tool row.
- */
 export function renderHomeTab(containerEl, store) {
   clearHomeLiveTimer();
   const state = store.getState();
@@ -274,8 +270,8 @@ export function renderHomeTab(containerEl, store) {
   // 2. Primary Attendance Desk (Hero Card: clear status + focal clock/shift + primary CTA)
   const heroCard = document.createElement('section');
   heroCard.className = 'home-hero';
+  heroCard.setAttribute('aria-label', '当前打卡状态');
 
-  const dateCaption = `${formatShortChineseDate(todayDate)} ${formatChineseWeekday(todayDate)}`;
   let liveTargetEl = null;
   let liveActiveRec = null;
 
@@ -303,10 +299,10 @@ export function renderHomeTab(containerEl, store) {
     activePanel.dataset.testid = 'active-shift-card';
     activePanel.innerHTML = `
       <div class="home-hero-top">
-        <span class="home-hero-date">${escapeHtml(dateCaption)}</span>
+        <span class="home-hero-caption">预计工时</span>
         <span class="home-status-pill home-status-active"><span class="home-live-dot"></span>${escapeHtml(shiftStatusLabel)}</span>
       </div>
-      <div class="home-hero-figure" data-testid="active-preview-hours">预计 ${escapeHtml(previewDuration)}</div>
+      <div class="home-hero-figure" data-testid="active-preview-hours">${escapeHtml(previewDuration)}</div>
       <div class="home-hero-meta">
         <span>上班 ${escapeHtml(isOvernightFromYesterday ? `${formatShortChineseDate(activeRec.workDate)} ` : '')}${escapeHtml(displayClockIn)}</span>
         ${activeRec.locationName ? `<span>· ${escapeHtml(activeRec.locationName)}</span>` : ''}
@@ -347,7 +343,7 @@ export function renderHomeTab(containerEl, store) {
     idlePanel.className = 'home-hero-body';
     idlePanel.innerHTML = `
       <div class="home-hero-top">
-        <span class="home-hero-date">${escapeHtml(dateCaption)}</span>
+        <span class="home-hero-caption">当前时间</span>
         <span class="home-status-pill ${statusBadgeClass}">${escapeHtml(statusBadgeText)}</span>
       </div>
       <div class="home-hero-clock" data-testid="home-live-clock">${escapeHtml(nowTimeWithSecStr)}</div>
@@ -357,41 +353,30 @@ export function renderHomeTab(containerEl, store) {
     heroCard.appendChild(idlePanel);
   }
 
-  const todaySettledRow = document.createElement('div');
-  todaySettledRow.className = 'home-hero-today-row';
-  todaySettledRow.innerHTML = `
-    <span class="home-hero-today-label">今日已结算</span>
-    <strong class="home-hero-today-value" data-testid="stat-today">${escapeHtml(formatMinutesToChineseDuration(stats.today?.totalMinutes ?? 0))}</strong>
-  `;
-  heroCard.appendChild(todaySettledRow);
-
-  // 3. Equal-Weight Formal Metrics Cards (本周 / 本月) + isolated active preview subtitle
   const initialActivePreviewMins =
     activeCount === 1
       ? (getActivePreviewCalc(activeRecords[0], nowMs)?.totalMinutes ?? 0)
       : 0;
   const activeSubText =
     activeCount === 1
-      ? `含今日进行中约 +${formatMinutesToChineseDuration(initialActivePreviewMins)}`
+      ? `进行中班次预计 ${formatMinutesToChineseDuration(initialActivePreviewMins)}`
       : '';
 
   const statsGrid = document.createElement('section');
-  statsGrid.className = 'home-metrics-grid';
-  statsGrid.setAttribute('aria-label', '工时统计');
+  statsGrid.className = 'home-group';
+  statsGrid.setAttribute('aria-labelledby', 'home-stats-title');
   statsGrid.innerHTML = `
-    <div class="home-metric-card">
-      <span class="home-metric-label">本周</span>
-      <strong class="home-metric-value" data-testid="stat-week">${escapeHtml(formatMinutesToChineseDuration(stats.week?.totalMinutes ?? 0))}</strong>
-      ${activeCount === 1 ? `<div class="home-metric-sub" data-role="week-active-sub">${escapeHtml(activeSubText)}</div>` : ''}
-    </div>
-    <div class="home-metric-card">
-      <span class="home-metric-label">本月</span>
-      <strong class="home-metric-value" data-testid="stat-month">${escapeHtml(formatMinutesToChineseDuration(stats.month?.totalMinutes ?? 0))}</strong>
-      ${activeCount === 1 ? `<div class="home-metric-sub" data-role="month-active-sub">${escapeHtml(activeSubText)}</div>` : ''}
+    <h2 class="home-section-title" id="home-stats-title">已结算工时</h2>
+    <div class="home-metrics-card">
+      <dl class="home-metrics-grid">
+        <div><dt>今日</dt><dd data-testid="stat-today">${escapeHtml(formatMinutesToChineseDuration(stats.today?.totalMinutes ?? 0))}</dd></div>
+        <div><dt>本周</dt><dd data-testid="stat-week">${escapeHtml(formatMinutesToChineseDuration(stats.week?.totalMinutes ?? 0))}</dd></div>
+        <div><dt>本月</dt><dd data-testid="stat-month">${escapeHtml(formatMinutesToChineseDuration(stats.month?.totalMinutes ?? 0))}</dd></div>
+      </dl>
+      ${activeSubText ? `<p class="home-metric-sub" data-role="active-preview-sub">${escapeHtml(activeSubText)}</p>` : ''}
     </div>
   `;
-  const weekSubEl = statsGrid.querySelector('[data-role="week-active-sub"]');
-  const monthSubEl = statsGrid.querySelector('[data-role="month-active-sub"]');
+  const activeSubEl = statsGrid.querySelector('[data-role="active-preview-sub"]');
 
   // Lightweight 1-second live tick updating ONLY text nodes (auto-stops when leaving Home tab)
   if (liveTargetEl && typeof window !== 'undefined') {
@@ -406,13 +391,12 @@ export function renderHomeTab(containerEl, store) {
         const nextPreview = getActivePreviewCalc(liveActiveRec, tickMs);
         const nextMins = nextPreview ? nextPreview.totalMinutes : 0;
         const nextText = formatActiveDurationWithSeconds(nextMins, tickMs);
-        liveTargetEl.textContent = `预计 ${nextText}`;
+        liveTargetEl.textContent = nextText;
 
-        const nextSub = `含今日进行中约 +${formatMinutesToChineseDuration(nextMins)}`;
+        const nextSub = `进行中班次预计 ${formatMinutesToChineseDuration(nextMins)}`;
         if (nextSub !== lastSubText) {
           lastSubText = nextSub;
-          if (weekSubEl) weekSubEl.textContent = nextSub;
-          if (monthSubEl) monthSubEl.textContent = nextSub;
+          activeSubEl.textContent = nextSub;
         }
       } else {
         liveTargetEl.textContent = formatLiveTimeWithSeconds(new Date(tickMs));
@@ -420,9 +404,8 @@ export function renderHomeTab(containerEl, store) {
     }, 1000);
   }
 
-  // Primary & Secondary Action Stack (placed in bottom thumb-zone dock for one-handed reach)
   const actionsWrap = document.createElement('section');
-  actionsWrap.className = 'home-action-dock home-hero-actions';
+  actionsWrap.className = 'home-action-dock';
   actionsWrap.setAttribute('aria-label', '快捷打卡操作');
 
   if (hasConflict) {
@@ -501,21 +484,22 @@ export function renderHomeTab(containerEl, store) {
     actionsWrap.appendChild(secondaryRow);
   }
 
-  // Hierarchy: Hero > Primary Punch Actions > Week/Month Formal Metrics > Grouped Tools
+  heroCard.appendChild(actionsWrap);
   containerEl.appendChild(heroCard);
-  containerEl.appendChild(actionsWrap);
   containerEl.appendChild(statsGrid);
 
-  // 4. iOS Settings Grouped Utility List (调休 / 批量导图)
   const chevronSvg = `
     <svg class="home-tool-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <polyline points="9 18 15 12 9 6"></polyline>
     </svg>
   `;
 
-  const quickActions = document.createElement('section');
+  const toolsGroup = document.createElement('section');
+  toolsGroup.className = 'home-group';
+  toolsGroup.setAttribute('aria-labelledby', 'home-tools-title');
+  toolsGroup.innerHTML = '<h2 class="home-section-title" id="home-tools-title">快捷工具</h2>';
+  const quickActions = document.createElement('div');
   quickActions.className = 'home-tools-bar';
-  quickActions.setAttribute('aria-label', '快捷工具');
 
   const compOffBtn = document.createElement('button');
   compOffBtn.type = 'button';
@@ -550,5 +534,6 @@ export function renderHomeTab(containerEl, store) {
 
   quickActions.appendChild(compOffBtn);
   quickActions.appendChild(batchBtn);
-  containerEl.appendChild(quickActions);
+  toolsGroup.appendChild(quickActions);
+  containerEl.appendChild(toolsGroup);
 }

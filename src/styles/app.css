@@ -524,143 +524,199 @@ body,
 }
 
 /* ==========================================================================
-   2. Home Tab — iOS Native Hierarchy (Hero > CTA > Week/Month > Grouped Tools)
+   2. Home Tab — Punch, Settled Hours & Shortcuts
    ========================================================================== */
 
-.home-hero {
-  position: relative;
-  background: var(--bg-card);
-  border: 1px solid var(--border-card);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--card-shadow);
-  padding: var(--space-5);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
+.app-shell[data-active-tab="home"] {
+  --home-canvas: #f3f5fa;
+  --home-border: #e1e6ee;
+  background: var(--home-canvas);
 }
 
-.home-hero-body {
+[data-active-tab="home"] .app-header {
+  padding: calc(22px + var(--safe-top)) calc(22px + var(--safe-right))
+    14px calc(22px + var(--safe-left));
+  background: rgba(243, 245, 250, 0.94);
+  border-bottom: 0;
+}
+
+[data-active-tab="home"] .app-header-left {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 4px;
+}
+
+[data-active-tab="home"] .app-header .app-title {
+  font-size: clamp(26px, 7.7vw, 34px);
+  line-height: 1.15;
+  letter-spacing: -0.045em;
+}
+
+[data-active-tab="home"] .app-header .app-subtitle {
+  margin: 0;
+  color: #525e71;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+[data-active-tab="home"] .app-header-actions {
+  gap: 4px;
+}
+
+[data-active-tab="home"] .app-header-actions .btn {
+  padding-inline: 10px;
+  border-radius: var(--radius-pill);
+}
+
+[data-active-tab="home"] .header-profile-btn {
+  max-width: 88px;
+  display: block;
+}
+
+[data-active-tab="home"] .header-refresh-btn {
+  padding-inline: 6px;
+  background: transparent;
+  border-color: transparent;
+}
+
+[data-active-tab="home"] .pwa-banner {
+  top: calc(88px + var(--safe-top));
+}
+
+[data-active-tab="home"] .app-main {
+  gap: 23px;
+  padding: 12px calc(22px + var(--safe-right))
+    calc(96px + var(--safe-bottom)) calc(22px + var(--safe-left));
+}
+
+[data-active-tab="home"] .tab-bar {
+  --home-tab-inset: max(14px, var(--safe-left), var(--safe-right));
+  bottom: calc(10px + var(--safe-bottom));
+  width: min(calc(100% - 2 * var(--home-tab-inset)), calc(var(--app-max-width) - 28px));
+  padding: 6px;
+  border: 1px solid var(--home-border);
+  border-radius: var(--radius-pill);
+  box-shadow: 0 8px 25px rgba(17, 36, 67, 0.10);
+}
+
+[data-active-tab="home"] .tab-btn,
+[data-active-tab="home"] .tab-scrub-pill {
+  border-radius: var(--radius-pill);
+}
+
+[data-active-tab="home"] .tab-btn.active {
+  border-color: transparent;
+}
+
+/* The time and primary punch controls share one surface. */
+.home-hero {
+  --hero-muted: #d1e2ff;
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: 24px;
+  padding: 20px;
+  color: white;
+  background: radial-gradient(ellipse at 94% -12%, #3666aa 0%, transparent 55%),
+    linear-gradient(146deg, #182e54 0%, #10213f 76%);
+  border-radius: 29px;
+  box-shadow: 0 12px 25px -12px rgba(19, 46, 87, 0.65);
+}
+
+.home-hero::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: 208px;
+  aspect-ratio: 1;
+  right: -67px;
+  top: -51px;
+  border: 1px solid rgba(208, 227, 255, 0.19);
+  border-radius: 50%;
+  box-shadow: 0 0 0 17px rgba(208, 227, 255, 0.06),
+    0 0 0 34px rgba(208, 227, 255, 0.045);
+  pointer-events: none;
 }
 
 .home-hero-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
   flex-wrap: wrap;
+  gap: 8px;
 }
 
-.home-hero-date {
-  font-size: 15px;
+.home-hero-caption {
+  color: var(--hero-muted);
+  font-size: 14px;
   font-weight: 600;
-  color: var(--ink-secondary);
 }
 
 .home-status-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  border-radius: var(--radius-xs);
+  padding: 5px 10px;
+  border-radius: var(--radius-pill);
+  background: rgba(230, 240, 255, 0.13);
+  border: 1px solid rgba(230, 240, 255, 0.22);
+  color: #f3f8ff;
   font-size: 12px;
-  font-weight: 600;
   line-height: 1.3;
+  font-weight: 600;
   white-space: nowrap;
-  border: 1px solid var(--border-card);
 }
 
-.home-status-idle {
-  background: var(--bg-canvas);
-  color: var(--ink-muted);
-}
-
-.home-status-active {
-  background: var(--primary-soft);
-  border-color: var(--primary-border);
-  color: var(--primary-text);
-}
-
+.home-status-active,
 .home-status-done {
-  background: var(--green-soft);
-  border-color: var(--green-border);
-  color: var(--green);
+  color: #ceffe2;
 }
 
 .home-status-rest {
-  background: var(--indigo-soft);
-  border-color: var(--indigo-border);
-  color: var(--indigo);
+  color: #e8dcff;
 }
 
 .home-status-warn {
-  background: var(--red-soft);
-  border-color: var(--red-border);
-  color: var(--red);
+  color: #ffdddd;
 }
 
 .home-live-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
   border-radius: 50%;
-  background: var(--brand-accent);
-  flex: 0 0 7px;
+  background: currentColor;
+}
+
+.home-hero-clock,
+.home-hero-figure {
+  margin-top: 13px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.045em;
+  line-height: 1.13;
 }
 
 .home-hero-clock {
-  font-size: clamp(32px, 9.6vw, 40px);
-  font-weight: 700;
-  letter-spacing: -0.025em;
-  line-height: 1.1;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-  margin-top: var(--space-1);
+  font-size: clamp(40px, 13.5vw, 61px);
+  font-weight: 600;
 }
 
 .home-hero-figure {
-  font-size: clamp(26px, 7.6vw, 36px);
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  line-height: 1.18;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-  margin-top: var(--space-1);
+  font-size: clamp(27px, 8vw, 38px);
+  font-weight: 650;
   overflow-wrap: anywhere;
 }
 
 .home-hero-meta {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
   gap: 4px 8px;
-  font-size: 14px;
-  color: var(--ink-muted);
-  line-height: 1.4;
-}
-
-.home-hero-today-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding-top: var(--space-3);
-  border-top: 1px solid var(--border);
-}
-
-.home-hero-today-label {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--ink-muted);
-}
-
-.home-hero-today-value {
-  font-size: 17px;
-  font-weight: 600;
-  color: var(--ink);
-  font-variant-numeric: tabular-nums;
-  text-align: right;
+  margin-top: 8px;
+  color: var(--hero-muted);
+  font-size: 13px;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 
@@ -715,54 +771,66 @@ body,
   overflow-wrap: anywhere;
 }
 
-/* Home Equal-Weight Week & Month Formal Metrics Cards */
+.home-group {
+  display: grid;
+  gap: 10px;
+}
+
+.home-section-title {
+  margin: 0;
+  padding-inline: 2px;
+  color: #1a2333;
+  font-size: 19px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.025em;
+}
+
+.home-metrics-card {
+  background: white;
+  border: 1px solid var(--home-border);
+  border-radius: 22px;
+}
+
 .home-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-3);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  padding: 16px 4px;
 }
 
-@media (max-width: 359px) {
-  .home-metrics-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.home-metric-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-card);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--card-shadow);
-  padding: var(--space-4);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.home-metrics-grid > div {
   min-width: 0;
+  padding-inline: 12px;
 }
 
-.home-metric-label {
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--ink-muted);
-  line-height: 1.3;
+.home-metrics-grid > div + div {
+  border-inline-start: 1px solid var(--home-border);
 }
 
-.home-metric-value {
-  font-size: clamp(20px, 5.6vw, 26px);
+.home-metrics-grid dt {
+  color: #525e71;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.home-metrics-grid dd {
+  margin: 4px 0 0;
+  color: #172235;
+  font-size: clamp(16px, 4.8vw, 22px);
   font-weight: 700;
-  color: var(--ink);
-  letter-spacing: -0.02em;
-  line-height: 1.2;
+  line-height: 1.25;
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
 
 .home-metric-sub {
-  font-size: 12.5px;
-  font-weight: 500;
+  margin: 0 16px;
+  padding-block: 9px 11px;
+  border-top: 1px solid var(--home-border);
   color: var(--primary-text);
-  line-height: 1.35;
-  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  font-weight: 600;
   overflow-wrap: anywhere;
 }
 
@@ -785,123 +853,97 @@ body,
   font-size: 15px;
 }
 
-/* iOS Settings Grouped Utility List (调休 / 批量导图) */
 .home-tools-bar {
-  display: flex;
-  flex-direction: column;
-  background: var(--bg-card);
-  border: 1px solid var(--border-card);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--card-shadow);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 
 .home-tool-btn {
   appearance: none;
-  border: none;
-  background: transparent;
-  width: 100%;
-  min-height: 52px;
-  padding: var(--space-3) var(--space-4);
-  color: var(--ink);
-  font-size: 16px;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: var(--space-3);
-  text-align: left;
   position: relative;
-  transition: background-color var(--dur-quick) var(--ease-out);
-}
-
-.home-tool-btn:first-child {
-  border-top-left-radius: calc(var(--radius-lg) - 1px);
-  border-top-right-radius: calc(var(--radius-lg) - 1px);
-}
-
-.home-tool-btn:last-child {
-  border-bottom-left-radius: calc(var(--radius-lg) - 1px);
-  border-bottom-right-radius: calc(var(--radius-lg) - 1px);
-}
-
-.home-tool-btn + .home-tool-btn::before {
-  content: "";
-  position: absolute;
-  left: 48px;
-  right: 0;
-  top: 0;
-  height: 1px;
-  background: var(--border);
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  min-width: 0;
+  min-height: 96px;
+  padding: 13px 15px;
+  background: white;
+  border: 1px solid var(--home-border);
+  border-radius: 22px;
+  color: #1a2333;
+  font-size: 15px;
+  font-weight: 650;
+  text-align: start;
 }
 
 .home-tool-icon {
-  width: 20px;
-  height: 20px;
-  color: var(--primary);
-  flex: 0 0 20px;
+  width: 34px;
+  height: 34px;
+  padding: 7px;
+  border-radius: 11px;
+  background: #ebf2ff;
+  color: #1556b5;
 }
 
-.home-tool-label {
-  flex: 1 1 auto;
-  min-width: 0;
+.home-tool-btn[data-testid="btn-batch-import"] .home-tool-icon {
+  background: #eaf7f1;
+  color: #146d56;
 }
 
 .home-tool-chevron {
-  width: 18px;
-  height: 18px;
-  color: var(--ink-muted);
-  flex: 0 0 18px;
+  position: absolute;
+  top: 22px;
+  right: 14px;
+  width: 15px;
+  height: 15px;
+  color: #69768a;
 }
 
 .home-tool-btn:active {
   background: var(--bg-hover);
 }
 
-/* Primary Punch Actions directly on Canvas (no nested card) */
 .home-action-dock {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
+  display: grid;
+  gap: 8px;
 }
 
-.btn.home-cta-primary {
-  min-height: 56px;
-  font-size: 17px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  border-radius: 15px;
-  transition: transform var(--dur-press) var(--ease-out),
-    background-color var(--dur-quick) var(--ease-out),
-    opacity var(--dur-quick) var(--ease-out);
-}
-
-.btn.home-cta-primary:active:not(:disabled) {
-  transform: scale(0.98);
+.home-action-dock:has(.home-cta-secondary-row > :only-child) {
+  grid-template-columns: 1.15fr 1fr;
 }
 
 .home-cta-secondary-row {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-2);
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 8px;
 }
 
-.home-cta-secondary-row:has(> :only-child) {
-  grid-template-columns: minmax(0, 1fr);
+.home-hero .btn.home-cta-primary,
+.home-hero .btn.home-cta-secondary,
+.home-hero .btn.home-cta-subtle {
+  min-height: 50px;
+  min-width: 0;
+  padding: 9px 8px;
+  border-radius: 16px;
+  white-space: normal;
 }
 
-.btn.home-cta-secondary {
-  min-height: 48px;
-  font-size: 15px;
+.home-hero .btn-primary.home-cta-primary {
+  background: #f8fbff;
+  border-color: #f8fbff;
+  color: #142e5b;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.home-hero .btn.home-cta-secondary,
+.home-hero .btn.home-cta-subtle {
+  background: rgba(227, 238, 255, 0.10);
+  border-color: rgba(227, 238, 255, 0.23);
+  color: #f1f7ff;
   font-weight: 600;
-  border-radius: var(--radius-sm);
-  white-space: nowrap;
-}
-
-.btn.home-cta-subtle {
-  min-height: 44px;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--ink-muted);
 }
 
 /* ==========================================================================
