@@ -1,4 +1,7 @@
-import { formatLocalDate, formatLocalTime, MS_PER_DAY } from '../core/date.js';
+import { icons } from './icons.js';
+import { openMonthlyTimesheetSheet } from './timesheet-sheet.js';
+import { openDayDetailDrawer } from './calendar-tab.js';
+import { formatLocalDate, formatLocalTime, getWeekRange, MS_PER_DAY } from '../core/date.js';
 import { formatMinutesToChineseDuration } from '../core/calc.js';
 import { isIosDevice } from '../core/media-share.js';
 import {
@@ -7,8 +10,10 @@ import {
   getRecordSegments,
   getActiveSegment,
   getActivePreviewCalc,
+  summarizeWorkRecords,
 } from '../core/status.js';
 import {
+  formatDuration,
   escapeHtml,
   showToast,
   openSheet,
@@ -34,25 +39,6 @@ function clearHomeLiveTimer() {
   }
 }
 
-function pad2(n) {
-  return String(n).padStart(2, '0');
-}
-
-function formatLiveTimeWithSeconds(dateObj) {
-  return `${pad2(dateObj.getHours())}:${pad2(dateObj.getMinutes())}:${pad2(dateObj.getSeconds())}`;
-}
-
-function formatActiveDurationWithSeconds(totalMinutes, nowMs) {
-  const safeMins = Number.isFinite(totalMinutes) && totalMinutes > 0 ? Math.floor(totalMinutes) : 0;
-  const secs = new Date(nowMs).getSeconds();
-  const h = Math.floor(safeMins / 60);
-  const m = safeMins % 60;
-  if (h > 0) {
-    return `${h}小时${m}分${pad2(secs)}秒`;
-  }
-  return `${m}分${pad2(secs)}秒`;
-}
-
 function isStandalonePwaMode() {
   if (typeof window === 'undefined') return false;
   if (window.navigator?.standalone === true) return true;
@@ -68,13 +54,6 @@ function getLiveNowMs(store, state) {
     return store.getNowMs();
   }
   return state?.nowMs || Date.now();
-}
-
-function formatShortChineseDate(dateStr) {
-  if (typeof dateStr !== 'string' || dateStr.length < 10) return dateStr || '';
-  const m = Number(dateStr.slice(5, 7));
-  const d = Number(dateStr.slice(8, 10));
-  return `${m}月${d}日`;
 }
 
 /**
@@ -183,7 +162,6 @@ export function renderHomeTab(containerEl, store) {
   const nowMs = getLiveNowMs(store, state);
   const nowDateObj = new Date(nowMs);
   const todayDate = formatLocalDate(nowDateObj);
-  const nowTimeWithSecStr = formatLiveTimeWithSeconds(nowDateObj);
   const stats = state.stats || {
     today: { totalMinutes: 0 },
     week: { totalMinutes: 0 },
@@ -199,9 +177,6 @@ export function renderHomeTab(containerEl, store) {
   const hasConflict = Boolean(activeScan.hasConflict);
   const todayRecord = state.recordsByDate?.[todayDate] || null;
   const todayStatus = todayRecord ? deriveRecordStatus(todayRecord, nowMs) : null;
-  const canAddTodaySegment =
-    activeCount === 0 && !hasConflict && todayStatus === RECORD_STATUS.COMPLETE;
-
   containerEl.innerHTML = '';
 
   // 0a. Non-standalone iOS prompt to add to Home Screen
@@ -267,273 +242,137 @@ export function renderHomeTab(containerEl, store) {
     containerEl.appendChild(conflictBanner);
   }
 
-  // 2. Primary Attendance Desk (Hero Card: clear status + focal clock/shift + primary CTA)
-  const heroCard = document.createElement('section');
-  heroCard.className = 'home-hero';
-  heroCard.setAttribute('aria-label', '当前打卡状态');
+  const record = activeCount === 1 ? activeRecords[0] : todayRecord;
+  const working = activeCount === 1;
+  const complete = todayStatus === RECORD_STATUS.COMPLETE && !working;
+  const last = record && getRecordSegments(record).at(-1);
+  const time = working ? getActiveSegment(record)?.clockIn : last?.clockOut || last?.clockIn;
+  const location = record?.locationName || state.settings?.lastLocationName;
+  let status = '今日未打卡';
+  if (hasConflict) status = '修复班次冲突';
+  else if (working) status = record.workDate === todayDate ? '上班已打卡 · 工作中' : '跨夜班次 · 工作中';
+  else if (complete) status = '下班已打卡 · 已结束';
+  else if (todayStatus === RECORD_STATUS.NO_WORK) status = '今日调休';
+  else if (todayStatus === RECORD_STATUS.MISSING) status = '今日缺卡';
 
-  let liveTargetEl = null;
-  let liveActiveRec = null;
-
-  if (activeCount === 1) {
-    const activeRec = activeRecords[0];
-    liveActiveRec = activeRec;
-    const preview = getActivePreviewCalc(activeRec, nowMs);
-    const previewDuration = formatActiveDurationWithSeconds(
-      preview ? preview.totalMinutes : 0,
-      nowMs,
-    );
-    const isOvernightFromYesterday = activeRec.workDate !== todayDate;
-    const segs = getRecordSegments(activeRec);
-    const activeSeg = getActiveSegment(activeRec);
-    const isMultiSeg = segs.length > 1;
-    const displayClockIn = activeSeg?.clockIn || activeRec.clockIn || '--:--';
-    const shiftStatusLabel = isOvernightFromYesterday
-      ? '跨夜进行中'
-      : isMultiSeg
-        ? `第${segs.length}段进行中`
-        : '班次进行中';
-
-    const activePanel = document.createElement('div');
-    activePanel.className = 'home-hero-body';
-    activePanel.dataset.testid = 'active-shift-card';
-    activePanel.innerHTML = `
-      <div class="home-hero-top">
-        <span class="home-hero-caption">预计工时</span>
-        <span class="home-status-pill home-status-active"><span class="home-live-dot"></span>${escapeHtml(shiftStatusLabel)}</span>
-      </div>
-      <div class="home-hero-figure" data-testid="active-preview-hours">${escapeHtml(previewDuration)}</div>
-      <div class="home-hero-meta">
-        <span>上班 ${escapeHtml(isOvernightFromYesterday ? `${formatShortChineseDate(activeRec.workDate)} ` : '')}${escapeHtml(displayClockIn)}</span>
-        ${activeRec.locationName ? `<span>· ${escapeHtml(activeRec.locationName)}</span>` : ''}
-      </div>
-    `;
-    liveTargetEl = activePanel.querySelector('[data-testid="active-preview-hours"]');
-    heroCard.appendChild(activePanel);
-  } else {
-    let statusBadgeText = '未打卡';
-    let statusBadgeClass = 'home-status-idle';
-    let metaHtml = '';
-
-    if (todayStatus === RECORD_STATUS.COMPLETE) {
-      statusBadgeText = '今日已打卡';
-      statusBadgeClass = 'home-status-done';
-      const segs = getRecordSegments(todayRecord);
-      const segSummary = segs
-        .filter((s) => s.clockIn && s.clockOut)
-        .map((s) => `${s.clockIn}–${s.clockOut}`)
-        .join(' / ');
-      metaHtml = `
-        <div class="home-hero-meta">
-          <span>${escapeHtml(segSummary || '已完成')}</span>
-          ${todayRecord?.locationName ? `<span>· ${escapeHtml(todayRecord.locationName)}</span>` : ''}
-        </div>
-      `;
-    } else if (todayStatus === RECORD_STATUS.NO_WORK) {
-      statusBadgeText = '今日调休';
-      statusBadgeClass = 'home-status-rest';
-    } else if (todayStatus === RECORD_STATUS.MISSING) {
-      statusBadgeText = '今日缺卡';
-      statusBadgeClass = 'home-status-warn';
-    } else if (state.settings?.lastLocationName) {
-      metaHtml = `<div class="home-hero-meta"><span>常用地点：${escapeHtml(state.settings.lastLocationName)}</span></div>`;
-    }
-
-    const idlePanel = document.createElement('div');
-    idlePanel.className = 'home-hero-body';
-    idlePanel.innerHTML = `
-      <div class="home-hero-top">
-        <span class="home-hero-caption">当前时间</span>
-        <span class="home-status-pill ${statusBadgeClass}">${escapeHtml(statusBadgeText)}</span>
-      </div>
-      <div class="home-hero-clock" data-testid="home-live-clock">${escapeHtml(nowTimeWithSecStr)}</div>
-      ${metaHtml}
-    `;
-    liveTargetEl = idlePanel.querySelector('[data-testid="home-live-clock"]');
-    heroCard.appendChild(idlePanel);
-  }
-
-  const initialActivePreviewMins =
-    activeCount === 1
-      ? (getActivePreviewCalc(activeRecords[0], nowMs)?.totalMinutes ?? 0)
-      : 0;
-  const activeSubText =
-    activeCount === 1
-      ? `进行中班次预计 ${formatMinutesToChineseDuration(initialActivePreviewMins)}`
-      : '';
-
-  const statsGrid = document.createElement('section');
-  statsGrid.className = 'home-group';
-  statsGrid.setAttribute('aria-labelledby', 'home-stats-title');
-  statsGrid.innerHTML = `
-    <h2 class="home-section-title" id="home-stats-title">已结算工时</h2>
-    <div class="home-metrics-card">
-      <dl class="home-metrics-grid">
-        <div><dt>今日</dt><dd data-testid="stat-today">${escapeHtml(formatMinutesToChineseDuration(stats.today?.totalMinutes ?? 0))}</dd></div>
-        <div><dt>本周</dt><dd data-testid="stat-week">${escapeHtml(formatMinutesToChineseDuration(stats.week?.totalMinutes ?? 0))}</dd></div>
-        <div><dt>本月</dt><dd data-testid="stat-month">${escapeHtml(formatMinutesToChineseDuration(stats.month?.totalMinutes ?? 0))}</dd></div>
-      </dl>
-      ${activeSubText ? `<p class="home-metric-sub" data-role="active-preview-sub">${escapeHtml(activeSubText)}</p>` : ''}
-    </div>
-  `;
-  const activeSubEl = statsGrid.querySelector('[data-role="active-preview-sub"]');
-
-  // Lightweight 1-second live tick updating ONLY text nodes (auto-stops when leaving Home tab)
-  if (liveTargetEl && typeof window !== 'undefined') {
-    let lastSubText = activeSubText;
+  containerEl.closest('.app-shell').dataset.mode = working ? '1' : complete ? '2' : '0';
+  const face = document.createElement('section');
+  face.className = 'punch-face';
+  const value = time || formatLocalTime(nowDateObj);
+  face.innerHTML = `
+    <div class="punch-date">${nowDateObj.getMonth() + 1} 月 ${nowDateObj.getDate()} 日　${formatChineseWeekday(todayDate, true)}</div>
+    <div class="punch-time" data-testid="home-live-clock" data-text="${escapeHtml(value)}">${escapeHtml(value)}</div>
+    <button class="punch-status" data-testid="${working ? 'active-shift-card' : 'punch-status'}">${status}</button>
+    <button class="punch-place">${icons.pin}<span>${escapeHtml(location || '添加地点')}</span></button>
+    <div class="punch-stats">
+      ${[['today', '今日'], ['week', '本周'], ['month', '本月']].map(([key, label]) => `
+        <button data-period="${key}"><small>${label}工时</small>
+          <b data-testid="stat-${key}">${formatDuration(stats[key]?.totalMinutes)}</b>
+        </button>`).join('')}
+    </div>`;
+  containerEl.append(face);
+  const clock = face.querySelector('.punch-time');
+  if (!time) {
     homeLiveTickTimerId = window.setInterval(() => {
-      if (!document.body.contains(liveTargetEl)) {
-        clearHomeLiveTimer();
-        return;
-      }
-      const tickMs = getLiveNowMs(store, store.getState());
-      if (liveActiveRec) {
-        const nextPreview = getActivePreviewCalc(liveActiveRec, tickMs);
-        const nextMins = nextPreview ? nextPreview.totalMinutes : 0;
-        const nextText = formatActiveDurationWithSeconds(nextMins, tickMs);
-        liveTargetEl.textContent = nextText;
-
-        const nextSub = `进行中班次预计 ${formatMinutesToChineseDuration(nextMins)}`;
-        if (nextSub !== lastSubText) {
-          lastSubText = nextSub;
-          activeSubEl.textContent = nextSub;
-        }
-      } else {
-        liveTargetEl.textContent = formatLiveTimeWithSeconds(new Date(tickMs));
-      }
+      if (!clock.isConnected) return clearHomeLiveTimer();
+      const current = formatLocalTime(new Date(getLiveNowMs(store, store.getState())));
+      if (clock.dataset.text !== current) clock.textContent = clock.dataset.text = current;
     }, 1000);
   }
-
-  const actionsWrap = document.createElement('section');
-  actionsWrap.className = 'home-action-dock';
-  actionsWrap.setAttribute('aria-label', '快捷打卡操作');
-
-  if (hasConflict) {
-    const repairBtn = document.createElement('button');
-    repairBtn.type = 'button';
-    repairBtn.className = 'btn btn-danger btn-block home-cta-primary';
-    repairBtn.textContent = '修复班次冲突';
-    repairBtn.addEventListener('click', () => openConflictRepairSheet(store));
-    actionsWrap.appendChild(repairBtn);
-  } else if (activeCount === 1) {
-    const activeRec = activeRecords[0];
-
-    const clockOutBtn = document.createElement('button');
-    clockOutBtn.type = 'button';
-    clockOutBtn.className = 'btn btn-primary btn-block home-cta-primary';
-    clockOutBtn.dataset.testid = 'btn-clock-out';
-    clockOutBtn.textContent = '下班打卡';
-    clockOutBtn.addEventListener('click', () => {
-      openClockOutFlow(store, { targetRecord: activeRec });
-    });
-
-    const missingAndNewBtn = document.createElement('button');
-    missingAndNewBtn.type = 'button';
-    missingAndNewBtn.className = 'btn btn-ghost btn-block home-cta-subtle';
-    missingAndNewBtn.dataset.testid = 'btn-missing-and-new';
-    missingAndNewBtn.textContent = '标缺卡并开启新班';
-    missingAndNewBtn.addEventListener('click', async () => {
-      const ok = await openConfirmDialog({
-        title: '标缺卡并开启新班',
-        message: `将 ${activeRec.workDate}（上班 ${activeRec.clockIn}）标为缺卡，并立即开启新班？`,
-        confirmText: '确认并开启',
-      });
-      if (!ok) return;
-      try {
-        await store.markManualMissing(activeRec.workDate);
-        openClockInFlow(store);
-      } catch (err) {
-        showToast(err?.message || '操作失败', 'error');
-      }
-    });
-
-    actionsWrap.appendChild(clockOutBtn);
-    actionsWrap.appendChild(missingAndNewBtn);
-  } else {
-    const clockInBtn = document.createElement('button');
-    clockInBtn.type = 'button';
-    clockInBtn.className = 'btn btn-primary btn-block home-cta-primary';
-    clockInBtn.dataset.testid = 'btn-clock-in';
-    clockInBtn.textContent = '上班打卡';
-    clockInBtn.addEventListener('click', () => openClockInFlow(store));
-
-    const secondaryRow = document.createElement('div');
-    secondaryRow.className = 'home-cta-secondary-row';
-
-    const clockOutBtn = document.createElement('button');
-    clockOutBtn.type = 'button';
-    clockOutBtn.className = 'btn btn-secondary home-cta-secondary';
-    clockOutBtn.dataset.testid = 'btn-clock-out';
-    clockOutBtn.textContent = '下班打卡';
-    clockOutBtn.addEventListener('click', () => openClockOutFlow(store));
-    secondaryRow.appendChild(clockOutBtn);
-
-    if (canAddTodaySegment) {
-      const addSegBtn = document.createElement('button');
-      addSegBtn.type = 'button';
-      addSegBtn.className = 'btn btn-secondary home-cta-secondary';
-      addSegBtn.dataset.testid = 'btn-add-segment';
-      addSegBtn.textContent = '+ 再加一段';
-      addSegBtn.addEventListener('click', () => {
-        openAddSegmentFlow(store, { targetRecord: todayRecord });
-      });
-      secondaryRow.appendChild(addSegBtn);
+  face.querySelector('.punch-status').onclick = () => {
+    if (hasConflict) return openConflictRepairSheet(store);
+    const body = document.createElement('div');
+    body.className = 'punch-options';
+    const action = (text, fn, id) => {
+      const button = document.createElement('button');
+      button.className = 'btn btn-secondary';
+      button.textContent = text;
+      button.dataset.testid = id;
+      button.onclick = () => { sheet.close(); fn(); };
+      body.append(button);
+    };
+    if (working) {
+      const preview = getActivePreviewCalc(record, getLiveNowMs(store, store.getState()));
+      body.textContent = `${record.workDate}　预计 ${formatMinutesToChineseDuration(preview?.totalMinutes || 0)}`;
+      action('下班打卡', () => openClockOutFlow(store), 'btn-clock-out');
+      action('标缺卡并开启新班', async () => {
+        if (!await openConfirmDialog({
+          title: '标缺卡并开启新班',
+          message: `将 ${record.workDate}（上班 ${record.clockIn}）标为缺卡，并立即开启新班？`,
+          confirmText: '确认并开启',
+        })) return;
+        try {
+          await store.markManualMissing(record.workDate);
+          openClockInFlow(store);
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      }, 'btn-missing-and-new');
+    } else {
+      if (complete) action('再加一段', () => openAddSegmentFlow(store), 'btn-add-segment');
+      action('上班打卡', () => openClockInFlow(store), 'btn-clock-in');
+      action('下班打卡', () => openClockOutFlow(store), 'btn-clock-out');
     }
+    const sheet = openSheet({ title: status, bodyEl: body });
+  };
+  face.querySelector('.punch-place').onclick = () => {
+    if (record) return openDayDetailDrawer(store, record.workDate);
+    const body = document.createElement('div');
+    body.className = 'punch-options';
+    body.innerHTML = `<input class="input" aria-label="地点" placeholder="填写地点" value="${escapeHtml(location || '')}">
+      <button class="btn btn-primary">保存地点</button>`;
+    const input = body.querySelector('input');
+    const sheet = openSheet({ title: '打卡地点', bodyEl: body });
+    for (const loc of state.locations || []) {
+      const option = document.createElement('button');
+      option.className = 'btn btn-ghost';
+      option.textContent = loc.name;
+      option.onclick = () => { input.value = loc.name; };
+      input.after(option);
+    }
+    body.querySelector('.btn-primary').onclick = async () => {
+      try {
+        await store.updateSettings({ lastLocationName: input.value.trim() });
+        sheet.close();
+      } catch (err) { showToast(err.message, 'error'); }
+    };
+  };
+  face.querySelector('[data-period="today"]').onclick = () => openDayDetailDrawer(store, todayDate);
+  face.querySelector('[data-period="month"]').onclick = () =>
+    openMonthlyTimesheetSheet({ store, initialMonth: todayDate.slice(0, 7) });
+  face.querySelector('[data-period="week"]').onclick = () => {
+    const { start, end } = getWeekRange(todayDate);
+    const body = document.createElement('div');
+    body.className = 'punch-options';
+    const sheet = openSheet({ title: `本周工时 · ${formatDuration(stats.week?.totalMinutes)}`, bodyEl: body });
+    for (const day of allRecords.filter((r) => r.workDate >= start && r.workDate <= end)) {
+      const button = document.createElement('button');
+      button.className = 'btn btn-secondary';
+      button.textContent = `${day.workDate}　${formatDuration(summarizeWorkRecords([day], nowMs).totalMinutes)}`;
+      button.onclick = () => { sheet.close(); openDayDetailDrawer(store, day.workDate); };
+      body.append(button);
+    }
+    if (!body.children.length) body.textContent = '暂无记录';
+  };
 
-    actionsWrap.appendChild(clockInBtn);
-    actionsWrap.appendChild(secondaryRow);
+  const tools = document.createElement('section');
+  tools.className = 'punch-tools';
+  tools.innerHTML = `
+    <button class="glass-pill" data-testid="btn-comp-off">${icons.moon}调休</button>
+    <button class="glass-pill" data-testid="btn-batch-import">${icons.photo}批量导图</button>`;
+  tools.firstElementChild.onclick = () => openCompOffFlow(store);
+  tools.lastElementChild.onclick = () => openBatchImportFlow(store);
+  containerEl.append(tools);
+}
+
+export function punchToday(store) {
+  const state = store.getState();
+  if (state.activeScan?.hasConflict) return openConflictRepairSheet(store);
+  if (state.activeScan?.activeCount === 1) return openClockOutFlow(store);
+  const now = getLiveNowMs(store, state);
+  const record = state.recordsByDate?.[formatLocalDate(new Date(now))];
+  if (record && deriveRecordStatus(record, now) === RECORD_STATUS.COMPLETE) {
+    return openAddSegmentFlow(store, { targetRecord: record });
   }
-
-  heroCard.appendChild(actionsWrap);
-  containerEl.appendChild(heroCard);
-  containerEl.appendChild(statsGrid);
-
-  const chevronSvg = `
-    <svg class="home-tool-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <polyline points="9 18 15 12 9 6"></polyline>
-    </svg>
-  `;
-
-  const toolsGroup = document.createElement('section');
-  toolsGroup.className = 'home-group';
-  toolsGroup.setAttribute('aria-labelledby', 'home-tools-title');
-  toolsGroup.innerHTML = '<h2 class="home-section-title" id="home-tools-title">快捷工具</h2>';
-  const quickActions = document.createElement('div');
-  quickActions.className = 'home-tools-bar';
-
-  const compOffBtn = document.createElement('button');
-  compOffBtn.type = 'button';
-  compOffBtn.className = 'home-tool-btn';
-  compOffBtn.dataset.testid = 'btn-comp-off';
-  compOffBtn.innerHTML = `
-    <svg class="home-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <rect x="3" y="4" width="18" height="18" rx="2"></rect>
-      <line x1="16" y1="2" x2="16" y2="6"></line>
-      <line x1="8" y1="2" x2="8" y2="6"></line>
-      <line x1="3" y1="10" x2="21" y2="10"></line>
-    </svg>
-    <span class="home-tool-label">调休</span>
-    ${chevronSvg}
-  `;
-  compOffBtn.addEventListener('click', () => openCompOffFlow(store));
-
-  const batchBtn = document.createElement('button');
-  batchBtn.type = 'button';
-  batchBtn.className = 'home-tool-btn';
-  batchBtn.dataset.testid = 'btn-batch-import';
-  batchBtn.innerHTML = `
-    <svg class="home-tool-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <rect x="3" y="5" width="18" height="14" rx="2"></rect>
-      <circle cx="8.5" cy="10.5" r="1.5"></circle>
-      <path d="M21 15l-5-5L5 19"></path>
-    </svg>
-    <span class="home-tool-label">批量导图</span>
-    ${chevronSvg}
-  `;
-  batchBtn.addEventListener('click', () => openBatchImportFlow(store));
-
-  quickActions.appendChild(compOffBtn);
-  quickActions.appendChild(batchBtn);
-  toolsGroup.appendChild(quickActions);
-  containerEl.appendChild(toolsGroup);
+  return openClockInFlow(store);
 }

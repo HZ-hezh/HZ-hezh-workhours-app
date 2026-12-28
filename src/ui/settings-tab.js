@@ -1,3 +1,4 @@
+import { icons } from './icons.js';
 import {
   formatLocalDate,
   formatLocalTime,
@@ -21,6 +22,7 @@ import {
   showToast,
   setVisible,
   openConfirmDialog,
+  openSheet,
   openChoiceDialog,
   openPasswordPromptDialog,
   renderLunchPresetBar,
@@ -235,16 +237,15 @@ export function renderSettingsTab(containerEl, store) {
   const activeProfile = getActiveProfile();
   if (activeProfile) {
     const profileSec = document.createElement('section');
-    profileSec.className = 'settings-section';
-    profileSec.innerHTML = `<h2>当前使用人</h2>`;
+    profileSec.className = 'profile-hero';
     const profileCard = document.createElement('div');
-    profileCard.className = 'settings-card';
     profileCard.innerHTML = `
+      <small>当前打卡人</small>
+      <strong data-testid="settings-active-profile-name">${escapeHtml(activeProfile.name)}</strong>
       <div class="settings-row">
-        <strong style="font-size:15px;" data-testid="settings-active-profile-name">${escapeHtml(activeProfile.name)}</strong>
-        <button type="button" class="btn btn-secondary btn-sm" data-testid="btn-settings-switch-profile">切换 / 管理</button>
-      </div>
-    `;
+        <span>${escapeHtml(settings.defaultClockIn || '08:00')} – ${escapeHtml(settings.defaultClockOut || '17:00')}</span>
+        <button type="button" class="glass-pill" data-testid="btn-settings-switch-profile">切换 / 管理</button>
+      </div>`;
     profileCard.querySelector('[data-testid="btn-settings-switch-profile"]').addEventListener('click', () => {
       window.__openProfileSwitcher?.();
     });
@@ -603,7 +604,6 @@ export function renderSettingsTab(containerEl, store) {
   saveGlobalAllBtn.addEventListener('click', () => handleSaveGlobalSettings({ forceSyncAll: true }));
 
   globalSec.appendChild(globalCard);
-  containerEl.appendChild(globalSec);
 
   // =========================================================================
   // 3. Saved Locations Manager (常用地点 — 支持手动添加与可选绑定当前定位)
@@ -823,7 +823,6 @@ export function renderSettingsTab(containerEl, store) {
 
   locCard.appendChild(locListWrap);
   locSec.appendChild(locCard);
-  containerEl.appendChild(locSec);
 
   // =========================================================================
   // 4. Data Export & Backup (CSV / JSON 备份恢复)
@@ -990,7 +989,6 @@ export function renderSettingsTab(containerEl, store) {
   });
 
   exportSec.appendChild(exportCard);
-  containerEl.appendChild(exportSec);
 
   // =========================================================================
   // 5. Storage & Monthly Photo Cleanup (存储与按月清理旧照片)
@@ -1121,7 +1119,51 @@ export function renderSettingsTab(containerEl, store) {
   });
 
   storageSec.appendChild(storageCard);
-  containerEl.appendChild(storageSec);
+
+  // Keep the original form nodes and listeners when presenting a settings group.
+  const present = (section, focus) => {
+    const title = section.querySelector('h2').textContent;
+    section.querySelector('h2').hidden = true;
+    let unsubscribe;
+    const sheet = openSheet({ title, bodyEl: section, onClose: () => unsubscribe?.() });
+    // Discard the old form once its saved data has been reloaded.
+    unsubscribe = store.subscribe(() => {
+      const latest = store.getState();
+      if (latest.settings !== state.settings || latest.locations !== state.locations ||
+          latest.photoStats !== state.photoStats) sheet.close();
+    });
+    if (focus) {
+      requestAnimationFrame(() => {
+        const field = section.querySelector(focus);
+        sheet.bodyEl.scrollTop = field.getBoundingClientRect().top - sheet.bodyEl.getBoundingClientRect().top;
+      });
+    }
+  };
+  const group = (title, items) => {
+    const block = document.createElement('section');
+    block.className = 'settings-group';
+    block.innerHTML = `<h2>${title}</h2><div></div>`;
+    for (const [icon, label, value, action] of items) {
+      const button = document.createElement('button');
+      button.innerHTML = `${icons[icon]}${label}<small>${escapeHtml(value)}</small>${icons.next}`;
+      button.onclick = action;
+      block.lastChild.append(button);
+    }
+    containerEl.append(block);
+  };
+  group('日常打卡', [
+    ['clock', '上下班与工时', `${draftRuleSnapshot.regularLimitMinutes / 60} 小时`, () => present(globalSec)],
+    ['moon', '午休与加班', draftLunchStart, () => present(globalSec, '#set-lunch-start')],
+    ['pin', '常用地点', `${locations.length} 个`, () => present(locSec)],
+  ]);
+  group('数据管理', [
+    ['cal', '月度工时表', 'CSV / PNG', () => present(exportSec)],
+    ['photo', '备份与恢复', '不含照片', () => present(exportSec, '[data-testid="btn-export-json"]')],
+    ['gear', '存储与清理', '照片与缓存', () => present(storageSec)],
+  ]);
+  group('应用', [
+    ['pin', '隐私与离线说明', '', () => present(privacySec)],
+  ]);
 
   // =========================================================================
   // 6. Privacy & Offline Statement (Honest & Accurate)
@@ -1132,7 +1174,6 @@ export function renderSettingsTab(containerEl, store) {
     <h2>隐私与离线说明</h2>
     <div class="privacy-box" data-testid="privacy-notice">安装后核心打卡、工时结算与照片识图不依赖网络；仅在联网解析实时定位或照片坐标的中文地址时查询公开地图地址服务，其余记录与照片均仅保存在本机，仅在用户主动导出（CSV/JSON）或调用系统分享时离开本机。</div>
   `;
-  containerEl.appendChild(privacySec);
 
   // =========================================================================
   // 6.5 Install App Card (PWA — hidden when already standalone / installed)
