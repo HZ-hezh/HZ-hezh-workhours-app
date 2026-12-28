@@ -1,3 +1,4 @@
+import { icons } from './icons.js';
 import {
   daysInMonth,
   formatLocalDate,
@@ -46,7 +47,7 @@ import {
   savePhotoToDevice,
   getPhotoSavePathLabel,
 } from '../core/media-share.js';
-import { openPostCaptureShareSheet } from './clock-flow.js';
+import { openPostCaptureShareSheet, openCompOffFlow } from './clock-flow.js';
 import { openMonthlyTimesheetSheet } from './timesheet-sheet.js';
 import {
   escapeHtml,
@@ -58,6 +59,7 @@ import {
   openPhotoViewer,
   renderLunchPresetBar,
   formatMinutesBrief,
+  formatDuration,
   formatBytes,
   formatCandidateSourcesLabel,
   formatChineseWeekday,
@@ -2779,6 +2781,10 @@ export function renderCalendarTab(containerEl, store) {
 
   const { year, month } = calViewState;
   const monthPrefix = getMonthPrefix(year, month);
+  if (!calViewState.selectedDate.startsWith(monthPrefix)) {
+    calViewState.selectedDate = todayDate.startsWith(monthPrefix) ? todayDate : `${monthPrefix}-01`;
+  }
+  const selected = calViewState.selectedDate;
   const monthRecords = records.filter((r) => r.workDate.startsWith(monthPrefix));
   const monthSummary = summarizeWorkRecords(monthRecords, nowMs);
 
@@ -2787,15 +2793,10 @@ export function renderCalendarTab(containerEl, store) {
   // 1. Month Header
   const headerEl = document.createElement('section');
   headerEl.className = 'cal-header';
-  const todayMonthPrefix = todayDate.slice(0, 7);
   headerEl.innerHTML = `
-    <button type="button" class="btn btn-ghost btn-sm" data-action="prev-month">‹ 上月</button>
-    <div style="display:flex;align-items:center;gap:8px;">
-      <span class="cal-month-title" data-testid="cal-month-title">${year}年${pad2(month)}月</span>
-      ${monthPrefix !== todayMonthPrefix ? '<button type="button" class="btn btn-secondary btn-sm" style="min-height:44px;min-width:44px;padding:4px 10px;font-size:13px;" data-action="go-today">今</button>' : ''}
-    </div>
-    <button type="button" class="btn btn-ghost btn-sm" data-action="next-month">下月 ›</button>
-  `;
+    <button class="round-btn prev" data-action="prev-month" aria-label="上个月">${icons.next}</button>
+    <button class="cal-month-title" aria-label="返回本月" data-testid="cal-month-title">${year}<span>年</span>${String(month).padStart(2, '0')}<span>月</span></button>
+    <button class="round-btn" data-action="next-month" aria-label="下个月">${icons.next}</button>`;
 
   const goPrevMonth = () => {
     if (calViewState.month === 1) {
@@ -2822,52 +2823,24 @@ export function renderCalendarTab(containerEl, store) {
   headerEl.querySelector('[data-action="prev-month"]').addEventListener('click', goPrevMonth);
   headerEl.querySelector('[data-action="next-month"]').addEventListener('click', goNextMonth);
 
-  const goTodayBtn = headerEl.querySelector('[data-action="go-today"]');
-  if (goTodayBtn) {
-    goTodayBtn.addEventListener('click', () => {
-      const d = new Date(nowMs);
-      calViewState.year = d.getFullYear();
-      calViewState.month = d.getMonth() + 1;
-      calViewState.selectedDate = todayDate;
-      calViewState.lastSlideDir = null;
-      renderCalendarTab(containerEl, store);
-    });
-  }
-
+  const goToday = () => {
+    calViewState.year = Number(todayDate.slice(0, 4));
+    calViewState.month = Number(todayDate.slice(5, 7));
+    calViewState.selectedDate = todayDate;
+    calViewState.lastSlideDir = null;
+    renderCalendarTab(containerEl, store);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  };
+  headerEl.querySelector('.cal-month-title').onclick = goToday;
   containerEl.appendChild(headerEl);
 
-  // 2. Monthly Summary (4 columns)
-  const summaryEl = document.createElement('section');
+  const openReport = () => openMonthlyTimesheetSheet({ store, initialMonth: monthPrefix });
+  const summaryEl = document.createElement('button');
   summaryEl.className = 'cal-summary';
-  summaryEl.innerHTML = `
-    <div class="stat-item">
-      <span class="stat-label">总工时</span>
-      <strong class="stat-value" data-testid="cal-total-hours">${escapeHtml(formatMinutesToChineseDuration(monthSummary.totalMinutes))}</strong>
-    </div>
-    <div class="stat-item">
-      <span class="stat-label">正常</span>
-      <strong class="stat-value">${escapeHtml(formatMinutesToChineseDuration(monthSummary.regularMinutes))}</strong>
-    </div>
-    <div class="stat-item">
-      <span class="stat-label">加班</span>
-      <strong class="stat-value">${escapeHtml(formatMinutesToChineseDuration(monthSummary.overtimeMinutes))}</strong>
-    </div>
-    <div class="stat-item">
-      <span class="stat-label">出勤</span>
-      <strong class="stat-value">${monthSummary.completeDays}天</strong>
-    </div>
-  `;
-  containerEl.appendChild(summaryEl);
-
-  const timesheetBar = document.createElement('div');
-  timesheetBar.className = 'ts-entry-bar';
-  timesheetBar.innerHTML = `
-    <button type="button" class="btn btn-secondary btn-sm ts-entry-btn" data-action="open-timesheet" data-testid="btn-open-timesheet">月度工时表</button>
-  `;
-  timesheetBar.querySelector('[data-action="open-timesheet"]').addEventListener('click', () => {
-    openMonthlyTimesheetSheet({ store, initialMonth: monthPrefix });
-  });
-  containerEl.appendChild(timesheetBar);
+  summaryEl.setAttribute('aria-label', '查看月度工时表');
+  summaryEl.onclick = openReport;
+  containerEl.append(summaryEl);
+  let aboveStandard = 0;
 
   // 3 & 4. Swipeable Calendar Body (Mon-Sun Header + 7-Column Grid)
   const swipeArea = document.createElement('div');
@@ -2896,6 +2869,7 @@ export function renderCalendarTab(containerEl, store) {
   const weekendWorkMode =
     state.settings?.weekendWorkMode === 'normal' ? 'normal' : 'overtime';
   const dates = buildCalendarDates(year, month);
+  gridEl.classList.toggle('six', dates.length > 35);
   for (const dateStr of dates) {
     const isCurrentMonth = dateStr.startsWith(monthPrefix);
     const isToday = dateStr === todayDate;
@@ -2935,25 +2909,24 @@ export function renderCalendarTab(containerEl, store) {
       .join(' ');
     cell.dataset.date = dateStr;
 
-    const formatCalHours = (mins) => {
-      const safe = Number.isFinite(mins) && mins > 0 ? Math.round(mins) : 0;
-      const h = Math.floor(safe / 60);
-      const m = safe % 60;
-      if (h > 0 && m > 0) return `${h}时${m}分`;
-      if (h > 0) return `${h}小时`;
-      return `${m}分`;
-    };
+    if (isCurrentMonth && display.status === RECORD_STATUS.COMPLETE) {
+      const limit = record.ruleSnapshot?.regularLimitMinutes ?? DEFAULT_RULE_SNAPSHOT.regularLimitMinutes;
+      aboveStandard += Math.max(0, display.minutes - limit);
+    }
+    cell.setAttribute('aria-pressed', String(isSelected));
+    cell.setAttribute('aria-label', [dateStr, cellBadge, display.minutes ? formatDuration(display.minutes) : '', hasMissingPhoto ? '缺照' : '', rawCellNote]
+      .filter(Boolean).join(' '));
 
     const hoursHtml =
       display.status === RECORD_STATUS.COMPLETE
-        ? `<span class="cal-hours">${escapeHtml(formatCalHours(display.minutes))}</span>`
+        ? `<span class="cal-hours">${escapeHtml(formatDuration(display.minutes))}</span>`
         : display.status === RECORD_STATUS.ACTIVE
-          ? `<span class="cal-hours" style="color:var(--primary);">进行中</span>`
+          ? `<span class="cal-hours">进行中</span>`
           : '';
 
     cell.innerHTML = `
       <span class="cal-day-num">${dayNum}</span>
-      ${cellBadge ? `<span class="cal-badge ${badgeClass}">${escapeHtml(cellBadge)}</span>` : ''}
+      ${cellBadge && (hasExplicitOverride || [RECORD_STATUS.NO_WORK, RECORD_STATUS.MISSING].includes(display.status)) ? `<span class="cal-badge ${badgeClass}">${escapeHtml(cellBadge)}</span>` : ''}
       ${hoursHtml}
       ${hasMissingPhoto ? '<span class="cal-missing-photo" data-testid="cal-missing-photo">缺照</span>' : ''}
       ${rawCellNote ? `<span class="cal-note-dot" data-testid="cal-note-dot" title="${escapeHtml(rawCellNote)}" aria-label="有备注"></span>` : ''}
@@ -2966,11 +2939,8 @@ export function renderCalendarTab(containerEl, store) {
         calViewState.year = Number(dateStr.slice(0, 4));
         calViewState.month = Number(dateStr.slice(5, 7));
         calViewState.lastSlideDir = null;
-        renderCalendarTab(containerEl, store);
-      } else {
-        gridEl.querySelectorAll('.cal-cell.selected').forEach((el) => el.classList.remove('selected'));
-        cell.classList.add('selected');
       }
+      renderCalendarTab(containerEl, store);
       openDayDetailDrawer(store, dateStr);
     });
 
@@ -3006,6 +2976,7 @@ export function renderCalendarTab(containerEl, store) {
     gridEl.style.opacity = '0.2';
     window.setTimeout(() => {
       swipeAnimating = false;
+      if (!gridEl.isConnected) return;
       if (dir === 'next') {
         goNextMonth();
       } else {
@@ -3097,4 +3068,32 @@ export function renderCalendarTab(containerEl, store) {
 
   swipeArea.appendChild(gridEl);
   containerEl.appendChild(swipeArea);
+  summaryEl.innerHTML = `
+    <span><small>总工时</small><b data-testid="cal-total-hours">${formatDuration(monthSummary.totalMinutes)}</b></span>
+    <span><small>出勤天数</small><b>${monthSummary.completeDays}</b></span>
+    <span><small>超标准时长</small><b>${formatDuration(aboveStandard)}</b></span>`;
+
+  const record = recordsByDate[selected];
+  const segments = record ? getRecordSegments(record) : [];
+  const days = document.createElement('section');
+  days.className = 'selected-day';
+  const detail = segments.filter((seg) => seg.clockIn || seg.clockOut).map((seg) => `
+    <div><span>上班　${escapeHtml(seg.clockIn || '--:--')}</span>
+      <span>下班　${escapeHtml(seg.clockOut || '--:--')}</span></div>`).join('');
+  const empty = record && deriveRecordStatus(record, nowMs) === RECORD_STATUS.NO_WORK ? '调休' : '暂无打卡记录';
+  days.innerHTML = `
+    <div class="day-heading"><strong>${month} 月 ${Number(selected.slice(8))} 日</strong>
+      <button data-testid="btn-open-timesheet">月度工时表 ›</button></div>
+    <button class="day-lines" data-testid="day-summary">${detail || empty}</button>
+    <div class="day-options">
+      <button class="glass-pill" data-action="edit-day">补录打卡</button>
+      <button class="glass-pill" data-action="comp-off">调休</button>
+      <button class="glass-pill" data-action="go-today">今天</button>
+    </div>`;
+  days.querySelector('[data-testid="btn-open-timesheet"]').onclick = openReport;
+  days.querySelector('.day-lines').onclick = days.querySelector('[data-action="edit-day"]').onclick =
+    () => openDayDetailDrawer(store, selected);
+  days.querySelector('[data-action="comp-off"]').onclick = () => openCompOffFlow(store, { workDate: selected });
+  days.querySelector('[data-action="go-today"]').onclick = goToday;
+  containerEl.append(days);
 }

@@ -1,3 +1,4 @@
+import { icons } from './icons.js';
 import {
   getLunchPresetOptions,
   applyLunchPreset,
@@ -36,9 +37,10 @@ export function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
-/**
- * Formats an ISO weekday (1..7) for a YYYY-MM-DD date string into Chinese.
- */
+export function formatDuration(minutes = 0) {
+  return [Math.floor(minutes / 60), minutes % 60].map((n) => String(n).padStart(2, '0')).join(':');
+}
+
 export function formatChineseWeekday(dateStr, full = false) {
   try {
     const wd = getIsoWeekday(dateStr);
@@ -389,7 +391,7 @@ export function openSheet({ title = '', bodyEl = null, footerEl = null, onClose 
   closeBtn.type = 'button';
   closeBtn.className = 'btn btn-ghost btn-sm sheet-close-btn';
   closeBtn.setAttribute('aria-label', '关闭');
-  closeBtn.textContent = '关闭';
+  closeBtn.innerHTML = icons.close;
 
   headerEl.appendChild(titleEl);
   headerEl.appendChild(closeBtn);
@@ -442,11 +444,18 @@ export function openSheet({ title = '', bodyEl = null, footerEl = null, onClose 
         confirmingClose = false;
       }
     }
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      if (backdropEl.inert) return;
+      backdropEl.inert = true;
+      sheetEl.animate([{ transform: 'none' }, { transform: 'translateY(42px) scale(.98)' }], 225);
+      await backdropEl.animate([{ opacity: 1 }, { opacity: 0 }], 225).finished.catch(() => {});
+    }
     close();
   };
 
   const onKeyDown = (ev) => {
-    if (ev.key === 'Escape') {
+    if (ev.key === 'Escape' && !document.querySelector('.modal-backdrop') &&
+        Array.from(document.querySelectorAll('.sheet-backdrop')).at(-1) === backdropEl) {
       requestUserClose();
     }
   };

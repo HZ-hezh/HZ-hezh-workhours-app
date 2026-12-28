@@ -1,5 +1,4 @@
 import './styles/app.css';
-import { formatLocalDate } from './core/date.js';
 import {
   purgeOrphanPhotos,
   hasInitializedProfiles,
@@ -18,36 +17,20 @@ import {
   setVisible,
   openSheet,
   openConfirmDialog,
-  formatChineseWeekday,
 } from './ui/components.js';
-import { renderHomeTab } from './ui/home-tab.js';
+import { renderHomeTab, punchToday } from './ui/home-tab.js';
 import { renderCalendarTab } from './ui/calendar-tab.js';
 import { renderSettingsTab } from './ui/settings-tab.js';
 import { pwaInstallController } from './core/pwa-install.js';
 
-const TABS = Object.freeze([
-  {
-    key: 'home',
-    label: '打卡',
-    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>`,
-  },
-  {
-    key: 'calendar',
-    label: '日历',
-    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>`,
-  },
-  {
-    key: 'settings',
-    label: '设置',
-    icon: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
-  },
-]);
+import { icons } from './ui/icons.js';
+import { animateNavigation, animateNewProfile } from './ui/motion.js';
 
-const TAB_TITLES = {
-  home: '打卡记工时',
-  calendar: '工时日历',
-  settings: '设置',
-};
+const TABS = [
+  { key: 'calendar', label: '日历', icon: icons.cal },
+  { key: 'home', label: '打卡', icon: icons.finger },
+  { key: 'settings', label: '设置', icon: icons.gear },
+];
 
 async function registerPwaUpdateWatcher(store) {
   try {
@@ -137,16 +120,16 @@ async function bootstrap() {
   // Mount static 3-Tab shell
   rootEl.innerHTML = `
     <div class="app-shell">
-      <header class="app-header">
-        <div class="app-header-left">
-          <h1 class="app-title" data-role="header-title">打卡记工时</h1>
-          <div class="app-subtitle" data-role="header-subtitle"></div>
-        </div>
-        <div class="app-header-actions">
-          <button type="button" class="btn btn-ghost btn-sm header-profile-btn" data-role="profile-switcher" data-testid="btn-profile-switcher" aria-label="切换使用人">人员</button>
-          <button type="button" class="btn btn-ghost btn-sm header-refresh-btn" data-role="header-refresh" data-testid="btn-header-refresh" aria-label="刷新最新数据">刷新</button>
-        </div>
-      </header>
+      <div class="air" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="page-content">
+        <header class="app-header">
+          <button type="button" class="round-btn prev" data-role="back" aria-label="返回打卡">${icons.next}</button>
+          <h1>设置</h1>
+          <button type="button" class="profile-btn" data-testid="btn-profile-switcher" data-role="profile-switcher" aria-label="切换使用人">
+            ${icons.person}<span></span>${icons.down}
+          </button>
+          <button type="button" class="round-btn" data-role="header-refresh" data-testid="btn-header-refresh" aria-label="刷新最新数据">${icons.refresh}</button>
+        </header>
       <div class="pwa-banner" data-testid="pwa-update-banner" hidden style="display:none;">
         <span>发现新版本，点击刷新更新</span>
         <div style="display:flex;gap:6px;flex-shrink:0;">
@@ -155,18 +138,19 @@ async function bootstrap() {
         </div>
       </div>
       <main class="app-main" data-role="tab-content"></main>
+      </div>
       <nav class="tab-bar" aria-label="主导航">
         ${TABS.map(
           (t) => `
             <button
               type="button"
               class="tab-btn${t.key === activeTab ? ' active' : ''}"
+              aria-label="${t.label}"
               data-tab="${t.key}"
               data-testid="tab-${t.key}"
               aria-current="${t.key === activeTab ? 'page' : 'false'}"
             >
-              ${t.icon}
-              <span>${escapeHtml(t.label)}</span>
+              <span class="tab-icon">${t.icon}</span>
             </button>
           `,
         ).join('')}
@@ -175,8 +159,7 @@ async function bootstrap() {
   `;
 
   const shellEl = rootEl.querySelector('.app-shell');
-  const headerTitleEl = rootEl.querySelector('[data-role="header-title"]');
-  const headerSubtitleEl = rootEl.querySelector('[data-role="header-subtitle"]');
+  const pageEl = rootEl.querySelector('.page-content');
   const headerProfileBtn = rootEl.querySelector('[data-role="profile-switcher"]');
   const headerRefreshBtn = rootEl.querySelector('[data-role="header-refresh"]');
   const pwaBannerEl = rootEl.querySelector('[data-testid="pwa-update-banner"]');
@@ -211,7 +194,8 @@ async function bootstrap() {
       bodyEl.innerHTML = `
         <div class="settings-hint">每人使用独立本地数据库，切换人员后仅显示该人的打卡记录、照片与设置，互不串数据。</div>
         <div class="settings-card" data-role="profile-list-card"></div>
-        <div class="settings-card">
+        <button class="add-person" aria-expanded="false"><b>+</b>添加人员</button>
+        <div class="settings-card new-person" hidden>
           <div class="form-row">
             <label class="form-label" for="new-profile-name">新建人员（仅需名字）</label>
             <div style="display:flex;gap:8px;min-width:0;">
@@ -295,7 +279,22 @@ async function bootstrap() {
 
       const nameInp = bodyEl.querySelector('#new-profile-name');
       const addBtn = bodyEl.querySelector('[data-testid="btn-add-profile"]');
+      const toggle = bodyEl.querySelector('.add-person');
+      const form = bodyEl.querySelector('.new-person');
+      toggle.onclick = () => {
+        form.hidden = !form.hidden;
+        toggle.setAttribute('aria-expanded', String(!form.hidden));
+        if (!form.hidden) {
+          if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            form.animate([{ opacity: 0, transform: 'scale(.93)' }, { opacity: 1, transform: 'none' }], 360);
+            sheetRef.sheetEl.animate([{ transform: 'translateY(100px)' }, { transform: 'none' }], 360);
+          }
+          nameInp.focus();
+        }
+      };
       const handleCreate = async () => {
+        if (addBtn.disabled) return;
+        const start = addBtn.getBoundingClientRect();
         const name = (nameInp.value || '').trim();
         if (!name) {
           showToast('请先输入使用人名字', 'warning');
@@ -305,6 +304,7 @@ async function bootstrap() {
         try {
           const created = await createUserProfile(name, { activate: true });
           await reloadActiveProfileData({ syncWorkerName: created.name });
+          animateNewProfile(start, headerProfileBtn, created.name);
           showToast(`已新建并切换为「${created.name}」`, 'success', 2400);
           sheetRef?.close();
         } catch (err) {
@@ -343,7 +343,7 @@ async function bootstrap() {
 
     refreshing = true;
     headerRefreshBtn.disabled = true;
-    headerRefreshBtn.textContent = '刷新中…';
+    headerRefreshBtn.setAttribute('aria-busy', 'true');
     try {
       await store.reloadFromDb();
       lastSettingsSnapshot = null;
@@ -354,7 +354,7 @@ async function bootstrap() {
     } finally {
       refreshing = false;
       headerRefreshBtn.disabled = false;
-      headerRefreshBtn.textContent = '刷新';
+      headerRefreshBtn.removeAttribute('aria-busy');
     }
   });
 
@@ -367,17 +367,21 @@ async function bootstrap() {
   });
 
   function updateShellHeaderAndBanner(state) {
-    const todayDate = state.todayDate || formatLocalDate(new Date(state.nowMs || Date.now()));
-    const activeProfile = getActiveProfile();
     shellEl.dataset.activeTab = activeTab;
-    headerTitleEl.textContent = TAB_TITLES[activeTab] || '打卡记工时';
-    headerSubtitleEl.textContent = `${todayDate} ${formatChineseWeekday(todayDate, true)}`;
-    headerProfileBtn.textContent = activeProfile ? `${activeProfile.name} ▾` : '选择人员 ▾';
-    setVisible(headerRefreshBtn, activeTab === 'home' || activeTab === 'calendar');
+    const name = getActiveProfile()?.name || '选择人员';
+    headerProfileBtn.querySelector('span').textContent = name;
+    headerProfileBtn.setAttribute('aria-label', `切换使用人，当前${name}`);
     setVisible(pwaBannerEl, Boolean(state.showPwaUpdateBanner));
 
     for (const btn of tabBtns) {
       const isCurrent = btn.dataset.tab === activeTab;
+      if (btn.dataset.tab === 'home') {
+        const inProgress = state.activeScan?.activeCount > 0;
+        const hasRecord = state.recordsByDate?.[state.todayDate];
+        const action = state.activeScan?.hasConflict ? '修复班次冲突'
+          : inProgress ? '下班打卡' : hasRecord ? '再次打卡' : '上班打卡';
+        btn.setAttribute('aria-label', isCurrent ? action : '返回打卡');
+      }
       btn.classList.toggle('active', isCurrent);
       btn.setAttribute('aria-current', isCurrent ? 'page' : 'false');
     }
@@ -420,195 +424,27 @@ async function bootstrap() {
     }
   }
 
-  const switchToTab = (nextTab) => {
-    if (!nextTab || nextTab === activeTab) return;
-    activeTab = nextTab;
-    lastSettingsSnapshot = null;
-    renderActiveTab(true);
-    window.scrollTo({ top: 0, behavior: 'instant' });
-  };
-
-  const tabBarEl = rootEl.querySelector('.tab-bar');
-  const scrubPill = document.createElement('div');
-  scrubPill.className = 'tab-scrub-pill';
-  scrubPill.setAttribute('aria-hidden', 'true');
-  tabBarEl?.prepend(scrubPill);
-
-  let scrubActive = false;
-  let scrubLongPressTimer = null;
-  let scrubStartX = 0;
-  let scrubStartY = 0;
-  let scrubMoved = false;
-  let suppressTabClickUntil = 0;
-
-  const getTabIndexAtClientX = (clientX) => {
-    if (!tabBarEl) return -1;
-    const rect = tabBarEl.getBoundingClientRect();
-    if (rect.width <= 0) return -1;
-    const rel = Math.max(0, Math.min(rect.width - 0.01, clientX - rect.left));
-    const idx = Math.floor((rel / rect.width) * tabBtns.length);
-    return Math.max(0, Math.min(tabBtns.length - 1, idx));
-  };
-
-  const positionScrubPill = (clientX, snapToIndex = -1) => {
-    if (!tabBarEl || !scrubPill) return;
-    const rect = tabBarEl.getBoundingClientRect();
-    const count = tabBtns.length || 3;
-    const slotW = (rect.width - 16) / count;
-    let leftPx;
-    if (snapToIndex >= 0) {
-      leftPx = 8 + snapToIndex * slotW;
-    } else {
-      const raw = clientX - rect.left - slotW / 2;
-      leftPx = Math.max(8, Math.min(rect.width - 8 - slotW, raw));
-    }
-    scrubPill.style.width = `${slotW}px`;
-    scrubPill.style.transform = `translate3d(${leftPx}px, 0, 0)`;
-  };
-
-  const beginScrub = (clientX) => {
-    if (scrubActive || !tabBarEl) return;
-    scrubActive = true;
-    tabBarEl.classList.add('tab-bar-scrubbing');
-    positionScrubPill(clientX);
-    try {
-      navigator.vibrate?.(10);
-    } catch {
-      // ignore
-    }
-  };
-
-  const moveScrub = (clientX) => {
-    if (!scrubActive) return;
-    positionScrubPill(clientX);
-    const idx = getTabIndexAtClientX(clientX);
-    const targetTab = tabBtns[idx]?.dataset.tab;
-    if (targetTab && targetTab !== activeTab) {
-      switchToTab(targetTab);
-      try {
-        navigator.vibrate?.(6);
-      } catch {
-        // ignore
-      }
-    }
-  };
-
-  const endScrub = (clientX) => {
-    if (scrubLongPressTimer !== null) {
-      window.clearTimeout(scrubLongPressTimer);
-      scrubLongPressTimer = null;
-    }
-    if (!scrubActive || !tabBarEl) return;
-    const idx = getTabIndexAtClientX(clientX);
-    if (idx >= 0) {
-      positionScrubPill(clientX, idx);
-      const targetTab = tabBtns[idx]?.dataset.tab;
-      if (targetTab && targetTab !== activeTab) {
-        switchToTab(targetTab);
-      }
-    }
-    scrubActive = false;
-    suppressTabClickUntil = Date.now() + 300;
-    tabBarEl.classList.remove('tab-bar-scrubbing');
-  };
-
-  if (tabBarEl) {
-    // Touch support (iOS & Android)
-    tabBarEl.addEventListener(
-      'touchstart',
-      (ev) => {
-        if (ev.touches.length !== 1) return;
-        const t = ev.touches[0];
-        scrubStartX = t.clientX;
-        scrubStartY = t.clientY;
-        scrubMoved = false;
-        if (scrubLongPressTimer !== null) window.clearTimeout(scrubLongPressTimer);
-        scrubLongPressTimer = window.setTimeout(() => {
-          scrubLongPressTimer = null;
-          beginScrub(scrubStartX);
-        }, 180);
-      },
-      { passive: true },
-    );
-
-    tabBarEl.addEventListener(
-      'touchmove',
-      (ev) => {
-        if (ev.touches.length !== 1) return;
-        const t = ev.touches[0];
-        const dx = Math.abs(t.clientX - scrubStartX);
-        const dy = Math.abs(t.clientY - scrubStartY);
-        if (!scrubActive && dx > 10 && dx > dy) {
-          if (scrubLongPressTimer !== null) {
-            window.clearTimeout(scrubLongPressTimer);
-            scrubLongPressTimer = null;
-          }
-          scrubMoved = true;
-          beginScrub(t.clientX);
-        }
-        if (scrubActive) {
-          ev.preventDefault();
-          scrubMoved = true;
-          moveScrub(t.clientX);
-        }
-      },
-      { passive: false },
-    );
-
-    tabBarEl.addEventListener('touchend', (ev) => {
-      const t = ev.changedTouches?.[0];
-      endScrub(t ? t.clientX : scrubStartX);
+  const navigate = (nextTab, button) => {
+    const previous = activeTab;
+    animateNavigation(pageEl, button, previous, nextTab, () => {
+      activeTab = nextTab;
+      lastSettingsSnapshot = null;
+      renderActiveTab(true);
+      window.scrollTo({ top: 0, behavior: 'instant' });
     });
-    tabBarEl.addEventListener('touchcancel', () => endScrub(scrubStartX));
+  };
 
-    // Mouse / Pointer support (Desktop Chrome/Edge mobile emulation & trackpad)
-    let mouseDownOnBar = false;
-    tabBarEl.addEventListener('mousedown', (ev) => {
-      if (ev.button !== 0) return;
-      mouseDownOnBar = true;
-      scrubStartX = ev.clientX;
-      scrubStartY = ev.clientY;
-      scrubMoved = false;
-      if (scrubLongPressTimer !== null) window.clearTimeout(scrubLongPressTimer);
-      scrubLongPressTimer = window.setTimeout(() => {
-        scrubLongPressTimer = null;
-        if (mouseDownOnBar) beginScrub(scrubStartX);
-      }, 180);
-    });
-
-    window.addEventListener('mousemove', (ev) => {
-      if (!mouseDownOnBar) return;
-      const dx = Math.abs(ev.clientX - scrubStartX);
-      const dy = Math.abs(ev.clientY - scrubStartY);
-      if (!scrubActive && dx > 10 && dx > dy) {
-        if (scrubLongPressTimer !== null) {
-          window.clearTimeout(scrubLongPressTimer);
-          scrubLongPressTimer = null;
-        }
-        scrubMoved = true;
-        beginScrub(ev.clientX);
-      }
-      if (scrubActive) {
-        ev.preventDefault();
-        scrubMoved = true;
-        moveScrub(ev.clientX);
-      }
-    });
-
-    window.addEventListener('mouseup', (ev) => {
-      if (!mouseDownOnBar) return;
-      mouseDownOnBar = false;
-      endScrub(ev.clientX);
-    });
-  }
-
+  const homeButton = tabBtns.find((btn) => btn.dataset.tab === 'home');
+  rootEl.querySelector('[data-role="back"]').onclick = () => navigate('home', homeButton);
   for (const btn of tabBtns) {
     btn.addEventListener('click', () => {
-      if (Date.now() < suppressTabClickUntil || scrubMoved) {
-        scrubMoved = false;
-        return;
+      if (document.querySelector('.sheet-backdrop:not([inert]), .modal-backdrop')) return;
+      const next = btn.dataset.tab;
+      const punch = next === 'home' && activeTab === 'home';
+      navigate(next, btn);
+      if (punch) {
+        punchToday(store);
       }
-      switchToTab(btn.dataset.tab);
     });
   }
 
