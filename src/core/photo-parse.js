@@ -227,10 +227,12 @@ export function extractTimeCandidatesFromText(text) {
   }
   const seen = new Set();
   const results = [];
+  // OCR can add spaces around date separators, making the month and day look like a time.
+  const textWithoutDates = text.replace(DATE_CANDIDATE_RE, ' ');
   TIME_CANDIDATE_RE.lastIndex = 0;
 
   let match;
-  while ((match = TIME_CANDIDATE_RE.exec(text)) !== null) {
+  while ((match = TIME_CANDIDATE_RE.exec(textWithoutDates)) !== null) {
     const secondsStr = match[3];
     if (secondsStr !== undefined) {
       const sec = Number(secondsStr);

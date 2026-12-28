@@ -405,6 +405,11 @@ describe('6. photo-parse.js — extractDateCandidatesFromText', () => {
 });
 
 describe('7. photo-parse.js — extractTimeCandidatesFromText', () => {
+  it('ignores spaced colon dates without dropping the actual watermark time', () => {
+    assert.deepEqual(extractTimeCandidatesFromText('2026 : 03 : 02'), []);
+    assert.deepEqual(extractTimeCandidatesFromText('2026 : 03 : 02\n08:30'), ['08:30']);
+    assert.deepEqual(extractTimeCandidatesFromText('2026:03:02 8：30:45'), ['08:30']);
+  });
   it('extracts valid HH:MM (including from HH:MM:SS) and rejects 24:00, 08:60, and out-of-range times', () => {
     const text = [
       'start 00:00',
