@@ -1,39 +1,38 @@
 const reduced = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-let finishTransition;
+let entry, transition;
 
-function bounce(button) {
-  if (reduced()) return;
-  const icon = button.querySelector('.tab-icon');
-  icon.getAnimations().forEach((item) => item.cancel());
-  icon.animate([
-    { transform: 'scale(.85)' },
-    { transform: 'translateY(-7px) scale(1.13)', offset: .4 },
-    { transform: 'translateY(1px) scale(.97)', offset: .75 },
-    { transform: 'none' },
-  ], { duration: 510, easing: 'ease-out' });
-  const wave = document.createElement('i');
-  wave.className = 'tab-wave';
-  icon.append(wave);
-  wave.animate([
-    { opacity: .95, transform: 'scale(.75)' },
-    { opacity: 0, transform: 'scale(2)' },
-  ], { duration: 480, easing: 'ease-out' }).onfinish = () => wave.remove();
-}
-
-export function animateNavigation(page, button, previous, next, render) {
-  finishTransition?.();
-  const center = button.getBoundingClientRect();
-  bounce(button);
-  if (previous === next) return;
-  if (reduced()) {
+export function animateNavigation(page, origin, previous, next, render) {
+  const back = next === 'home';
+  const bounds = page.getBoundingClientRect();
+  const buttons = [...page.parentElement.querySelectorAll('.tab-btn')];
+  const centers = buttons.map(button => {
+    const rect = button.getBoundingClientRect();
+    return rect.left + rect.width / 2;
+  });
+  if (!back) entry = origin;
+  const x = entry.x - bounds.left;
+  const y = entry.y;
+  const radius = Math.ceil(Math.hypot(Math.max(x, bounds.width - x), Math.max(y, innerHeight - y)));
+  const circle = r => `circle(${r}px at ${x}px ${y}px)`;
+  const motion = !reduced();
+  const interrupted = transition && !transition.back;
+  const progress = interrupted ? transition.reveal.effect.getComputedTiming().progress ?? 0 : 1;
+  const oldClip = interrupted ? getComputedStyle(page).clipPath : null;
+  transition?.stop();
+  const scroll = page.scrollTop;
+  const main = page.querySelector('main');
+  const stack = page.parentElement;
+  const clear = () => stack.querySelectorAll('.departing').forEach(node => node.remove());
+  if (!motion) {
+    clear();
+    main.remove();
+    page.scrollTop = 0;
     render();
-    page.animate([{ opacity: .25 }, { opacity: 1 }], 110);
+    page.animate({ opacity: [.6, 1] }, 110);
     return;
   }
 
-  // Only one opaque layer is clipped. The browser interpolates the circle,
-  // so rendering a frame never requires JS layout reads or mask repaints.
-  const bounds = page.getBoundingClientRect();
+  // Keep the last visible frame underneath a new reveal during rapid taps.
   const old = document.createElement('div');
   old.className = 'departing';
   old.dataset.activeTab = previous;
@@ -41,49 +40,52 @@ export function animateNavigation(page, button, previous, next, render) {
   old.setAttribute('aria-hidden', 'true');
   const snapshot = page.cloneNode(false);
   for (const child of page.children) {
-    const main = child.matches('main');
-    const copy = child.cloneNode(!main);
-    if (main) copy.append(...child.childNodes);
-    snapshot.append(copy);
+    if (child === main) break;
+    snapshot.append(child.cloneNode(true));
   }
-  snapshot.querySelectorAll('[id],[data-testid]').forEach((el) => {
-    el.removeAttribute('id');
-    el.removeAttribute('data-testid');
-  });
+  snapshot.querySelectorAll('[data-testid]').forEach(el => el.removeAttribute('data-testid'));
+  snapshot.append(main);
   snapshot.style.marginTop = `${bounds.top}px`;
   old.append(snapshot);
+  if (back || !interrupted) clear();
+  else old.style.clipPath = oldClip;
   page.before(old);
-  snapshot.scrollTop = page.scrollTop;
-  page.scrollTop = 0;
+  if (scroll) {
+    snapshot.scrollTop = scroll;
+    page.scrollTop = 0;
+  }
   render();
 
-  const back = next === 'home';
-  const x = back ? (previous === 'calendar' ? bounds.width : 0)
-    : center.left + center.width / 2 - bounds.left;
-  const y = back ? innerHeight : center.top + center.height / 2;
-  const radius = Math.ceil(Math.hypot(Math.max(x, bounds.width - x), Math.max(y, innerHeight - y)));
+  // Measure the final flex layout once. Move the buttons on the compositor.
+  const offsets = buttons.map((button, i) => centers[i] - bounds.left - button.offsetLeft - button.offsetWidth / 2);
+  buttons.forEach((button, i) => {
+    button.getAnimations().forEach(animation => animation.cancel());
+    button.animate({ transform: [`translateX(${offsets[i]}px)`, 'none'] },
+      { duration: 300, easing: 'cubic-bezier(.22,.76,.26,1)' });
+  });
   const layer = back ? old : page;
   layer.classList.add('revealing');
-  const timing = { duration: 510, easing: 'cubic-bezier(.32,.04,.22,1)', fill: 'both' };
-  const circle = r => `circle(${r}px at ${x}px ${y}px)`;
-  const reveal = layer.animate({ clipPath: (back ? [radius, 0] : [0, radius]).map(circle) }, timing);
+  const start = back ? radius * progress : 0;
+  const end = back ? 0 : radius;
+  const timing = { duration: back ? Math.max(130, 385 * progress) : 405,
+    easing: 'cubic-bezier(.28,.08,.26,1)', fill: 'both' };
+  const reveal = layer.animate({ clipPath: [circle(start), circle(end)] }, timing);
   const rim = document.createElement('i');
   rim.className = 'reveal-rim';
-  rim.style.left = `${bounds.left + x}px`;
+  rim.style.left = `${entry.x}px`;
   rim.style.top = `${y}px`;
   page.after(rim);
-  const scale = `scale(${radius / 100})`;
-  rim.animate({ transform: back ? [scale, 'scale(0)'] : ['scale(0)', scale],
-    opacity: [0, .85, .55, 0] }, timing);
-  const finish = () => {
+  rim.animate({ transform: [start, end].map(r => `scale(${r / 100})`),
+    opacity: [0, .8, .5, 0] }, timing);
+  function stop() {
     reveal.onfinish = null;
     reveal.cancel();
     layer.classList.remove('revealing');
     rim.remove();
-    old.remove();
-    finishTransition = null;
-  };
-  reveal.onfinish = finishTransition = finish;
+    transition = null;
+  }
+  transition = { back, reveal, stop };
+  reveal.onfinish = () => { stop(); clear(); };
 }
 
 // Touch browsers may omit click after a swipe. Resolve taps on pointerup,

@@ -26,7 +26,7 @@ import { animateNavigation, animateNewProfile, bindDock } from './ui/motion.js';
 
 const TABS = [
   { key: 'calendar', label: '日历', icon: icons.cal },
-  { key: 'home', label: '打卡', icon: icons.finger },
+  { key: 'home', label: '打卡', icon: icons.camera },
   { key: 'settings', label: '设置', icon: icons.gear },
 ];
 
@@ -112,7 +112,8 @@ async function bootstrap() {
   window.__workhoursStore = store;
 
   let activeTab = 'home';
-  let lastSettingsSnapshot = null;
+  const panels = new Map();
+  let destination = 'home';
   let renderCalendarTab, renderSettingsTab;
   let navigationId = 0;
   let refreshing = false;
@@ -149,7 +150,7 @@ async function bootstrap() {
               data-testid="tab-${t.key}"
               aria-current="${t.key === activeTab ? 'page' : 'false'}"
             >
-              <span class="tab-icon">${t.icon}</span>
+              <span class="tab-icon">${t.icon}</span><span class="tab-label" aria-hidden="true">${t.label}</span>
             </button>
           `,
         ).join('')}
@@ -162,7 +163,7 @@ async function bootstrap() {
   const headerProfileBtn = rootEl.querySelector('[data-role="profile-switcher"]');
   const headerRefreshBtn = rootEl.querySelector('[data-role="header-refresh"]');
   const pwaBannerEl = rootEl.querySelector('[data-testid="pwa-update-banner"]');
-  const mainEl = rootEl.querySelector('[data-role="tab-content"]');
+  let mainEl = rootEl.querySelector('[data-role="tab-content"]');
   const tabBtns = Array.from(rootEl.querySelectorAll('.tab-btn'));
 
   async function reloadActiveProfileData({ syncWorkerName = null } = {}) {
@@ -175,8 +176,8 @@ async function bootstrap() {
     ) {
       await store.updateSettings({ workerName: syncWorkerName.trim() }).catch(() => {});
     }
-    lastSettingsSnapshot = null;
-    renderActiveTab(true);
+    panels.clear();
+    renderActiveTab();
   }
 
   function openProfileManagerSheet() {
@@ -345,8 +346,8 @@ async function bootstrap() {
     headerRefreshBtn.setAttribute('aria-busy', 'true');
     try {
       await store.reloadFromDb();
-      lastSettingsSnapshot = null;
-      renderActiveTab(true);
+      panels.clear();
+      renderActiveTab();
       showToast('已刷新最新数据', 'success', 2000);
     } catch {
       showToast('刷新失败，请稍后重试', 'error');
@@ -386,45 +387,28 @@ async function bootstrap() {
     }
   }
 
-  function renderActiveTab(force = false) {
-    const state = store.getState();
-    updateShellHeaderAndBanner(state);
-
-    if (activeTab === 'home') {
-      renderHomeTab(mainEl, store);
-      return;
-    }
-
-    if (activeTab === 'calendar') {
-      renderCalendarTab(mainEl, store);
-      return;
-    }
-
-    if (activeTab === 'settings') {
-      const settingsChanged =
-        force ||
-        !lastSettingsSnapshot ||
-        lastSettingsSnapshot.settings !== state.settings ||
-        lastSettingsSnapshot.dayOverrides !== state.dayOverrides ||
-        lastSettingsSnapshot.locations !== state.locations ||
-        lastSettingsSnapshot.photoStats !== state.photoStats ||
-        lastSettingsSnapshot.records !== state.records;
-
-      if (settingsChanged) {
-        lastSettingsSnapshot = {
-          settings: state.settings,
-          dayOverrides: state.dayOverrides,
-          locations: state.locations,
-          photoStats: state.photoStats,
-          records: state.records,
-        };
-        renderSettingsTab(mainEl, store);
-      }
-    }
+  function renderActiveTab() {
+    updateShellHeaderAndBanner(store.getState());
+    if (activeTab === 'home') renderHomeTab(mainEl, store);
+    else if (activeTab === 'calendar') renderCalendarTab(mainEl, store);
+    else renderSettingsTab(mainEl, store);
   }
 
+  function updateLight() {
+    const hour = new Date(store.getNowMs()).getHours();
+    shellEl.dataset.light = hour < 6 || hour >= 18 ? 'night'
+      : hour < 11 ? 'morning' : hour < 14 ? 'noon' : 'afternoon';
+  }
+  updateLight();
+  setInterval(updateLight, 60000);
+  document.addEventListener('visibilitychange', updateLight);
+
   const navigate = async (nextTab, button) => {
+    if (destination === nextTab) return;
+    destination = nextTab;
     const id = ++navigationId;
+    const icon = button.querySelector('.tab-icon').getBoundingClientRect();
+    const origin = { x: icon.left + icon.width / 2, y: icon.top + icon.height / 2 };
     try {
       if (nextTab === 'calendar' && !renderCalendarTab) {
         ({ renderCalendarTab } = await import('./ui/calendar-tab.js'));
@@ -432,15 +416,29 @@ async function bootstrap() {
         ({ renderSettingsTab } = await import('./ui/settings-tab.js'));
       }
     } catch {
-      if (navigationId === id) showToast('页面加载失败，请刷新后重试', 'error');
+      if (navigationId === id) {
+        destination = activeTab;
+        showToast('页面加载失败，请刷新后重试', 'error');
+      }
       return;
     }
-    if (navigationId !== id || document.querySelector('.sheet-backdrop, .modal-backdrop')) return;
+    if (navigationId !== id) return;
+    if (document.querySelector('.sheet-backdrop, .modal-backdrop')) {
+      destination = activeTab;
+      return;
+    }
+    if (nextTab === activeTab) return;
     const previous = activeTab;
-    animateNavigation(pageEl, button, previous, nextTab, () => {
+    if (previous !== 'home') panels.set(previous, mainEl);
+    const cached = panels.get(nextTab);
+    panels.delete(nextTab);
+    const incoming = cached || mainEl.cloneNode(false);
+    animateNavigation(pageEl, origin, previous, nextTab, () => {
       activeTab = nextTab;
-      lastSettingsSnapshot = null;
-      renderActiveTab(true);
+      mainEl = incoming;
+      pageEl.append(mainEl);
+      if (cached) updateShellHeaderAndBanner(store.getState());
+      else renderActiveTab();
       window.scrollTo({ top: 0, behavior: 'instant' });
     });
   };
@@ -450,22 +448,24 @@ async function bootstrap() {
   bindDock(rootEl.querySelector('.tab-bar'), (btn, tap) => {
     if (document.querySelector('.sheet-backdrop, .modal-backdrop')) return;
     const next = btn.dataset.tab;
-    const punch = tap && next === 'home' && activeTab === 'home';
+    const punch = tap && next === 'home' && activeTab === 'home' && destination === 'home';
     navigate(next, btn);
     if (punch) punchToday(store);
   });
 
   store.subscribe(() => {
-    renderActiveTab(false);
+    panels.clear();
+    renderActiveTab();
   });
 
   // Listen to beforeinstallprompt (store without auto-prompting) & appinstalled
   pwaInstallController.initListeners();
   window.__pwaInstallController = pwaInstallController;
   pwaInstallController.subscribe(() => {
+    panels.delete('settings');
     if (activeTab === 'settings') {
-      lastSettingsSnapshot = null;
-      renderActiveTab(true);
+      panels.clear();
+      renderActiveTab();
     }
   });
 
@@ -506,8 +506,23 @@ async function bootstrap() {
     showToast('本地数据初始化失败，请重试刷新页面', 'error', 4500);
   }
 
-  renderActiveTab(true);
+  renderActiveTab();
   registerPwaUpdateWatcher(store);
+
+  // Prepare the calendar off-screen after startup. Store changes invalidate panels.
+  window.requestIdleCallback?.(async () => {
+    if (activeTab !== 'home' || destination !== 'home') return;
+    try {
+      ({ renderCalendarTab } = await import('./ui/calendar-tab.js'));
+      if (activeTab === 'home' && !panels.has('calendar')) {
+        const calendar = mainEl.cloneNode(false);
+        renderCalendarTab(calendar, store);
+        panels.set('calendar', calendar);
+      }
+    } catch {
+      // Navigation retries loading if the connection was interrupted.
+    }
+  });
 }
 
 bootstrap();
