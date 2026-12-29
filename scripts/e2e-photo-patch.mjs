@@ -392,7 +392,7 @@ async function waitForDrawerPhotosStable(cdp, workDate, timeoutMs = 15000) {
             db.close();
             const thumbs = Array.from(grid.querySelectorAll('.photo-thumb'));
             if (dbCount === 0) {
-              resolve(thumbs.length === 0 && Boolean(grid.querySelector('.empty-state')));
+              resolve(thumbs.length === 0 && grid.querySelectorAll('.shift-photos .slot-card').length >= 2);
               return;
             }
             if (thumbs.length !== dbCount) {
@@ -580,6 +580,7 @@ async function openDrawer(cdp, dateStr) {
   await cdp.evalJson(`
     const cell = document.querySelector('.cal-cell[data-date=${JSON.stringify(dateStr)}]');
     if (!cell) throw new Error('未找到日历单元格: ' + ${JSON.stringify(dateStr)});
+    if (!cell.classList.contains('selected')) cell.click();
     cell.click();
   `);
   await cdp.waitFor(`document.querySelector('[data-testid="detail-save-btn"]')`, 10000, `打开抽屉 ${dateStr}`);
