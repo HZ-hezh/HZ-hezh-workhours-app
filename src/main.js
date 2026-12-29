@@ -19,12 +19,10 @@ import {
   openConfirmDialog,
 } from './ui/components.js';
 import { renderHomeTab, punchToday } from './ui/home-tab.js';
-import { renderCalendarTab } from './ui/calendar-tab.js';
-import { renderSettingsTab } from './ui/settings-tab.js';
 import { pwaInstallController } from './core/pwa-install.js';
 
 import { icons } from './ui/icons.js';
-import { animateNavigation, animateNewProfile } from './ui/motion.js';
+import { animateNavigation, animateNewProfile, bindDock } from './ui/motion.js';
 
 const TABS = [
   { key: 'calendar', label: '日历', icon: icons.cal },
@@ -115,12 +113,13 @@ async function bootstrap() {
 
   let activeTab = 'home';
   let lastSettingsSnapshot = null;
+  let renderCalendarTab, renderSettingsTab;
+  let navigationId = 0;
   let refreshing = false;
 
   // Mount static 3-Tab shell
   rootEl.innerHTML = `
     <div class="app-shell">
-      <div class="air" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
       <div class="page-content">
         <header class="app-header">
           <button type="button" class="round-btn prev" data-role="back" aria-label="返回打卡">${icons.next}</button>
@@ -424,7 +423,19 @@ async function bootstrap() {
     }
   }
 
-  const navigate = (nextTab, button) => {
+  const navigate = async (nextTab, button) => {
+    const id = ++navigationId;
+    try {
+      if (nextTab === 'calendar' && !renderCalendarTab) {
+        ({ renderCalendarTab } = await import('./ui/calendar-tab.js'));
+      } else if (nextTab === 'settings' && !renderSettingsTab) {
+        ({ renderSettingsTab } = await import('./ui/settings-tab.js'));
+      }
+    } catch {
+      if (navigationId === id) showToast('页面加载失败，请刷新后重试', 'error');
+      return;
+    }
+    if (navigationId !== id || document.querySelector('.sheet-backdrop, .modal-backdrop')) return;
     const previous = activeTab;
     animateNavigation(pageEl, button, previous, nextTab, () => {
       activeTab = nextTab;
@@ -436,17 +447,13 @@ async function bootstrap() {
 
   const homeButton = tabBtns.find((btn) => btn.dataset.tab === 'home');
   rootEl.querySelector('[data-role="back"]').onclick = () => navigate('home', homeButton);
-  for (const btn of tabBtns) {
-    btn.addEventListener('click', () => {
-      if (document.querySelector('.sheet-backdrop:not([inert]), .modal-backdrop')) return;
-      const next = btn.dataset.tab;
-      const punch = next === 'home' && activeTab === 'home';
-      navigate(next, btn);
-      if (punch) {
-        punchToday(store);
-      }
-    });
-  }
+  bindDock(rootEl.querySelector('.tab-bar'), (btn, tap) => {
+    if (document.querySelector('.sheet-backdrop, .modal-backdrop')) return;
+    const next = btn.dataset.tab;
+    const punch = tap && next === 'home' && activeTab === 'home';
+    navigate(next, btn);
+    if (punch) punchToday(store);
+  });
 
   store.subscribe(() => {
     renderActiveTab(false);

@@ -353,3 +353,49 @@ export function isScheduledWorkday(dateStr, dayOverrides = {}) {
   }
   return !isWeekend(dateStr);
 }
+
+export const MIN_PLAUSIBLE_WORK_DATE = '2015-01-01';
+export const MAX_FUTURE_WORK_DATE_DAYS = 1;
+
+/**
+ * Validates whether a YYYY-MM-DD date string falls within a plausible workdate range:
+ * [2015-01-01, nowDate + 1 day] (allowing +1 day for cross-timezone / early-morning drift).
+ * Never rewrites or guesses the year.
+ */
+export function validatePlausibleWorkDate(dateStr, nowMs = Date.now()) {
+  const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const todayDate = formatLocalDate(new Date(safeNowMs));
+  const maxDate = addDays(todayDate, MAX_FUTURE_WORK_DATE_DAYS);
+
+  if (typeof dateStr !== 'string' || !isValidDateString(dateStr.trim())) {
+    return {
+      plausible: false,
+      reason: 'invalid',
+      minDate: MIN_PLAUSIBLE_WORK_DATE,
+      maxDate,
+    };
+  }
+  const clean = dateStr.trim();
+  if (clean < MIN_PLAUSIBLE_WORK_DATE) {
+    return {
+      plausible: false,
+      reason: 'too_old',
+      minDate: MIN_PLAUSIBLE_WORK_DATE,
+      maxDate,
+    };
+  }
+  if (clean > maxDate) {
+    return {
+      plausible: false,
+      reason: 'future_date',
+      minDate: MIN_PLAUSIBLE_WORK_DATE,
+      maxDate,
+    };
+  }
+  return {
+    plausible: true,
+    reason: null,
+    minDate: MIN_PLAUSIBLE_WORK_DATE,
+    maxDate,
+  };
+}

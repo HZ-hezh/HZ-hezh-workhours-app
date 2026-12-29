@@ -13,7 +13,6 @@ import {
   prepareShareableJpegFile,
   sendPhotoToFriend,
   savePhotoToDevice,
-  hasNativePhotoSaver,
   ensureJpegFilename,
   getPhotoShareUiGuidance,
   getPhotoSavePathLabel,
@@ -218,150 +217,74 @@ export function setVisible(el, visible) {
   el.style.display = visible ? '' : 'none';
 }
 
-/**
- * Opens a centered confirmation modal dialog. Resolves true on confirm, false on cancel.
- */
-export function openConfirmDialog({
-  title = '请确认',
-  message = '',
-  confirmText = '确认',
-  cancelText = '取消',
-  danger = false,
-} = {}) {
+// All prompts share one escape/backdrop handler and one guarded exit animation.
+function promptDialog({ title, message, choices, password, cancelText = '取消', confirmText = '确认', danger }) {
   return new Promise((resolve) => {
     const backdrop = document.createElement('div');
     backdrop.className = 'modal-backdrop';
-
-    const modal = document.createElement('div');
-    modal.className = 'modal';
-    modal.setAttribute('role', 'dialog');
-    modal.setAttribute('aria-modal', 'true');
-
-    modal.innerHTML = `
-      <h3>${escapeHtml(title)}</h3>
-      <p>${escapeHtml(message)}</p>
-      <div class="modal-actions">
-        <button type="button" class="btn btn-secondary" data-action="cancel">${escapeHtml(cancelText)}</button>
-        <button type="button" class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-action="confirm">${escapeHtml(confirmText)}</button>
-      </div>
-    `;
-
-    backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
-
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
+    backdrop.innerHTML = `
+      <div class="modal" role="dialog" aria-modal="true">
+        <h3>${escapeHtml(title)}</h3>
+        ${message ? `<p>${escapeHtml(message)}</p>` : ''}
+        ${password ? '<input type="password" inputmode="numeric" autocomplete="off" class="input">' : ''}
+        <div class="${choices ? 'modal-choices' : 'modal-actions'}"></div>
+      </div>`;
+    const modal = backdrop.firstElementChild;
+    const input = modal.querySelector('input');
+    const cancel = choices || input ? null : false;
+    const finish = async value => {
+      if (backdrop.inert) return;
+      backdrop.inert = true;
       document.removeEventListener('keydown', onKeyDown);
-      backdrop.remove();
-      resolve(result);
-    };
-
-    const onKeyDown = (ev) => {
-      if (ev.key === 'Escape') {
-        finish(false);
+      if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        modal.animate({ transform: ['none', 'translateY(14px) scale(.94)'] }, 160);
+        await backdrop.animate({ opacity: [1, 0] }, 160).finished.catch(() => {});
       }
-    };
-    document.addEventListener('keydown', onKeyDown);
-
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) {
-        finish(false);
-      }
-    });
-
-    modal.querySelector('[data-action="cancel"]').addEventListener('click', () => finish(false));
-    modal.querySelector('[data-action="confirm"]').addEventListener('click', () => finish(true));
-  });
-}
-
-/**
- * Opens a modal with custom choice buttons (e.g. 2-choice clock-out dialog).
- * Resolves to the chosen choice.value, or null if dismissed.
- */
-export function openChoiceDialog({
-  title = '请选择',
-  message = '',
-  choices = [],
-  cancelText = '取消',
-} = {}) {
-  return new Promise((resolve) => {
-    const backdrop = document.createElement('div');
-    backdrop.className = 'modal-backdrop';
-
-    const modal = document.createElement('div');
-    modal.className = 'modal';
-    modal.setAttribute('role', 'dialog');
-    modal.setAttribute('aria-modal', 'true');
-
-    const titleEl = document.createElement('h3');
-    titleEl.textContent = title;
-    modal.appendChild(titleEl);
-
-    if (message) {
-      const msgEl = document.createElement('p');
-      msgEl.textContent = message;
-      modal.appendChild(msgEl);
-    }
-
-    const actions = document.createElement('div');
-    actions.style.display = 'flex';
-    actions.style.flexDirection = 'column';
-    actions.style.gap = '8px';
-
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      document.removeEventListener('keydown', onKeyDown);
       backdrop.remove();
       resolve(value);
     };
-
-    const onKeyDown = (ev) => {
-      if (ev.key === 'Escape') {
-        finish(null);
-      }
+    const confirm = () => finish(input ? input.value.trim() : true);
+    const onKeyDown = event => {
+      if (event.key === 'Escape') finish(cancel);
+      if (input && event.key === 'Enter') confirm();
     };
+    const action = (label, variant, handler, role, testId) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = `btn btn-${variant}`;
+      button.textContent = label;
+      if (role) button.dataset.action = role;
+      if (testId) button.dataset.testid = testId;
+      button.onclick = handler;
+      modal.lastElementChild.append(button);
+    };
+    for (const choice of choices || []) {
+      action(choice.label, choice.danger ? 'danger' : choice.primary ? 'primary' : 'secondary',
+        () => finish(choice.value), null, choice.dataTestId);
+    }
+    if (cancelText) action(cancelText, choices ? 'ghost' : 'secondary', () => finish(cancel), 'cancel');
+    if (!choices) action(confirmText, danger ? 'danger' : 'primary', confirm, 'confirm', input && 'btn-password-confirm');
+    backdrop.onclick = event => { if (event.target === backdrop) finish(cancel); };
     document.addEventListener('keydown', onKeyDown);
-
-    for (const choice of choices) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      const variant = choice.danger
-        ? 'btn-danger'
-        : choice.primary
-          ? 'btn-primary'
-          : 'btn-secondary';
-      btn.className = `btn ${variant} btn-block`;
-      btn.textContent = choice.label;
-      if (choice.dataTestId) {
-        btn.dataset.testid = choice.dataTestId;
-      }
-      btn.addEventListener('click', () => finish(choice.value));
-      actions.appendChild(btn);
+    document.body.append(backdrop);
+    if (input) {
+      input.placeholder = password.placeholder || '请输入密码';
+      input.dataset.testid = password.inputTestId || 'hidden-entry-password-input';
+      input.focus();
     }
-
-    if (cancelText) {
-      const cancelBtn = document.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'btn btn-ghost btn-block';
-      cancelBtn.textContent = cancelText;
-      cancelBtn.addEventListener('click', () => finish(null));
-      actions.appendChild(cancelBtn);
-    }
-
-    modal.appendChild(actions);
-    backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
-
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) {
-        finish(null);
-      }
-    });
   });
+}
+
+export function openConfirmDialog(options = {}) {
+  return promptDialog({ title: '请确认', ...options });
+}
+
+export function openChoiceDialog(options = {}) {
+  return promptDialog({ title: '请选择', choices: [], ...options });
+}
+
+export function openPasswordPromptDialog(options = {}) {
+  return promptDialog({ title: '请输入密码', ...options, password: options });
 }
 
 /**
@@ -447,7 +370,7 @@ export function openSheet({ title = '', bodyEl = null, footerEl = null, onClose 
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       if (backdropEl.inert) return;
       backdropEl.inert = true;
-      sheetEl.animate([{ transform: 'none' }, { transform: 'translateY(42px) scale(.98)' }], 225);
+      sheetEl.animate([{ transform: 'none' }, { transform: 'translateY(32%) scale(.97)' }], 225);
       await backdropEl.animate([{ opacity: 1 }, { opacity: 0 }], 225).finished.catch(() => {});
     }
     close();
@@ -759,69 +682,6 @@ export function downloadTextFile(content, filename, mime = 'text/plain;charset=u
 }
 
 /**
- * Opens a compact modal dialog prompting for a short password / passcode (e.g. hidden settings entry).
- * Returns entered string (trimmed) or null if cancelled.
- */
-export function openPasswordPromptDialog({
-  title = '请输入密码',
-  message = '',
-  placeholder = '请输入密码',
-  confirmText = '确认',
-  cancelText = '取消',
-  inputTestId = 'hidden-entry-password-input',
-} = {}) {
-  return new Promise((resolve) => {
-    const backdrop = document.createElement('div');
-    backdrop.className = 'modal-backdrop';
-
-    const modal = document.createElement('div');
-    modal.className = 'modal';
-    modal.setAttribute('role', 'dialog');
-    modal.setAttribute('aria-modal', 'true');
-    modal.innerHTML = `
-      <h3>${escapeHtml(title)}</h3>
-      ${message ? `<p>${escapeHtml(message)}</p>` : ''}
-      <input type="password" inputmode="numeric" autocomplete="off" class="input" placeholder="${escapeHtml(placeholder)}" data-testid="${escapeHtml(inputTestId)}" />
-      <div class="modal-actions">
-        <button type="button" class="btn btn-secondary" data-action="cancel">${escapeHtml(cancelText)}</button>
-        <button type="button" class="btn btn-primary" data-action="confirm" data-testid="btn-password-confirm">${escapeHtml(confirmText)}</button>
-      </div>
-    `;
-
-    backdrop.appendChild(modal);
-    document.body.appendChild(backdrop);
-
-    const inputEl = modal.querySelector(`[data-testid="${inputTestId}"]`);
-
-    let settled = false;
-    const finish = (val) => {
-      if (settled) return;
-      settled = true;
-      document.removeEventListener('keydown', onKeyDown);
-      backdrop.remove();
-      resolve(val);
-    };
-
-    const submit = () => {
-      finish(String(inputEl?.value ?? '').trim());
-    };
-
-    const onKeyDown = (ev) => {
-      if (ev.key === 'Escape') finish(null);
-      if (ev.key === 'Enter') submit();
-    };
-    document.addEventListener('keydown', onKeyDown);
-
-    backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) finish(null);
-    });
-    modal.querySelector('[data-action="cancel"]').addEventListener('click', () => finish(null));
-    modal.querySelector('[data-action="confirm"]').addEventListener('click', submit);
-    window.setTimeout(() => inputEl?.focus?.(), 30);
-  });
-}
-
-/**
  * Opens a full-viewport photo lightbox rendering an unobstructed `<img>` with
  * `data:image/jpeg;base64,...` (natural aspect ratio, centered fit), supporting:
  * - Pinch-to-zoom, double-tap / double-click zoom toggle, drag-to-pan, wheel zoom, and +/- buttons
@@ -848,7 +708,6 @@ export function openPhotoViewer({
   let currentBlob = blob || null;
   let preparedJpegFile = currentBlob ? createJpegShareFileSync(currentBlob, shareFilename) : null;
   const hasPhotoSource = Boolean(currentBlob || url);
-  const nativeSaverAvailable = hasNativePhotoSaver();
   const guidance = getPhotoShareUiGuidance();
 
   // Zoom & pan state (scale=1 fits screen cleanly; maxScale >= original natural pixels)

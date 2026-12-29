@@ -346,7 +346,7 @@ export function openDayDetailDrawer(store, workDate) {
 
   // 1. Live summary header
   const summaryBox = document.createElement('div');
-  summaryBox.className = 'settings-card';
+  summaryBox.className = 'settings-card day-summary-card';
   bodyEl.appendChild(summaryBox);
 
   // 2. Time & status editor (supports 1 or more non-overlapping segments + per-segment photo status)
@@ -358,11 +358,11 @@ export function openDayDetailDrawer(store, workDate) {
     <button type="button" class="btn btn-secondary btn-sm btn-block" data-role="detail-add-segment" data-testid="detail-add-segment">+ 添加一段上班</button>
     <div class="settings-row">
       <label for="dd-no-work" style="font-size:14px;font-weight:600;">当日调休</label>
-      <input id="dd-no-work" type="checkbox" style="width:20px;height:20px;" data-testid="detail-no-work-toggle" />
+      <input id="dd-no-work" type="checkbox" data-testid="detail-no-work-toggle" />
     </div>
     <div class="settings-row">
       <label for="dd-scheduled" style="font-size:14px;font-weight:600;">应出勤日</label>
-      <input id="dd-scheduled" type="checkbox" style="width:20px;height:20px;" data-testid="detail-scheduled-toggle" />
+      <input id="dd-scheduled" type="checkbox" data-testid="detail-scheduled-toggle" />
     </div>
   `;
   bodyEl.appendChild(timeCard);
