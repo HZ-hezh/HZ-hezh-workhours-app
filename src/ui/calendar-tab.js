@@ -342,7 +342,7 @@ export function openDayDetailDrawer(store, workDate) {
   const bodyEl = document.createElement('div');
   bodyEl.style.display = 'flex';
   bodyEl.style.flexDirection = 'column';
-  bodyEl.style.gap = '14px';
+  bodyEl.className = 'day-detail';
 
   // 1. Live summary header
   const summaryBox = document.createElement('div');
@@ -379,7 +379,10 @@ export function openDayDetailDrawer(store, workDate) {
   // 3. Lunch presets + Day Mode + Custom Overtime Windows
   const ruleCard = document.createElement('div');
   ruleCard.className = 'settings-card';
-  bodyEl.appendChild(ruleCard);
+  const ruleEditor = document.createElement('details');
+  ruleEditor.className = 'day-rule-editor settings-card';
+  ruleEditor.innerHTML = '<summary>计工与午休设置</summary>';
+  ruleEditor.append(ruleCard);
 
   const lunchWrap = document.createElement('div');
   ruleCard.appendChild(lunchWrap);
@@ -409,7 +412,7 @@ export function openDayDetailDrawer(store, workDate) {
       <textarea id="dd-note" class="textarea" placeholder="选填"></textarea>
     </div>
   `;
-  bodyEl.appendChild(metaCard);
+  bodyEl.append(metaCard, ruleEditor);
 
   const workerInput = metaCard.querySelector('#dd-worker');
   const locationInput = metaCard.querySelector('#dd-location');
@@ -2864,7 +2867,17 @@ export function renderCalendarTab(containerEl, store) {
     .join(' ');
   gridEl.dataset.testid = 'calendar-grid';
 
+  let gesture;
   let suppressCellClickUntil = 0;
+  function selectCell(cell) {
+    const previous = gridEl.querySelector('.selected');
+    previous?.classList.remove('selected');
+    previous?.setAttribute('aria-pressed', 'false');
+    cell.classList.add('selected');
+    cell.setAttribute('aria-pressed', 'true');
+    calViewState.selectedDate = cell.dataset.date;
+    renderSelection(cell.dataset.date);
+  }
 
   const weekendWorkMode =
     state.settings?.weekendWorkMode === 'normal' ? 'normal' : 'overtime';
@@ -2933,7 +2946,7 @@ export function renderCalendarTab(containerEl, store) {
     `;
 
     cell.addEventListener('click', () => {
-      if (Date.now() < suppressCellClickUntil) return;
+      if (performance.now() < suppressCellClickUntil) return;
       calViewState.selectedDate = dateStr;
       if (!isCurrentMonth) {
         calViewState.year = Number(dateStr.slice(0, 4));
@@ -2941,12 +2954,7 @@ export function renderCalendarTab(containerEl, store) {
         calViewState.lastSlideDir = null;
         renderCalendarTab(containerEl, store);
       } else if (!cell.classList.contains('selected')) {
-        const previous = gridEl.querySelector('.selected');
-        previous?.classList.remove('selected');
-        previous?.setAttribute('aria-pressed', 'false');
-        cell.classList.add('selected');
-        cell.setAttribute('aria-pressed', 'true');
-        renderSelection(dateStr);
+        selectCell(cell);
       }
       openDayDetailDrawer(store, dateStr);
     });
@@ -2954,124 +2962,90 @@ export function renderCalendarTab(containerEl, store) {
     gridEl.appendChild(cell);
   }
 
-  // Smooth 2-phase horizontal swipe: finger-follow glide -> slide-out -> new month slide-in
-  let swipeStartX = 0;
-  let swipeStartY = 0;
-  let swipeStartTime = 0;
-  let swipeDx = 0;
-  let swipeTracking = false;
-  let swipeLockedHorizontal = false;
-  let swipeAnimating = false;
-
-  const resetSwipeOffset = () => {
-    gridEl.style.transition =
-      'transform 200ms cubic-bezier(0.23, 1, 0.32, 1), opacity 200ms cubic-bezier(0.23, 1, 0.32, 1)';
-    gridEl.style.transform = '';
-    gridEl.style.opacity = '';
-    window.setTimeout(() => {
-      gridEl.style.transition = '';
-    }, 210);
+  const hoverAt = (x, y) => {
+    const cell = document.elementFromPoint(x, y)?.closest('.cal-cell:not(.other-month)');
+    if (cell === gesture.cell || !gridEl.contains(cell)) return;
+    gesture.cell?.classList.remove('date-hover');
+    gesture.cell = cell;
+    cell.classList.add('date-hover');
   };
-
-  const commitSwipeWithTransition = (dir) => {
-    if (swipeAnimating) return;
-    swipeAnimating = true;
-    const outX = dir === 'next' ? '-48%' : '48%';
-    gridEl.style.transition =
-      'transform 140ms cubic-bezier(0.23, 1, 0.32, 1), opacity 140ms cubic-bezier(0.23, 1, 0.32, 1)';
-    gridEl.style.transform = `translate3d(${outX}, 0, 0)`;
-    gridEl.style.opacity = '0.2';
-    window.setTimeout(() => {
-      swipeAnimating = false;
-      if (!gridEl.isConnected) return;
-      if (dir === 'next') {
-        goNextMonth();
-      } else {
-        goPrevMonth();
+  const finishSelection = commit => {
+    if (!gesture) return;
+    clearTimeout(gesture.timer);
+    const { cell, selecting } = gesture;
+    gesture = null;
+    cell.classList.remove('date-hover');
+    if (!selecting) return;
+    suppressCellClickUntil = performance.now() + 300;
+    if (commit) {
+      selectCell(cell);
+      if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        cell.animate({ scale: [.93, 1.04, 1] }, { duration: 210, easing: 'ease-out' });
       }
-    }, 145);
-  };
-
-  swipeArea.addEventListener(
-    'touchstart',
-    (ev) => {
-      if (swipeAnimating || ev.touches.length !== 1) {
-        swipeTracking = false;
-        return;
-      }
-      const t = ev.touches[0];
-      swipeStartX = t.clientX;
-      swipeStartY = t.clientY;
-      swipeStartTime = Date.now();
-      swipeDx = 0;
-      swipeTracking = true;
-      swipeLockedHorizontal = false;
-      gridEl.style.transition = 'none';
-    },
-    { passive: true },
-  );
-
-  swipeArea.addEventListener(
-    'touchmove',
-    (ev) => {
-      if (!swipeTracking || swipeAnimating || ev.touches.length !== 1) return;
-      const t = ev.touches[0];
-      const dx = t.clientX - swipeStartX;
-      const dy = t.clientY - swipeStartY;
-
-      if (!swipeLockedHorizontal) {
-        if (Math.abs(dy) > 12 && Math.abs(dy) >= Math.abs(dx)) {
-          swipeTracking = false;
-          gridEl.style.transform = '';
-          gridEl.style.opacity = '';
-          gridEl.style.transition = '';
-          return;
-        }
-        if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-          swipeLockedHorizontal = true;
-        }
-      }
-
-      if (swipeLockedHorizontal) {
-        ev.preventDefault();
-        swipeDx = dx;
-        const maxDrag = Math.max(140, (gridEl.clientWidth || 320) * 0.52);
-        const glide = Math.max(-maxDrag, Math.min(maxDrag, dx * 0.72));
-        const fade = Math.max(0.55, 1 - Math.abs(glide) / (maxDrag * 2.2));
-        gridEl.style.transform = `translate3d(${glide}px, 0, 0)`;
-        gridEl.style.opacity = fade.toFixed(3);
-      }
-    },
-    { passive: false },
-  );
-
-  const finishSwipe = () => {
-    if (!swipeTracking) return;
-    swipeTracking = false;
-    if (!swipeLockedHorizontal) {
-      gridEl.style.transition = '';
-      gridEl.style.transform = '';
-      gridEl.style.opacity = '';
-      return;
-    }
-    const elapsed = Math.max(1, Date.now() - swipeStartTime);
-    const velocity = Math.abs(swipeDx) / elapsed;
-    const shouldSwitch = Math.abs(swipeDx) >= 48 || (velocity >= 0.35 && Math.abs(swipeDx) >= 28);
-    suppressCellClickUntil = Date.now() + 360;
-
-    if (shouldSwitch) {
-      commitSwipeWithTransition(swipeDx < 0 ? 'next' : 'prev');
-    } else {
-      resetSwipeOffset();
     }
   };
-
-  swipeArea.addEventListener('touchend', finishSwipe, { passive: true });
-  swipeArea.addEventListener('touchcancel', () => {
-    swipeTracking = false;
-    swipeLockedHorizontal = false;
-    resetSwipeOffset();
-  });
+  gridEl.oncontextmenu = event => event.preventDefault();
+  const startSelection = (target, x, id) => {
+    const cell = target.closest('.cal-cell:not(.other-month)');
+    if (!cell) return;
+    finishSelection(false);
+    suppressCellClickUntil = 0;
+    gesture = { id, x, selecting: false, cell,
+      timer: setTimeout(() => {
+        gesture.selecting = true;
+        gesture.cell.classList.add('date-hover');
+      }, 280) };
+    return cell;
+  };
+  gridEl.onpointerdown = event => {
+    if (event.pointerType === 'touch' || !event.isPrimary || event.button) return;
+    startSelection(event.target, event.clientX, event.pointerId)?.setPointerCapture(event.pointerId);
+  };
+  gridEl.onpointermove = event => {
+    if (gesture?.id !== event.pointerId) return;
+    if (Math.abs(event.clientX - gesture.x) > 10) gesture.selecting = true;
+    if (gesture.selecting) hoverAt(event.clientX, event.clientY);
+  };
+  gridEl.onpointerup = event => {
+    if (gesture?.id !== event.pointerId) return;
+    if (gesture.selecting) hoverAt(event.clientX, event.clientY);
+    finishSelection(true);
+  };
+  gridEl.onpointercancel = gridEl.onlostpointercapture = event => {
+    if (event.pointerType !== 'touch') finishSelection(false);
+  };
+  gridEl.addEventListener('touchstart', event => {
+    if (event.touches.length !== 1) return finishSelection(false);
+    const finger = event.touches[0];
+    startSelection(event.target, finger.clientX, finger.identifier);
+  }, { passive: true });
+  gridEl.addEventListener('touchmove', event => {
+    if (!gesture || event.touches.length !== 1) return;
+    const finger = event.touches[0];
+    if (gesture.id !== finger.identifier) return;
+    if (!event.cancelable) return finishSelection(false);
+    if (Math.abs(finger.clientX - gesture.x) > 10) gesture.selecting = true;
+    if (!gesture.selecting) return;
+    event.preventDefault();
+    hoverAt(finger.clientX, finger.clientY);
+  }, { passive: false });
+  gridEl.addEventListener('touchend', event => {
+    if (!gesture) return;
+    if (gesture.selecting) {
+      if (event.cancelable) event.preventDefault();
+      const finger = event.changedTouches[0];
+      hoverAt(finger.clientX, finger.clientY);
+    }
+    finishSelection(true);
+  }, { passive: false });
+  gridEl.ontouchcancel = () => finishSelection(false);
+  // A sideways swipe across the weekdays still flips months, while the dates select.
+  let monthStart;
+  weekdaysEl.ontouchstart = event => { monthStart = event.touches[0].clientX; };
+  weekdaysEl.ontouchend = event => {
+    const shift = event.changedTouches[0].clientX - monthStart;
+    if (Math.abs(shift) >= 48) (shift < 0 ? goNextMonth : goPrevMonth)();
+  };
 
   swipeArea.appendChild(gridEl);
   containerEl.appendChild(swipeArea);

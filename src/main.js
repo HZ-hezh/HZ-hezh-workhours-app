@@ -10,6 +10,7 @@ import {
   deleteUserProfile,
   setActiveDbName,
 } from './core/storage.js';
+import { deriveRecordStatus, RECORD_STATUS } from './core/status.js';
 import { createAppStore } from './state/app-state.js';
 import {
   escapeHtml,
@@ -150,7 +151,7 @@ async function bootstrap() {
               data-testid="tab-${t.key}"
               aria-current="${t.key === activeTab ? 'page' : 'false'}"
             >
-              <span class="tab-icon">${t.icon}</span><span class="tab-label" aria-hidden="true">${t.label}</span>
+              <span class="tab-icon">${t.icon}</span><span class="tab-label" aria-hidden="true"></span>
             </button>
           `,
         ).join('')}
@@ -377,10 +378,12 @@ async function bootstrap() {
       const isCurrent = btn.dataset.tab === activeTab;
       if (btn.dataset.tab === 'home') {
         const inProgress = state.activeScan?.activeCount > 0;
-        const hasRecord = state.recordsByDate?.[state.todayDate];
+        const today = state.recordsByDate?.[state.todayDate];
+        const complete = today && deriveRecordStatus(today, store.getNowMs()) === RECORD_STATUS.COMPLETE;
         const action = state.activeScan?.hasConflict ? '修复班次冲突'
-          : inProgress ? '下班打卡' : hasRecord ? '再次打卡' : '上班打卡';
+          : inProgress ? '下班打卡' : complete ? '再次打卡' : '上班打卡';
         btn.setAttribute('aria-label', isCurrent ? action : '返回打卡');
+        btn.querySelector('.tab-label').textContent = action;
       }
       btn.classList.toggle('active', isCurrent);
       btn.setAttribute('aria-current', isCurrent ? 'page' : 'false');
@@ -393,15 +396,6 @@ async function bootstrap() {
     else if (activeTab === 'calendar') renderCalendarTab(mainEl, store);
     else renderSettingsTab(mainEl, store);
   }
-
-  function updateLight() {
-    const hour = new Date(store.getNowMs()).getHours();
-    shellEl.dataset.light = hour < 6 || hour >= 18 ? 'night'
-      : hour < 11 ? 'morning' : hour < 14 ? 'noon' : 'afternoon';
-  }
-  updateLight();
-  setInterval(updateLight, 60000);
-  document.addEventListener('visibilitychange', updateLight);
 
   const navigate = async (nextTab, button) => {
     if (destination === nextTab) return;
