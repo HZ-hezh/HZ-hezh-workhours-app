@@ -1127,8 +1127,7 @@ export function renderSettingsTab(containerEl, store) {
     ['pin', '常用地点', `${locations.length} 个`, () => present('常用地点', buildLoc)],
   ]);
   group('数据管理', [
-    ['cal', '月度工时表', 'CSV / PNG', () => present('数据导出与备份', buildExport)],
-    ['photo', '备份与恢复', '不含照片', () => present('数据导出与备份', buildExport, '[data-testid="btn-export-json"]')],
+    ['cal', '数据导出与备份', 'CSV / PNG / JSON', () => present('数据导出与备份', buildExport)],
     ['gear', '存储与清理', '照片与缓存', () => present('存储与清理', buildStorage)],
   ]);
   group('应用', [

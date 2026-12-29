@@ -1,4 +1,4 @@
-import { animatePunchOpening } from './motion.js';
+import { animatePunchBurst, animatePunchSaved } from './motion.js';
 import { icons } from './icons.js';
 import {
   formatLocalDate,
@@ -804,6 +804,11 @@ function openClockCaptureSheet(store, config) {
           ? '仅记下班卡（标缺卡）'
           : '确认下班打卡';
   footerEl.append(submitBtn);
+  function syncPhotoConfirm() {
+    const ready = Boolean(preparedPhoto?.blob) && !parsingGallery;
+    submitBtn.closest('.sheet-footer')?.toggleAttribute('hidden', !ready);
+    submitBtn.disabled = submitting || !ready;
+  }
 
   const sheet = openSheet({
     title,
@@ -814,7 +819,14 @@ function openClockCaptureSheet(store, config) {
   });
 
   sheet.sheetEl.classList.add('capture-sheet');
-  if (!transfer) animatePunchOpening(config.held);
+  // The releasing dock touch can deliver a click to the newly opened sheet.
+  let pressedInSheet = false;
+  sheet.sheetEl.addEventListener('pointerdown', () => { pressedInSheet = true; });
+  sheet.sheetEl.addEventListener('click', event => {
+    if (pressedInSheet || event.detail === 0) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
   sheet.sheetEl.setAttribute('aria-label', title);
   photoSection.querySelector('.retake').onclick = () => openLiveCamera();
 
@@ -1535,6 +1547,7 @@ function openClockCaptureSheet(store, config) {
         takenTime: getActiveWatermarkTime(),
       };
 
+      syncPhotoConfirm();
       previewImgEl.src = previewUrl;
       previewWrapEl.classList.add('watermarked');
       previewImgEl.dataset.renderSeq = String(seq);
@@ -1553,6 +1566,7 @@ function openClockCaptureSheet(store, config) {
     revokePreviewUrl();
     photoMode = 'none';
     preparedPhoto = null;
+    syncPhotoConfirm();
     parsedCandidates = null;
     galleryDateNeedsConfirm = false;
     currentRawPhotoHash = null;
@@ -1634,6 +1648,7 @@ function openClockCaptureSheet(store, config) {
     preparedPhoto = null;
     parsedCandidates = null;
     parsingGallery = true;
+    syncPhotoConfirm();
     syncTimeInputLockState();
     renderGalleryParseBox();
 
@@ -1669,6 +1684,7 @@ function openClockCaptureSheet(store, config) {
       });
       if (closed) return;
       parsingGallery = false;
+      syncPhotoConfirm();
       parsedCandidates = parsed;
 
       // Auto-fill date ONLY when plausible and conflict-free; otherwise force explicit user confirmation
@@ -1744,6 +1760,8 @@ function openClockCaptureSheet(store, config) {
       renderGalleryParseBox();
     } catch (err) {
       parsingGallery = false;
+      preparedPhoto = null;
+      syncPhotoConfirm();
       photoMode = 'none';
       timeLockedByPhoto = false;
       currentRawPhotoHash = null;
@@ -1845,7 +1863,7 @@ function openClockCaptureSheet(store, config) {
     if (!navigator.mediaDevices?.getUserMedia) {
       stopCameraStream();
       syncTimeInputLockState();
-      const msg = '当前环境不支持实时相机，可使用「从相册导入」或直接确认打卡';
+      const msg = '当前环境不支持实时相机，可使用「从相册导入」';
       if (!silentIfUnavailable) {
         showToast(msg, 'info', 3600);
       }
@@ -1875,11 +1893,11 @@ function openClockCaptureSheet(store, config) {
       stopCameraStream();
       syncTimeInputLockState();
       const errName = err?.name || '';
-      let msg = '未能打开相机，可使用「从相册导入」或直接确认打卡';
+      let msg = '未能打开相机，可使用「从相册导入」';
       if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
-        msg = '相机权限已拒绝，请在浏览器设置开启权限，或使用「从相册导入」/直接确认';
+        msg = '相机权限已拒绝，请在浏览器设置开启权限，或使用「从相册导入」';
       } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
-        msg = '未检测到可用摄像头，可使用「从相册导入」或直接确认打卡';
+        msg = '未检测到可用摄像头，可使用「从相册导入」';
       }
       if (!silentIfUnavailable) {
         showToast(msg, 'warning', 4000);
@@ -2080,6 +2098,21 @@ function openClockCaptureSheet(store, config) {
     }
   });
 
+  // Safari's time picker can emit an empty value on Revert. Preserve the
+  // canonical time already used by the record and the photo watermark.
+  function restoreEmptyTime(input, getTime) {
+    if (!input) return;
+    const restore = () => {
+      const time = getTime();
+      if (input.value === '' && parseTimeToMinutes(time) !== null) input.value = time;
+    };
+    input.addEventListener('change', restore);
+    input.addEventListener('blur', restore);
+  }
+  restoreEmptyTime(clockInInput, () => clockInTime);
+  restoreEmptyTime(clockOutInput, () => clockOutTime);
+  restoreEmptyTime(cameraCalibrateTimeInput, getActiveWatermarkTime);
+
   if (clockInInput) {
     const onClockInChange = () => {
       if (isStartMode && !allowClockTimeEdit && photoMode !== 'gallery') return;
@@ -2185,7 +2218,7 @@ function openClockCaptureSheet(store, config) {
     };
     cleanImage = null;
     sheet.close();
-    const replacement = openClockCaptureSheet(store, { ...next, transfer: draft });
+    const replacement = openClockCaptureSheet(store, { ...next, held: config.held, transfer: draft });
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       replacement.sheetEl.style.animation = 'none';
       replacement.backdropEl.style.animation = 'none';
@@ -2232,12 +2265,13 @@ function openClockCaptureSheet(store, config) {
   // Submit handler
   const setSubmitting = (flag) => {
     submitting = flag;
-    submitBtn.disabled = flag;
+    syncPhotoConfirm();
   };
 
   async function submitPrimary() {
     if (closed || submitting || store.getState().saving) return;
     if (parsingGallery) return showToast('请等待照片识别完成', 'info');
+    if (!preparedPhoto?.blob) return showToast('请先拍摄照片或从相册导入', 'warning');
     if (isStartMode && store.getState().activeScan?.activeCount) {
       return showToast('有进行中的班次，请先完成下班打卡或在首页处理缺卡', 'warning');
     }
@@ -2368,6 +2402,8 @@ function openClockCaptureSheet(store, config) {
         );
       }
       sheet.close();
+      animatePunchBurst(config.held);
+      animatePunchSaved(isStartMode);
     } catch (err) {
       showToast(formatSaveError(err), 'error', 3600);
       bodyEl.inert = false;
@@ -2385,13 +2421,7 @@ function openClockCaptureSheet(store, config) {
     pressedHere = false;
     submitPrimary();
   };
-  const updateAction = () => {
-    if (!preparedPhoto && !submitting && !clockOutOnlyMissing && !backfillClockIn) {
-      submitBtn.textContent = details.open ? (isStartMode ? '确认上班打卡' : '确认下班打卡') : '直接打卡';
-    }
-  };
-  details.addEventListener('toggle', updateAction);
-  updateAction();
+  syncPhotoConfirm();
 
   return sheet;
 }

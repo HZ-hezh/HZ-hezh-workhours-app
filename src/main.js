@@ -113,6 +113,7 @@ async function bootstrap() {
   window.__workhoursStore = store;
 
   let activeTab = 'home';
+  let syncDock = () => {};
   const panels = new Map();
   let destination = 'home';
   let renderCalendarTab, renderSettingsTab;
@@ -151,7 +152,7 @@ async function bootstrap() {
               data-testid="tab-${t.key}"
               aria-current="${t.key === activeTab ? 'page' : 'false'}"
             >
-              <span class="tab-icon">${t.icon}</span><span class="tab-label" aria-hidden="true"></span>
+              <span class="tab-icon">${t.icon}<span class="tab-label" aria-hidden="true"></span></span>
             </button>
           `,
         ).join('')}
@@ -379,9 +380,8 @@ async function bootstrap() {
   function updateShellHeaderAndBanner(state) {
     updatePageLight();
     const record = state.recordsByDate?.[state.todayDate];
-    document.documentElement.toggleAttribute('data-punch-complete',
-      Boolean(record && state.activeScan?.activeCount === 0 &&
-        deriveRecordStatus(record, store.getNowMs()) === RECORD_STATUS.COMPLETE));
+    document.documentElement.dataset.punch = state.activeScan?.activeCount > 0 ? 'active'
+      : record && deriveRecordStatus(record, store.getNowMs()) === RECORD_STATUS.COMPLETE ? 'complete' : 'idle';
     shellEl.dataset.activeTab = activeTab;
     const name = getActiveProfile()?.name || '选择人员';
     headerProfileBtn.querySelector('span').textContent = name;
@@ -402,6 +402,7 @@ async function bootstrap() {
       btn.classList.toggle('active', isCurrent);
       btn.setAttribute('aria-current', isCurrent ? 'page' : 'false');
     }
+    syncDock();
   }
 
   function renderActiveTab() {
@@ -453,7 +454,7 @@ async function bootstrap() {
 
   const homeButton = tabBtns.find((btn) => btn.dataset.tab === 'home');
   rootEl.querySelector('[data-role="back"]').onclick = () => navigate('home', homeButton);
-  bindDock(rootEl.querySelector('.tab-bar'), (btn, tap, held) => {
+  syncDock = bindDock(rootEl.querySelector('.tab-bar'), (btn, tap, held) => {
     if (document.querySelector('.sheet-backdrop, .modal-backdrop')) return;
     const next = btn.dataset.tab;
     const punch = tap && next === 'home' && activeTab === 'home' && destination === 'home';
