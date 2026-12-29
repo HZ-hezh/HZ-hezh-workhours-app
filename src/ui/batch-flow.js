@@ -1,3 +1,4 @@
+import { icons } from './icons.js';
 import {
   isValidDateString,
   parseTimeToMinutes,
@@ -89,6 +90,9 @@ export function openBatchImportFlow(store) {
   let committed = false;
   let abortController = null;
   let plan = null;
+  let removal = null;
+  const foldedDates = new Set();
+  const expandedSettings = new Set();
   let ocrWarning = '';
   let lastInterceptedDuplicates = [];
   const customLunchOpenDates = new Set();
@@ -187,21 +191,15 @@ export function openBatchImportFlow(store) {
   };
 
   const bodyEl = document.createElement('div');
-  bodyEl.style.display = 'flex';
-  bodyEl.style.flexDirection = 'column';
-  bodyEl.style.gap = '14px';
 
   // Top file selector & progress box
   const topBox = document.createElement('div');
-  topBox.style.display = 'flex';
-  topBox.style.flexDirection = 'column';
-  topBox.style.gap = '10px';
+  topBox.className = 'batch-import-source';
   topBox.innerHTML = `
-    <label class="btn btn-primary btn-block" style="position:relative;overflow:hidden;">
-      <span data-role="batch-file-label">选择多张相册照片（不叠水印）</span>
-      <input type="file" accept="image/*" multiple style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" data-testid="batch-file-input" />
+    <label class="batch-file-picker">
+      <span aria-hidden="true">＋</span><span>添加照片</span>
+      <input type="file" accept="image/*" multiple aria-label="添加照片" data-testid="batch-file-input" />
     </label>
-    <div class="settings-hint">逐张识别拍摄日期、时间与定位地址并按日期归档，原图不叠水印，支持多次追加照片、单张微调与修改归档日期。</div>
     <div data-role="progress-box" hidden style="display:none;flex-direction:column;gap:8px;">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;">
         <span data-role="progress-text">准备解析…</span>
@@ -231,7 +229,19 @@ export function openBatchImportFlow(store) {
   commitBtn.disabled = true;
 
   const fileInput = topBox.querySelector('[data-testid="batch-file-input"]');
-  const fileLabelEl = topBox.querySelector('[data-role="batch-file-label"]');
+  const footer = document.createElement('div');
+  footer.className = 'batch-footer';
+  footer.innerHTML = '<div class="batch-undo" hidden><span>照片已移除</span><button type="button">撤销</button></div>';
+  footer.append(commitBtn);
+  const undo = footer.firstElementChild;
+  undo.querySelector('button').onclick = () => {
+    if (!removal || plan !== removal.after || parsing || committing) return;
+    plan = removal.before;
+    if (removal.draft) pendingDrafts.set(removal.id, removal.draft);
+    lastInterceptedDuplicates = removal.duplicates;
+    removal = null;
+    renderPlan();
+  };
   const progressBox = topBox.querySelector('[data-role="progress-box"]');
   const progressText = topBox.querySelector('[data-role="progress-text"]');
   const progressFill = topBox.querySelector('[data-role="progress-fill"]');
@@ -242,7 +252,7 @@ export function openBatchImportFlow(store) {
   const sheet = openSheet({
     title: '一键批量导图',
     bodyEl,
-    footerEl: commitBtn,
+    footerEl: footer,
     beforeClose: async () => {
       if (committed || committing) return true;
       const pendingCount = plan?.pendingItems?.length || 0;
@@ -280,14 +290,19 @@ export function openBatchImportFlow(store) {
       store.endDraft('batch-import');
     },
   });
+  sheet.sheetEl.classList.add('batch-import-sheet');
+  sheet.sheetEl.querySelector('.sheet-close-btn').before(topBox.querySelector('.batch-file-picker'));
 
   function handleRemoveItem(itemId) {
     if (!plan) return;
     try {
+      const before = plan;
       const nextPlan = removeBatchItem(plan, itemId);
       const isEmpty =
         (nextPlan.pendingItems?.length || 0) === 0 && (nextPlan.dayGroups?.length || 0) === 0;
       plan = isEmpty ? null : nextPlan;
+      removal = { before, after: plan, id: itemId,
+        draft: pendingDrafts.get(itemId), duplicates: lastInterceptedDuplicates };
       pendingDrafts.delete(itemId);
       lastInterceptedDuplicates = [];
       if (fileInput) {
@@ -312,25 +327,14 @@ export function openBatchImportFlow(store) {
   }
 
   function updateCommitButtonState() {
-    const hasAnyItems = Boolean(
-      plan && ((plan.pendingItems?.length || 0) > 0 || (plan.dayGroups?.length || 0) > 0),
-    );
-    fileLabelEl.textContent = hasAnyItems
-      ? '继续添加相册照片（保留已选）'
-      : '选择多张相册照片（不叠水印）';
-
-    if (parsing || committing || !plan) {
-      commitBtn.disabled = true;
-      return;
-    }
-    const activeDayCount = plan.dayGroups.filter(
-      (g) => g.conflictPolicy !== CONFLICT_POLICIES.SKIP,
-    ).length;
-    commitBtn.disabled = activeDayCount === 0;
-    commitBtn.textContent =
-      activeDayCount > 0
-        ? `一键确认入库（${activeDayCount} 天）`
-        : '一键确认入库';
+    if (removal && plan !== removal.after) removal = null;
+    undo.hidden = !removal || parsing || committing;
+    if (committing) return;
+    const activeDays = (plan?.dayGroups || []).filter(group => group.conflictPolicy !== CONFLICT_POLICIES.SKIP);
+    const photoCount = activeDays.reduce((sum, group) => sum + group.items.length, 0);
+    const pendingCount = plan?.pendingItems?.length || 0;
+    commitBtn.disabled = parsing || !activeDays.length;
+    commitBtn.innerHTML = `确认入库<span>${activeDays.length} 天 · ${photoCount} 张${pendingCount ? ` · ${pendingCount} 张待核对` : ''}</span>`;
   }
 
   function renderDupWarningBanner() {
@@ -392,11 +396,7 @@ export function openBatchImportFlow(store) {
     }
 
     if (!plan) {
-      contentBox.innerHTML = `
-        <div class="empty-state">
-          <p>选择多张打卡照片后，系统会自动按日期归档、识别上下班时间与地点，并检测跨夜班次。</p>
-        </div>
-      `;
+      contentBox.innerHTML = '<p class="batch-empty">点击「添加照片」开始导入</p>';
       updateCommitButtonState();
       return;
     }
@@ -473,12 +473,6 @@ export function openBatchImportFlow(store) {
                 ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" loading="lazy" decoding="async" />`
                 : `<div class="photo-placeholder" style="min-height:0;padding:4px;">无图</div>`
             }
-            ${
-              itemBlob
-                ? `<button type="button" class="photo-direct-save-btn" data-action="save-batch-photo" data-testid="btn-save-batch-photo" title="${escapeHtml(getPhotoSavePathLabel())}" aria-label="保存到相册">存相册</button>`
-                : ''
-            }
-            <button type="button" class="photo-delete-btn" data-action="delete-batch-photo" data-testid="delete-batch-photo" aria-label="删除照片">×</button>
           </div>
           <div class="batch-pending-meta">
             <strong class="batch-pending-filename">${escapeHtml(item.fileName || '未命名照片')}</strong>
@@ -493,6 +487,11 @@ export function openBatchImportFlow(store) {
                   ? `<div style="font-size:12px;color:var(--ink-muted);">${escapeHtml(item.locationStatus)}</div>`
                   : ''
             }
+            <details class="batch-pending-more">
+              <summary>照片选项</summary>
+              ${itemBlob ? `<button type="button" class="btn btn-secondary btn-sm" data-action="save-batch-photo" data-testid="btn-save-batch-photo" title="${escapeHtml(getPhotoSavePathLabel())}">保存到相册</button>` : ''}
+              <button type="button" class="btn btn-ghost btn-sm" data-action="delete-batch-photo" data-testid="delete-batch-photo">移除照片</button>
+            </details>
           </div>
         `;
 
@@ -656,13 +655,15 @@ export function openBatchImportFlow(store) {
       daysSection.className = 'batch-section';
       daysSection.dataset.testid = 'batch-days-section';
 
-      const heading = document.createElement('h3');
-      heading.style.fontSize = '14px';
-      heading.style.fontWeight = '700';
-      heading.textContent = `按日期自动归档（${plan.dayGroups.length} 天）`;
-      daysSection.appendChild(heading);
-
       for (const group of plan.dayGroups) {
+        const day = document.createElement('details');
+        day.className = 'batch-day';
+        day.open = !foldedDates.has(group.workDate);
+        day.ontoggle = () => {
+          if (!day.isConnected) return;
+          if (day.open) foldedDates.delete(group.workDate);
+          else foldedDates.add(group.workDate);
+        };
         const card = document.createElement('div');
         card.className = 'batch-card';
         card.dataset.workDate = group.workDate;
@@ -680,20 +681,31 @@ export function openBatchImportFlow(store) {
             ? '单卡待补'
             : '仅附件';
 
-        const cardHead = document.createElement('div');
-        cardHead.style.display = 'flex';
-        cardHead.style.alignItems = 'center';
-        cardHead.style.justifyContent = 'space-between';
-        cardHead.style.gap = '8px';
+        const cardHead = document.createElement('summary');
+        cardHead.className = 'batch-day-heading';
+        const [year, month, date] = group.workDate.split('-');
+        const dateLabel = store.getState().todayDate?.startsWith(year) ? `${Number(month)}月${Number(date)}日` : group.workDate;
+        cardHead.setAttribute('aria-label', `${group.workDate}，${group.items.length} 张`);
         cardHead.innerHTML = `
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <strong>${escapeHtml(group.workDate)} ${escapeHtml(formatChineseWeekday(group.workDate))}</strong>
-            ${!group.scheduledWorkday ? '<span class="tag tag-last">非应出勤</span>' : ''}
-            ${group.splitTwoSegments ? '<span class="tag tag-gps">两段上班</span>' : ''}
-          </div>
-          <span style="font-size:13px;font-weight:700;color:var(--primary);" data-testid="batch-day-total">${escapeHtml(previewLabel)}</span>
-        `;
-        card.appendChild(cardHead);
+          <strong>${escapeHtml(dateLabel)}</strong>
+          <small>${escapeHtml(formatChineseWeekday(group.workDate))} ${icons.next}</small>
+          <span data-testid="batch-day-total">${group.conflictPolicy === CONFLICT_POLICIES.SKIP ? '已跳过' : escapeHtml(previewLabel)}</span>`;
+        day.append(cardHead, card);
+
+        const daySettings = document.createElement('details');
+        daySettings.className = 'batch-day-settings';
+        daySettings.open = expandedSettings.has(group.workDate);
+        daySettings.ontoggle = () => {
+          if (!daySettings.isConnected) return;
+          if (daySettings.open) expandedSettings.add(group.workDate);
+          else expandedSettings.delete(group.workDate);
+        };
+        daySettings.innerHTML = '<summary>工时与午休设置</summary>';
+        if (!group.scheduledWorkday || group.splitTwoSegments) {
+          const note = document.createElement('small');
+          note.textContent = [!group.scheduledWorkday && '非应出勤', group.splitTwoSegments && '两段上班'].filter(Boolean).join(' · ');
+          daySettings.append(note);
+        }
 
         // Explicit lunch deduction & regular/overtime breakdown (Req 2)
         if (group.previewCalc) {
@@ -710,7 +722,7 @@ export function openBatchImportFlow(store) {
               ? `午休扣除 ${formatMinutesToChineseDuration(group.previewCalc.lunchDeductedMinutes)}`
               : '不扣午休';
           breakdownEl.textContent = `正常 ${formatMinutesToChineseDuration(group.previewCalc.regularMinutes)} · 加班 ${formatMinutesToChineseDuration(group.previewCalc.overtimeMinutes)} · ${lunchText}${segText}`;
-          card.appendChild(breakdownEl);
+          daySettings.appendChild(breakdownEl);
         }
 
         // Segment overlap error banner (Req 8)
@@ -744,12 +756,16 @@ export function openBatchImportFlow(store) {
         }
 
         // Existing record conflict policy selector (default: append_attachments)
+        const options = document.createElement('div');
+        options.className = 'batch-day-options';
+        const place = document.createElement('details');
+        place.className = 'batch-place';
+        place.innerHTML = `<summary>${icons.pin}<span>${escapeHtml(group.locationName || '添加地点')}</span>${icons.next}</summary>`;
+        options.append(place);
         if (group.hasExistingRecord) {
           const hasOvernightItem = group.items.some((it) => it.isOvernightMerged);
           const conflictRow = document.createElement('div');
-          conflictRow.className = 'form-row';
           conflictRow.innerHTML = `
-            <span class="form-label">当日已有记录，处理方式：</span>
             <select class="select" data-role="conflict-policy" aria-label="当日冲突处理方式">
               ${CONFLICT_POLICY_OPTIONS.map(
                 (opt) =>
@@ -771,7 +787,8 @@ export function openBatchImportFlow(store) {
               showToast(err?.message || '切换策略失败', 'error');
             }
           });
-          card.appendChild(conflictRow);
+          conflictRow.className = 'batch-conflict';
+          options.appendChild(conflictRow);
         }
 
         // Editable per-day recognized location row + candidate chips
@@ -800,6 +817,7 @@ export function openBatchImportFlow(store) {
               val,
               val.trim() ? 'manual' : 'empty',
             );
+            updateCommitButtonState();
           } catch {
             // ignore transient edit errors
           }
@@ -813,7 +831,11 @@ export function openBatchImportFlow(store) {
               val,
               val.trim() ? 'manual' : 'empty',
             );
-            renderPlan();
+            place.querySelector('summary span').textContent = val.trim() || '添加地点';
+            const tag = locRow.querySelector('.tag');
+            tag.className = val.trim() ? 'tag tag-manual' : 'tag tag-empty';
+            tag.textContent = val.trim() ? '手动填写' : '未填写';
+            updateCommitButtonState();
           } catch (err) {
             showToast(err?.message || '更新地点失败', 'error');
           }
@@ -845,7 +867,13 @@ export function openBatchImportFlow(store) {
           }
           locRow.appendChild(locChips);
         }
-        card.appendChild(locRow);
+        place.appendChild(locRow);
+        if (!group.hasExistingRecord) {
+          const mode = document.createElement('small');
+          mode.textContent = hasShiftRole ? '按照片生成打卡' : '仅附件';
+          options.append(mode);
+        }
+        card.appendChild(options);
 
         // Compact lunch preset pills + optional manual 2-segment split button (Req 2 & 8)
         if (
@@ -879,7 +907,7 @@ export function openBatchImportFlow(store) {
               }
             },
           });
-          card.appendChild(lunchBar.el);
+          daySettings.appendChild(lunchBar.el);
 
           const timedCount = group.items.filter(
             (it) => parseTimeToMinutes(it.time) !== null,
@@ -900,7 +928,7 @@ export function openBatchImportFlow(store) {
                 showToast(err?.message || '切换两段上班失败', 'error');
               }
             });
-            card.appendChild(splitBtn);
+            daySettings.appendChild(splitBtn);
           }
         }
 
@@ -915,7 +943,6 @@ export function openBatchImportFlow(store) {
           const itemBlob = item.photoData?.blob || item.blob || null;
           const hasValidTime = parseTimeToMinutes(item.time) !== null;
           const hasMultiTimes = Array.isArray(item.timeCandidates) && item.timeCandidates.length > 1;
-          const showInlineTimeAdjust = true;
           const showTimeCandidates = !hasValidTime || hasMultiTimes;
 
           const roleButtonsHtml = group.splitTwoSegments
@@ -932,48 +959,27 @@ export function openBatchImportFlow(store) {
                 <button type="button" class="pill${item.role === ITEM_ROLES.ATTACHMENT ? ' active' : ''}" data-role-val="${ITEM_ROLES.ATTACHMENT}">附件</button>
               `;
 
+          row.classList.add('batch-photo-entry');
           row.innerHTML = `
-            <div class="photo-thumb" style="cursor:pointer;" data-action="view-thumb">
-              ${
-                thumbUrl
-                  ? `<img src="${escapeHtml(thumbUrl)}" alt="${escapeHtml(item.fileName || '照片')}" loading="lazy" decoding="async" />`
-                  : `<div class="photo-placeholder" style="min-height:0;padding:4px;">无图</div>`
-              }
-              ${
-                itemBlob
-                  ? `<button type="button" class="photo-direct-save-btn" data-action="save-batch-photo" data-testid="btn-save-batch-photo" title="${escapeHtml(getPhotoSavePathLabel())}" aria-label="保存到相册">存相册</button>`
-                  : ''
-              }
-              <button type="button" class="photo-delete-btn" data-action="delete-batch-photo" data-testid="delete-batch-photo" aria-label="删除照片">×</button>
-            </div>
-            <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:6px;">
-              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                <span class="tag tag-empty">${escapeHtml(group.workDate)}</span>
-                <strong data-role="batch-item-time">${escapeHtml(hasValidTime ? item.time : '未识别时间')}</strong>
-                ${item.isOvernightMerged ? '<span class="tag tag-last">次日跨夜</span>' : ''}
-                <span style="font-size:12px;color:var(--ink-muted);word-break:break-all;">${escapeHtml(item.fileName || '相册图片')}</span>
+            <button type="button" class="photo-thumb" data-action="view-thumb" aria-label="预览 ${escapeHtml(item.fileName || '照片')}">
+              ${thumbUrl ? `<img src="${escapeHtml(thumbUrl)}" alt="" loading="lazy" decoding="async" />` : icons.photo}
+            </button>
+            <label class="batch-photo-time">
+              <strong data-role="batch-item-time">${escapeHtml(hasValidTime ? item.time : '待填时间')}</strong>
+              <input type="time" value="${escapeHtml(hasValidTime ? item.time : '')}" aria-label="手动调整拍摄时间" data-role="item-time-adjust" data-testid="batch-item-time-input" />
+            </label>
+            <div class="pill-group batch-photo-roles${group.splitTwoSegments ? ' split-roles' : ''}">${roleButtonsHtml}</div>
+            <details class="batch-photo-more">
+              <summary aria-label="照片选项">⋯</summary>
+              <div class="batch-photo-actions">
+                <small>${escapeHtml(item.fileName || '相册图片')}${item.isOvernightMerged ? ' · 次日跨夜' : ''}</small>
+                <label>归档日期 <input type="date" class="input batch-item-date-input" value="${escapeHtml(group.workDate)}" aria-label="修改照片归档日期" data-role="batch-item-date" data-testid="batch-item-date-input" /></label>
+                ${itemBlob ? `<button type="button" class="btn btn-secondary btn-sm" data-action="save-batch-photo" data-testid="btn-save-batch-photo" title="${escapeHtml(getPhotoSavePathLabel())}">保存到相册</button>` : ''}
+                <button type="button" class="btn btn-ghost btn-sm" data-action="delete-batch-photo" data-testid="delete-batch-photo">移除照片</button>
+                ${item.locationName || item.locationStatus ? `<small>${escapeHtml(item.locationName || item.locationStatus)}</small>` : ''}
               </div>
-              <div class="batch-item-date-row">
-                <span style="font-size:12px;color:var(--ink-muted);white-space:nowrap;">改归档日期</span>
-                <input type="date" class="input batch-item-date-input" value="${escapeHtml(group.workDate)}" aria-label="修改照片归档日期" data-role="batch-item-date" data-testid="batch-item-date-input" />
-              </div>
-              ${
-                item.locationName
-                  ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                      <span class="tag ${item.locationSource === 'gps' ? 'tag-gps' : 'tag-manual'}" data-role="batch-item-location">地点：${escapeHtml(item.locationName)}</span>
-                    </div>`
-                  : item.locationStatus
-                    ? `<div style="font-size:12px;color:var(--ink-muted);">${escapeHtml(item.locationStatus)}</div>`
-                    : ''
-              }
-              ${
-                !hasValidTime
-                  ? `<div class="batch-adjust-warn" data-testid="batch-item-time-unrecognized">${escapeHtml(UNRECOGNIZED_TIME_MESSAGE)}</div>`
-                  : ''
-              }
-              <div data-role="item-inline-adjust" style="${showInlineTimeAdjust ? 'display:flex;flex-direction:column;gap:6px;' : 'display:none;'}"></div>
-              <div class="pill-group">${roleButtonsHtml}</div>
-            </div>
+            </details>
+            ${!hasValidTime ? `<div class="batch-adjust-warn" data-testid="batch-item-time-unrecognized">${escapeHtml(UNRECOGNIZED_TIME_MESSAGE)}</div>` : ''}
           `;
 
           const itemDateInp = row.querySelector('[data-role="batch-item-date"]');
@@ -1033,51 +1039,29 @@ export function openBatchImportFlow(store) {
             handleRemoveItem(item.id);
           });
 
-          if (showInlineTimeAdjust) {
-            const adjustBox = row.querySelector('[data-role="item-inline-adjust"]');
-            if (showTimeCandidates && Array.isArray(item.timeCandidates) && item.timeCandidates.length > 0) {
-              const candChips = document.createElement('div');
-              candChips.className = 'candidate-chips';
-              for (const c of item.timeCandidates) {
-                const chip = document.createElement('button');
-                chip.type = 'button';
-                chip.className = `pill${item.time === c.value ? ' active' : ''}`;
-                chip.textContent = `${c.value} · ${formatCandidateSourcesLabel(c.sources, { isSecondary: Boolean(c.isSecondary) })}`;
-                chip.addEventListener('click', () => {
-                  handleInlineFieldUpdate(item.id, { time: c.value });
-                });
-                candChips.appendChild(chip);
-              }
-              adjustBox.appendChild(candChips);
+          const timeEditInp = row.querySelector('[data-role="item-time-adjust"]');
+          timeEditInp.addEventListener('change', () => {
+            const value = timeEditInp.value;
+            if (!value || parseTimeToMinutes(value) !== null) {
+              handleInlineFieldUpdate(item.id, { time: value || null });
             }
-
-            const timeEditRow = document.createElement('div');
-            timeEditRow.className = 'batch-item-date-row';
-            const timeEditLabel = document.createElement('span');
-            timeEditLabel.style.fontSize = '12px';
-            timeEditLabel.style.color = 'var(--ink-muted)';
-            timeEditLabel.style.whiteSpace = 'nowrap';
-            timeEditLabel.textContent = '改拍摄时间';
-
-            const timeEditInp = document.createElement('input');
-            timeEditInp.type = 'time';
-            timeEditInp.className = 'input batch-item-date-input';
-            timeEditInp.value = hasValidTime ? item.time : '';
-            timeEditInp.setAttribute('aria-label', '手动调整拍摄时间');
-            timeEditInp.dataset.role = 'item-time-adjust';
-            timeEditInp.dataset.testid = 'batch-item-time-input';
-            timeEditInp.addEventListener('change', () => {
-              const val = timeEditInp.value;
-              if (val === '' || parseTimeToMinutes(val) !== null) {
-                handleInlineFieldUpdate(item.id, { time: val || null });
-              }
-            });
-            timeEditRow.appendChild(timeEditLabel);
-            timeEditRow.appendChild(timeEditInp);
-            adjustBox.appendChild(timeEditRow);
+          });
+          if (showTimeCandidates && item.timeCandidates?.length) {
+            const candidates = document.createElement('div');
+            candidates.className = 'candidate-chips';
+            for (const candidate of item.timeCandidates) {
+              const chip = document.createElement('button');
+              chip.type = 'button';
+              chip.className = `pill${item.time === candidate.value ? ' active' : ''}`;
+              chip.textContent = `${candidate.value} · ${formatCandidateSourcesLabel(candidate.sources, { isSecondary: Boolean(candidate.isSecondary) })}`;
+              chip.onclick = () => handleInlineFieldUpdate(item.id, { time: candidate.value });
+              candidates.append(chip);
+            }
+            row.querySelector('.batch-photo-actions').append(candidates);
           }
 
           row.querySelectorAll('[data-role-val]').forEach((btn) => {
+            btn.setAttribute('aria-pressed', String(btn.dataset.roleVal === item.role));
             btn.addEventListener('click', () => {
               const nextRole = btn.dataset.roleVal;
               if (nextRole === item.role) return;
@@ -1094,7 +1078,8 @@ export function openBatchImportFlow(store) {
         }
 
         card.appendChild(itemsWrap);
-        daysSection.appendChild(card);
+        if (daySettings.children.length > 1) card.appendChild(daySettings);
+        daysSection.appendChild(day);
       }
 
       contentBox.appendChild(daysSection);
@@ -1253,6 +1238,7 @@ export function openBatchImportFlow(store) {
     }
 
     committing = true;
+    undo.hidden = true;
     commitBtn.disabled = true;
     commitBtn.textContent = '正在入库…';
 

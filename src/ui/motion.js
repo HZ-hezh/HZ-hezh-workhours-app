@@ -88,75 +88,108 @@ export function animateNavigation(page, origin, previous, next, render) {
   reveal.onfinish = () => { stop(); clear(); };
 }
 
-// Touch browsers may omit click after a swipe. Resolve taps on pointerup,
-// and leave mouse clicks and keyboard activation to the native button.
-// A stationary hold can open capture. A drag only navigates.
+// D: distribute the available width around a continuous selection position.
 export function bindDock(dock, select) {
   const buttons = [...dock.querySelectorAll('.tab-btn')];
-  let press;
-  let suppressTap = false;
-  const reset = () => {
-    clearTimeout(press?.timer);
-    dock.removeAttribute('data-dragging');
-    press?.target?.classList.remove('aimed');
-    press = null;
-  };
-  function aim({ clientX: x, clientY: y }) {
-    const { left, right, top, bottom } = press.bounds;
-    const target = x >= left && x <= right && y >= top - 24 && y <= bottom + 24
-      ? buttons.find((_, i) => x < press.edges[i]) || buttons.at(-1) : null;
-    if (press.target === target) return;
-    press.target?.classList.remove('aimed');
-    press.target = target;
-    target?.classList.add('aimed');
+  const currentIndex = () => buttons.findIndex(button => button.classList.contains('active'));
+  const clamp = value => Math.min(buttons.length - 1, Math.max(0, value));
+  let target = currentIndex(), position = target, velocity = 0;
+  let frame = 0, lastTime = 0, press;
+
+  function draw() {
+    buttons.forEach((button, index) => {
+      const weight = Math.max(0, 1 - Math.abs(index - position));
+      button.style.setProperty('--dock-weight', weight);
+      button.classList.toggle('dock-highlight', weight > .62);
+    });
   }
+
+  function tick(time) {
+    frame = 0;
+    const dt = lastTime ? Math.min(24, time - lastTime) / 1000 : .016;
+    lastTime = time;
+    velocity += ((target - position) * 220 - velocity * 27) * dt;
+    position = clamp(position + velocity * dt);
+    if (Math.abs(target - position) < .002 && Math.abs(velocity) < .02) {
+      position = target;
+      velocity = lastTime = 0;
+    } else {
+      frame = requestAnimationFrame(tick);
+    }
+    draw();
+  }
+
+  function sync() {
+    target = currentIndex();
+    if (reduced()) {
+      cancelAnimationFrame(frame);
+      frame = velocity = lastTime = 0;
+      position = target;
+      draw();
+    } else if (!frame && position !== target && !press?.dragging) {
+      frame = requestAnimationFrame(tick);
+    }
+  }
+
+  const point = event => clamp((event.clientX - press.rect.left - press.rect.width / 2) /
+    (press.rect.width * .278) + 1);
+  const inside = event => event.clientX >= press.rect.left && event.clientX <= press.rect.right &&
+    event.clientY >= press.rect.top && event.clientY <= press.rect.bottom;
+
+  function preview(value) {
+    if (reduced()) return;
+    cancelAnimationFrame(frame);
+    frame = velocity = lastTime = 0;
+    position = value;
+    draw();
+  }
+
+  function reset() {
+    clearTimeout(press?.timer);
+    press = null;
+    sync();
+  }
+
   dock.oncontextmenu = event => event.preventDefault();
   dock.onpointerdown = event => {
-    if (event.button || !event.isPrimary) return;
-    reset();
-    suppressTap = false;
-    const button = event.target.closest('.tab-btn') || dock;
-    button.setPointerCapture(event.pointerId);
-    press = { button, id: event.pointerId, start: event, latest: event };
+    if (event.button || !event.isPrimary || press) return;
+    const index = buttons.indexOf(event.target.closest('.tab-btn'));
+    press = { id: event.pointerId, index, x: event.clientX, y: event.clientY,
+      rect: dock.getBoundingClientRect(), dragging: false, moved: false };
+    if (index < 0) press.index = Math.round(point(event));
+    dock.setPointerCapture(event.pointerId);
     press.timer = setTimeout(() => {
-      suppressTap = true;
-      press.bounds = dock.getBoundingClientRect();
-      press.edges = buttons.map(b => b.getBoundingClientRect().right);
-      dock.dataset.dragging = '';
-      aim(press.latest);
-    }, 280);
+      press.dragging = true;
+      preview(press.index);
+    }, 235);
   };
   dock.onpointermove = event => {
-    if (event.pointerId !== press?.id) return;
-    if (Math.hypot(event.clientX - press.start.clientX, event.clientY - press.start.clientY) > 14) press.moved = true;
-    press.latest = event;
-    if (press.bounds) aim(event);
+    if (press?.id !== event.pointerId) return;
+    if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > 5) {
+      clearTimeout(press.timer);
+      press.moved = press.dragging = true;
+    }
+    if (press.dragging) preview(inside(event) ? point(event) : target);
   };
   dock.onpointerup = event => {
-    if (event.pointerId !== press?.id) return;
-    if (press.bounds) aim(event);
-    else if (Math.hypot(event.clientX - press.start.clientX, event.clientY - press.start.clientY) > 14) {
-      suppressTap = true;
-    }
-    const target = press.target;
-    const hold = target === press.button && !press.moved;
-    const tap = !suppressTap && event.pointerType === 'touch' && event.target.closest('.tab-btn');
+    if (press?.id !== event.pointerId) return;
+    const valid = inside(event);
+    const index = press.moved ? Math.round(point(event)) : press.index;
+    const held = press.dragging && !press.moved;
+    const tap = !press.moved;
     reset();
-    if (target) select(target, hold, hold);
-    else if (tap) {
-      suppressTap = true;
-      select(tap, true);
-    }
+    if (valid) select(buttons[index], tap, held);
   };
-  dock.onpointercancel = reset;
-  dock.onlostpointercapture = event => {
-    if (event.pointerId === press?.id) reset();
+  dock.onpointercancel = dock.onlostpointercapture = event => {
+    if (press?.id === event.pointerId) reset();
   };
   window.addEventListener('blur', reset);
   dock.onclick = event => {
     const button = event.target.closest('.tab-btn');
-    if (button && (!suppressTap || event.detail === 0)) select(button, true);
+    if (button && event.detail === 0) select(button, true, false);
   };
+  draw();
+  return sync;
 }
 
 export function animateNewProfile(start, button, name) {
@@ -177,7 +210,7 @@ export function animateNewProfile(start, button, name) {
     { duration: 300, delay: 360 });
 }
 
-export function animatePunchOpening(held) {
+export function animatePunchBurst(held) {
   const strength = held ? 1 : .34;
   if (reduced()) return;
   document.querySelector('.punch-fx')?.remove();
@@ -253,4 +286,20 @@ export function animatePunchOpening(held) {
     requestAnimationFrame(draw);
   };
   requestAnimationFrame(draw);
+}
+
+export function animatePunchSaved(started) {
+  if (reduced()) return;
+  document.querySelector('.punch-saved-glow')?.remove();
+  const glow = document.createElement('div');
+  glow.className = 'punch-saved-glow';
+  glow.setAttribute('aria-hidden', 'true');
+  glow.style.setProperty('--punch-glow', started ? '#7fd5ba8f' : '#6ab9d686');
+  document.body.append(glow);
+  const animation = glow.animate([
+    { opacity: 0, transform: 'scale(.36)' },
+    { opacity: 1, offset: .27 },
+    { opacity: 0, transform: 'scale(1.55)' },
+  ], { duration: 810, easing: 'ease-out' });
+  animation.onfinish = () => glow.remove();
 }
