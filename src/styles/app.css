@@ -3106,24 +3106,20 @@ button.cal-cell {
 }
 @media (prefers-reduced-motion: reduce) { html { transition: none; } }
 
-html[data-punch="active"] .app-shell[data-active-tab="home"] {
-  --page-background:
-    radial-gradient(ellipse at 16% 4%, #e5f3eb, transparent 55%),
-    radial-gradient(ellipse at 60% 100%, #b6ded0, #cce9df 28%, transparent 66%),
-    linear-gradient(145deg, #f9fbf9 8%, #f4f9f5 65%, #e5f3ed);
+html[data-punch="active"] .app-shell[data-active-tab="home"] { --punch-wash: #91ddc54d; }
+html[data-punch="complete"] .app-shell[data-active-tab="home"] { --punch-wash: #a2d6e054; }
+.app-shell[data-active-tab="settings"] {
+  --page-background: linear-gradient(155deg, #f0f6f5, #f7f8fa 48%, #f5f6f8);
 }
-html[data-punch="complete"] .app-shell[data-active-tab="home"] {
-  --page-background:
-    radial-gradient(ellipse at 12% 0%, #eff0f3, transparent 52%),
-    radial-gradient(ellipse at 83% 100%, #ecf0f1, transparent 50%),
-    linear-gradient(150deg, #fafafa, #fff 64%, #f4f6f5);
-}
-.capture-sheet .sheet-footer button {
-  touch-action: none;
-  user-select: none;
-  -webkit-user-select: none;
+.capture-sheet .sheet-footer, .capture-sheet .sheet-footer button,
+.punch-holding, .punch-holding *, .punch-vortex * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
   -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
 }
+.capture-sheet .sheet-footer button { touch-action: none; }
+.capture-sheet .sheet-footer button:focus:not(:focus-visible) { outline: none; }
 .capture-sheet .sheet-footer .punch-press:not(:disabled) {
   transform: scale(.98);
   background: #26332c;
@@ -3138,14 +3134,14 @@ html[data-punch="complete"] .app-shell[data-active-tab="home"] {
   pointer-events: none;
   overflow: hidden;
 }
-.punch-field { z-index: 1; }
+.punch-field { z-index: 1; bottom: 0; left: 50%; transform: translateX(-50%); width: min(100%, var(--app-max-width)); }
 .punch-field > div, .punch-vortex > canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
 }
-.punch-vortex { bottom: 0; z-index: 1; }
+.punch-vortex { inset: 0; z-index: 1; }
 .punch-vortex-capsule {
   position: absolute;
   top: 0;
@@ -3183,3 +3179,5 @@ html[data-punch="complete"] .app-shell[data-active-tab="home"] {
   position: relative;
   z-index: 2;
 }
+.sheet.punch-snapshot { width: 100%; height: 100%; max-height: none; animation: none; transform: none; }
+.punch-snapshot .sheet-footer button { visibility: hidden; }
