@@ -175,10 +175,9 @@ export function bindDock(dock, select) {
     if (press?.id !== event.pointerId) return;
     const valid = inside(event);
     const index = press.moved ? Math.round(point(event)) : press.index;
-    const held = press.dragging && !press.moved;
     const tap = !press.moved;
     reset();
-    if (valid) select(buttons[index], tap, held);
+    if (valid) select(buttons[index], tap);
   };
   dock.onpointercancel = dock.onlostpointercapture = event => {
     if (press?.id === event.pointerId) reset();
@@ -186,7 +185,7 @@ export function bindDock(dock, select) {
   window.addEventListener('blur', reset);
   dock.onclick = event => {
     const button = event.target.closest('.tab-btn');
-    if (button && event.detail === 0) select(button, true, false);
+    if (button && event.detail === 0) select(button, true);
   };
   draw();
   return sync;
@@ -208,98 +207,4 @@ export function animateNewProfile(start, button, name) {
   ], { duration: 610, easing: 'cubic-bezier(.22,.78,.19,1)' }).onfinish = () => dot.remove();
   button.animate([{ opacity: .15 }, { transform: 'scale(1.12)' }, { transform: 'none' }],
     { duration: 300, delay: 360 });
-}
-
-export function animatePunchBurst(held) {
-  const strength = held ? 1 : .34;
-  if (reduced()) return;
-  document.querySelector('.punch-fx')?.remove();
-  const canvas = document.createElement('canvas');
-  canvas.className = 'punch-fx';
-  canvas.setAttribute('aria-hidden', 'true');
-  const scale = Math.min(devicePixelRatio, 2);
-  canvas.width = innerWidth * scale;
-  canvas.height = innerHeight * scale;
-  document.body.append(canvas);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return canvas.remove();
-  ctx.scale(scale, scale);
-  const width = innerWidth;
-  const height = innerHeight;
-  const x = width / 2;
-  const size = held ? 1 : Math.min(.36, width / height * .58);
-  const colors = ['#ffe5a0', '#fff', '#ff923d', '#fff', '#ed2353', '#ffcf54'];
-  const sparks = Array.from({ length: Math.floor(42 + 378 * strength) }, () => ({
-    angle: Math.random() * Math.PI * 2, distance: Math.random() * 520 + 170,
-    scale: Math.random() * 1.4 + .14, spin: Math.random() * 14 - 7, delay: Math.random() * .12,
-  }));
-  const clamp = (t) => Math.min(1, Math.max(0, t));
-  const ease = (t) => 1 - (1 - clamp(t)) ** 3;
-  const smooth = (t) => clamp(t) ** 2 * (3 - 2 * clamp(t));
-  const circle = (y, r, color, line = 0) => {
-    ctx.beginPath();
-    ctx.arc(x, y, r, 0, 2 * Math.PI);
-    if (line) {
-      ctx.lineWidth = line;
-      ctx.strokeStyle = color;
-      ctx.stroke();
-    } else {
-      ctx.fillStyle = color;
-      ctx.fill();
-    }
-  };
-  const start = performance.now();
-  const draw = (now) => {
-    if (!canvas.isConnected) return;
-    const t = Math.max(0, now - start) / (615 + 785 * strength);
-    if (t >= 1) return canvas.remove();
-    ctx.clearRect(0, 0, width, height);
-    const y = height * (.89 - .44 * smooth(t / .31));
-    const radius = Math.hypot(width, height) * .92 * size *
-      Math.min(ease(t / .35), 1 - smooth((t - .56) / .44));
-    ctx.globalAlpha = 1 - smooth((t - .63) / .37);
-    const gradient = ctx.createRadialGradient(x - 30, y - 68, 0, x, y, Math.max(1, radius));
-    ['#ffba35', '#ff5720', '#ff243f', '#bc145b', '#ff7921', '#ffdead'].forEach((color, i) =>
-      gradient.addColorStop([0, .29, .63, .87, .96, 1][i], color));
-    circle(y, radius, gradient);
-    for (let j = 0; j < 4; j++) {
-      const phase = t - j * .073;
-      if (phase > 0 && phase < .48) {
-        circle(y, (35 + phase * 1180) * size, '#fff7d6', Math.max(.5, (1 - phase / .48) ** 3 * 10));
-      }
-    }
-    sparks.forEach((spark, i) => {
-      const age = t - spark.delay - (i % 2 ? .22 : 0);
-      if (age < 0 || age > .69) return;
-      const d = (22 + spark.distance * ease(age / .84)) * size;
-      ctx.save();
-      ctx.translate(x + Math.cos(spark.angle) * d,
-        height * (i % 2 ? .45 : .89) + Math.sin(spark.angle) * d - 120 * age + 475 * age ** 2);
-      ctx.rotate(spark.angle + spark.spin * age ** 2);
-      const k = spark.scale * size * (1 - age / .69);
-      ctx.scale(k, k);
-      ctx.fillStyle = colors[i % colors.length];
-      if (i % 4 === 0) ctx.fillRect(0, 0, 120 * (1 - age) ** 6, 2);
-      else ctx.fillRect(-10, -4, 20, 8 * Math.cos(age * spark.spin * 3));
-      ctx.restore();
-    });
-    requestAnimationFrame(draw);
-  };
-  requestAnimationFrame(draw);
-}
-
-export function animatePunchSaved(started) {
-  if (reduced()) return;
-  document.querySelector('.punch-saved-glow')?.remove();
-  const glow = document.createElement('div');
-  glow.className = 'punch-saved-glow';
-  glow.setAttribute('aria-hidden', 'true');
-  glow.style.setProperty('--punch-glow', started ? '#7fd5ba8f' : '#6ab9d686');
-  document.body.append(glow);
-  const animation = glow.animate([
-    { opacity: 0, transform: 'scale(.36)' },
-    { opacity: 1, offset: .27 },
-    { opacity: 0, transform: 'scale(1.55)' },
-  ], { duration: 810, easing: 'ease-out' });
-  animation.onfinish = () => glow.remove();
 }

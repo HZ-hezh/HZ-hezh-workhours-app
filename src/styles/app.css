@@ -3032,20 +3032,7 @@ button.cal-cell {
 }
 
 
-.punch-fx {
-  position: fixed;
-  inset: 0;
-  z-index: 2300;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-}
-
 .capture-sheet .sheet-footer[hidden] { display: none; }
-.punch-saved-glow {
-  position: fixed; inset: 0; z-index: 39; pointer-events: none;
-  background: radial-gradient(ellipse at 50% 86%, var(--punch-glow), transparent 65%);
-}
 .batch-import-sheet { max-height: 97dvh; background: #fff; border-radius: 24px 24px 0 0; }
 .batch-import-sheet .sheet-header { padding: 8px 10px 6px 19px; border-bottom: 1px solid #ededee; gap: 4px; }
 .batch-import-sheet .sheet-title { margin-right: auto; font-size: 19px; }
@@ -3118,3 +3105,81 @@ button.cal-cell {
   .batch-photo-roles .pill { padding-inline: 4px; }
 }
 @media (prefers-reduced-motion: reduce) { html { transition: none; } }
+
+html[data-punch="active"] .app-shell[data-active-tab="home"] {
+  --page-background:
+    radial-gradient(ellipse at 16% 4%, #e5f3eb, transparent 55%),
+    radial-gradient(ellipse at 60% 100%, #b6ded0, #cce9df 28%, transparent 66%),
+    linear-gradient(145deg, #f9fbf9 8%, #f4f9f5 65%, #e5f3ed);
+}
+html[data-punch="complete"] .app-shell[data-active-tab="home"] {
+  --page-background:
+    radial-gradient(ellipse at 12% 0%, #eff0f3, transparent 52%),
+    radial-gradient(ellipse at 83% 100%, #ecf0f1, transparent 50%),
+    linear-gradient(150deg, #fafafa, #fff 64%, #f4f6f5);
+}
+.capture-sheet .sheet-footer button {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.capture-sheet .sheet-footer .punch-press:not(:disabled) {
+  transform: scale(.98);
+  background: #26332c;
+  transition: transform 90ms, background 90ms;
+}
+.capture-sheet .sheet-footer [style*="--hold"] {
+  background: linear-gradient(100deg, #176b4d var(--hold), #171917 var(--hold));
+}
+.punch-field, .punch-vortex {
+  position: fixed;
+  top: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.punch-field { z-index: 1; }
+.punch-field > div, .punch-vortex > canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.punch-vortex { bottom: 0; z-index: 1; }
+.punch-vortex-capsule {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: grid;
+  place-items: center;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #17181a;
+  color: #fff;
+  box-shadow: 0 7px 22px #0a291f24;
+  transform-origin: top left;
+  backface-visibility: hidden;
+}
+.punch-vortex-capsule::before, .punch-vortex-capsule::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+.punch-vortex-capsule::before {
+  z-index: -1;
+  background: linear-gradient(120deg, #0c5744, #147b59 55%, #2ca878);
+  clip-path: inset(0 calc(100% - var(--charge, 0%)) 0 0 round 999px);
+}
+.punch-vortex-capsule::after {
+  box-shadow: inset 0 0 0 1.4px #b4ffe8, inset 0 0 14px #90ffda88;
+  opacity: var(--charge-alpha, 0);
+}
+.punch-vortex-capsule > * { grid-area: 1 / 1; }
+.punch-vortex-capsule span { font-size: 14px; font-weight: 690; white-space: nowrap; }
+.punch-vortex-capsule svg { width: 24px; height: 24px; }
+.app-shell:has(> .punch-field) > .page-content {
+  position: relative;
+  z-index: 2;
+}
