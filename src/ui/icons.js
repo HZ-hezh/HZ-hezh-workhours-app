@@ -13,5 +13,4 @@ export const icons = {
   camera: '<svg class="line-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M8 6l2-3h4l2 3h4q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V8q0-2 2-2ZM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0"/></svg>',
   close: '<svg class="line-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>',
   check: '<svg class="line-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></svg>',
-  finger: '<svg class="line-icon" aria-hidden="true" viewBox="0 0 40 40"><path d="M4 21C1 2 31 -4 36 16q1 5-1 10M7 26C5 16 10 8 20 8c8 0 14 6 12 18l-1 5M10 31c3-8-3-18 9-19 13-1 10 15 7 23M14 34c4-9-2-18 6-18 7 0 4 15 1 21M20 20q1 8-3 16"></path></svg>',
 };

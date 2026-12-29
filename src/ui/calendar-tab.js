@@ -2939,8 +2939,15 @@ export function renderCalendarTab(containerEl, store) {
         calViewState.year = Number(dateStr.slice(0, 4));
         calViewState.month = Number(dateStr.slice(5, 7));
         calViewState.lastSlideDir = null;
+        renderCalendarTab(containerEl, store);
+      } else if (!cell.classList.contains('selected')) {
+        const previous = gridEl.querySelector('.selected');
+        previous?.classList.remove('selected');
+        previous?.setAttribute('aria-pressed', 'false');
+        cell.classList.add('selected');
+        cell.setAttribute('aria-pressed', 'true');
+        renderSelection(dateStr);
       }
-      renderCalendarTab(containerEl, store);
       openDayDetailDrawer(store, dateStr);
     });
 
@@ -3073,27 +3080,30 @@ export function renderCalendarTab(containerEl, store) {
     <span><small>出勤天数</small><b>${monthSummary.completeDays}</b></span>
     <span><small>超标准时长</small><b>${formatDuration(aboveStandard)}</b></span>`;
 
-  const record = recordsByDate[selected];
-  const segments = record ? getRecordSegments(record) : [];
   const days = document.createElement('section');
   days.className = 'selected-day';
-  const detail = segments.filter((seg) => seg.clockIn || seg.clockOut).map((seg) => `
-    <div><span>上班　${escapeHtml(seg.clockIn || '--:--')}</span>
-      <span>下班　${escapeHtml(seg.clockOut || '--:--')}</span></div>`).join('');
-  const empty = record && deriveRecordStatus(record, nowMs) === RECORD_STATUS.NO_WORK ? '调休' : '暂无打卡记录';
-  days.innerHTML = `
-    <div class="day-heading"><strong>${month} 月 ${Number(selected.slice(8))} 日</strong>
-      <button data-testid="btn-open-timesheet">月度工时表 ›</button></div>
-    <button class="day-lines" data-testid="day-summary">${detail || empty}</button>
-    <div class="day-options">
-      <button class="glass-pill" data-action="edit-day">补录打卡</button>
-      <button class="glass-pill" data-action="comp-off">调休</button>
-      <button class="glass-pill" data-action="go-today">今天</button>
-    </div>`;
-  days.querySelector('[data-testid="btn-open-timesheet"]').onclick = openReport;
-  days.querySelector('.day-lines').onclick = days.querySelector('[data-action="edit-day"]').onclick =
-    () => openDayDetailDrawer(store, selected);
-  days.querySelector('[data-action="comp-off"]').onclick = () => openCompOffFlow(store, { workDate: selected });
-  days.querySelector('[data-action="go-today"]').onclick = goToday;
+  function renderSelection(selected) {
+    const record = recordsByDate[selected];
+    const segments = record ? getRecordSegments(record) : [];
+    const detail = segments.filter((seg) => seg.clockIn || seg.clockOut).map((seg) => `
+      <div><span>上班　${escapeHtml(seg.clockIn || '--:--')}</span>
+        <span>下班　${escapeHtml(seg.clockOut || '--:--')}</span></div>`).join('');
+    const empty = record && deriveRecordStatus(record, nowMs) === RECORD_STATUS.NO_WORK ? '调休' : '暂无打卡记录';
+    days.innerHTML = `
+      <div class="day-heading"><strong>${month} 月 ${Number(selected.slice(8))} 日</strong>
+        <button data-testid="btn-open-timesheet">月度工时表 ›</button></div>
+      <button class="day-lines" data-testid="day-summary">${detail || empty}</button>
+      <div class="day-options">
+        <button class="glass-pill" data-action="edit-day">补录打卡</button>
+        <button class="glass-pill" data-action="comp-off">调休</button>
+        <button class="glass-pill" data-action="go-today">今天</button>
+      </div>`;
+    days.querySelector('[data-testid="btn-open-timesheet"]').onclick = openReport;
+    days.querySelector('.day-lines').onclick = days.querySelector('[data-action="edit-day"]').onclick =
+      () => openDayDetailDrawer(store, selected);
+    days.querySelector('[data-action="comp-off"]').onclick = () => openCompOffFlow(store, { workDate: selected });
+    days.querySelector('[data-action="go-today"]').onclick = goToday;
+  }
+  renderSelection(selected);
   containerEl.append(days);
 }
