@@ -1,4 +1,4 @@
-import { animatePunchBurst, animatePunchSaved } from './motion.js';
+import { bindPunchConfirmation } from './punch-motion.js';
 import { icons } from './icons.js';
 import {
   formatLocalDate,
@@ -432,6 +432,7 @@ function openClockCaptureSheet(store, config) {
   let redrawSeq = 0;
   let closed = false;
   let submitting = false;
+  let confirmationMotion;
 
   // Gallery parsing state
   let parsedCandidates = null;
@@ -533,6 +534,7 @@ function openClockCaptureSheet(store, config) {
   const cleanupAllResources = () => {
     if (closed) return;
     closed = true;
+    confirmationMotion?.dispose();
     locationRequestSeq += 1;
     if (liveTimerId !== null) {
       window.clearInterval(liveTimerId);
@@ -814,7 +816,7 @@ function openClockCaptureSheet(store, config) {
     title,
     bodyEl,
     footerEl,
-    beforeClose: () => !submitting,
+    beforeClose: () => !submitting && !confirmationMotion?.isActive(),
     onClose: cleanupAllResources,
   });
 
@@ -2218,7 +2220,7 @@ function openClockCaptureSheet(store, config) {
     };
     cleanImage = null;
     sheet.close();
-    const replacement = openClockCaptureSheet(store, { ...next, held: config.held, transfer: draft });
+    const replacement = openClockCaptureSheet(store, { ...next, transfer: draft });
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       replacement.sheetEl.style.animation = 'none';
       replacement.backdropEl.style.animation = 'none';
@@ -2401,9 +2403,7 @@ function openClockCaptureSheet(store, config) {
           'success',
         );
       }
-      sheet.close();
-      animatePunchBurst(config.held);
-      animatePunchSaved(isStartMode);
+      return true;
     } catch (err) {
       showToast(formatSaveError(err), 'error', 3600);
       bodyEl.inert = false;
@@ -2412,15 +2412,12 @@ function openClockCaptureSheet(store, config) {
     }
   }
 
-  // A touch that opened the sheet may end over its confirm button.
-  let pressedHere = false;
-  submitBtn.onpointerdown = () => { pressedHere = true; };
-  submitBtn.onpointercancel = () => { pressedHere = false; };
-  submitBtn.onclick = event => {
-    if (event.detail > 0 && !pressedHere) return;
-    pressedHere = false;
-    submitPrimary();
-  };
+  confirmationMotion = bindPunchConfirmation({
+    sheet,
+    button: submitBtn,
+    photo: () => preparedPhoto?.blob,
+    submit: submitPrimary,
+  });
   syncPhotoConfirm();
 
   return sheet;
@@ -2437,7 +2434,6 @@ export function openClockInFlow(store, options = {}) {
   }
   const todayDate = options.workDate || formatLocalDate(new Date(getLiveNowMs(store)));
   return openClockCaptureSheet(store, {
-    held: options.held,
     mode: 'clock_in',
     title: '上班打卡',
     purpose: 'clock_in',
@@ -2450,7 +2446,7 @@ export function openClockInFlow(store, options = {}) {
  * Opens the '+ 再加一段' sheet for adding segment 2+ to an already completed shift on the same day.
  * Blocked whenever any shift is still active.
  */
-export function openAddSegmentFlow(store, { targetRecord = null, held } = {}) {
+export function openAddSegmentFlow(store, { targetRecord = null } = {}) {
   const state = store.getState();
   if (state.activeScan?.activeCount > 0 || state.activeScan?.hasConflict) {
     showToast('当前已有进行中的班次，请先完成下班打卡后再添加新一段', 'warning');
@@ -2465,7 +2461,6 @@ export function openAddSegmentFlow(store, { targetRecord = null, held } = {}) {
   }
   const nextIndex = getRecordSegments(resolved).length + 1;
   return openClockCaptureSheet(store, {
-    held,
     mode: 'add_segment',
     title: `再加一段上班（第 ${nextIndex} 段）`,
     purpose: 'clock_in',
@@ -2481,9 +2476,9 @@ export function openAddSegmentFlow(store, { targetRecord = null, held } = {}) {
  *   1) 先补上班时间
  *   2) 仅记下班卡（标缺卡）
  */
-export async function openClockOutFlow(store, { targetRecord = null, held } = {}) {
+export async function openClockOutFlow(store, { targetRecord = null } = {}) {
   const config = await resolveClockOutConfig(store, targetRecord);
-  return config ? openClockCaptureSheet(store, { ...config, held }) : null;
+  return config ? openClockCaptureSheet(store, config) : null;
 }
 
 async function resolveClockOutConfig(store, targetRecord, selectedDate) {
@@ -2571,6 +2566,7 @@ export function openCompOffFlow(store, options = {}) {
   let workDate = options.workDate || formatLocalDate(new Date(getLiveNowMs(store)));
   let note = options.note || '';
   let submitting = false;
+  let confirmationMotion;
   let closed = false;
   let unsubscribe = null;
 

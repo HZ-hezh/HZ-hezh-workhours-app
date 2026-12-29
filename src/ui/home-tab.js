@@ -379,14 +379,14 @@ export function renderHomeTab(containerEl, store) {
   containerEl.append(tools);
 }
 
-export function punchToday(store, held) {
+export function punchToday(store) {
   const state = store.getState();
   if (state.activeScan?.hasConflict) return openConflictRepairSheet(store);
-  if (state.activeScan?.activeCount === 1) return openClockOutFlow(store, { held });
+  if (state.activeScan?.activeCount === 1) return openClockOutFlow(store);
   const now = getLiveNowMs(store, state);
   const record = state.recordsByDate?.[formatLocalDate(new Date(now))];
   if (record && deriveRecordStatus(record, now) === RECORD_STATUS.COMPLETE) {
-    return openAddSegmentFlow(store, { targetRecord: record, held });
+    return openAddSegmentFlow(store, { targetRecord: record });
   }
-  return openClockInFlow(store, { held });
+  return openClockInFlow(store);
 }

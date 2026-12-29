@@ -454,12 +454,12 @@ async function bootstrap() {
 
   const homeButton = tabBtns.find((btn) => btn.dataset.tab === 'home');
   rootEl.querySelector('[data-role="back"]').onclick = () => navigate('home', homeButton);
-  syncDock = bindDock(rootEl.querySelector('.tab-bar'), (btn, tap, held) => {
+  syncDock = bindDock(rootEl.querySelector('.tab-bar'), (btn, tap) => {
     if (document.querySelector('.sheet-backdrop, .modal-backdrop')) return;
     const next = btn.dataset.tab;
     const punch = tap && next === 'home' && activeTab === 'home' && destination === 'home';
     navigate(next, btn);
-    if (punch) punchToday(store, held);
+    if (punch) punchToday(store);
   });
 
   store.subscribe(() => {
