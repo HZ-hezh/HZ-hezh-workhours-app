@@ -1,423 +1,251 @@
-import { createReviewVortex, snapshotReview, smooth } from './punch-vortex.js';
+import { clamp, smooth, snapshotReview, createReviewVortex } from './punch-vortex.js';
 
-const HOLD_DELAY = 220;
-const TRAVEL_MS = 1200;
-const RIPPLE_MS = 2450;
-const RELEASE_MS = 1550;
-const clamp = (p) => Math.max(0, Math.min(1, p));
-const px = (value) => Math.max(0, value).toFixed(1) + 'px';
-const chargeColors = ['#72cbae10', '#4aaf8738', '#91dbba55', '#f1fff0be', '#c7f9dc4a'];
-const inColors = ['#39a98429', '#087e6199', '#3dc39bcc', '#ebfff1f4', '#9cebc78a'];
-const outColors = ['#93bba824', '#588d7c60', '#a6d1b9ad', '#f5fff8e0', '#d1f0dd68'];
-let stopSuccess = null;
-
-function createField(shell, dockIcon, background = '') {
-  const { left, width } = shell.getBoundingClientRect();
-  const height = innerHeight;
-  const box = dockIcon.getBoundingClientRect();
-  const x = box.left - left + box.width / 2;
-  const y = box.top + box.height / 2;
-  const origin = 'circle at ' + x + 'px ' + y + 'px';
-  const radius = Math.hypot(Math.max(x, width - x), Math.max(y, height - y));
-  const field = document.createElement('div');
-  const base = document.createElement('div');
-  const wave = document.createElement('div');
-  const wake = document.createElement('div');
-  const glow = document.createElement('div');
-  const veil = document.createElement('div');
-  field.className = 'punch-field';
-  field.setAttribute('aria-hidden', 'true');
-  Object.assign(field.style, { left: left + 'px', width: width + 'px', height: height + 'px' });
-  base.style.backgroundImage = background || 'none';
-  base.style.backgroundColor = background ? '#fafafa' : 'transparent';
-  const ellipse = (size) => 'ellipse ' + size + ' at ' + x + 'px ' + y + 'px';
-  glow.style.backgroundImage = 'radial-gradient(' + ellipse('170px 120px') + ',#38bf9370,#a9efd344 58%,transparent 85%)';
-  veil.style.backgroundImage = 'radial-gradient(ellipse at 22% 82%,#20c09066,transparent 55%),' +
-    'radial-gradient(ellipse at 76% 40%,#d5ffee99,transparent 60%)';
-  for (const layer of [wave, wake, glow, veil]) layer.style.opacity = 0;
-  field.append(base, veil, wake, wave, glow);
-  shell.prepend(field);
-
-  let targets = [];
-  function clearTargets() {
-    for (const { el, translate, scale } of targets) {
-      el.style.translate = translate;
-      el.style.scale = scale;
-    }
-    targets = [];
-  }
-
+const travel = 1200;
+let stopSuccess;
+function fieldFor(shell, dock, background = '') {
+  shell.insertAdjacentHTML('afterbegin', '<div class="punch-field" aria-hidden="true"><div></div><div></div></div>');
+  const field = shell.firstElementChild;
+  const [base, wave] = field.children;
+  base.style.backgroundImage = background;
+  const box = dock.getBoundingClientRect(), bounds = field.getBoundingClientRect();
+  const x = box.x + box.width / 2, y = box.y + box.height / 2;
+  const origin = `circle at ${x - bounds.x}px ${y}px`;
+  const max = Math.hypot(Math.max(x - bounds.x, bounds.right - x), Math.max(y, bounds.height - y));
+  const targets = [...shell.querySelectorAll('.app-header,.punch-face > *,.punch-tools,.tab-btn:not([data-tab=home])')]
+    .map(el => {
+      const r = el.getBoundingClientRect(), dx = r.x + r.width / 2 - x, dy = r.y + r.height / 2 - y;
+      const strength = el.matches('.punch-time') ? 17.2 : el.matches('.tab-btn') ? 11.5 : 13.5;
+      return { el, dx, dy, strength, distance: Math.max(1, Math.hypot(dx, dy)) };
+    });
+  const release = Boolean(background);
+  const colors = !release ? ['#72cbae10','#4aaf8738','#91dbba55','#f1fff0be','#c7f9dc4a']
+    : shell.dataset.mode === '1' ? ['#39a98429','#087e6199','#3dc39bcc','#ebfff1f4','#9cebc78a']
+      : ['#93bba824','#588d7c60','#a6d1b9ad','#f5fff8e0','#d1f0dd68'];
+  const gradient = (stops, palette) => `radial-gradient(${origin},${stops.map((v,i) =>
+    (palette[i] || 'transparent') + ' ' + Math.max(0,v).toFixed(1) + 'px').join(',')})`;
   return {
-    viewport: { left, width, height },
-    prepareTargets() {
-      clearTargets();
-      targets = [...shell.querySelectorAll('.app-header,.punch-date,.punch-time,.punch-status,' +
-        '.punch-place,.punch-stats,.punch-tools,.tab-btn:not([data-tab="home"])')].map((el) => {
-        const rect = el.getBoundingClientRect();
-        const dx = rect.left - left + rect.width / 2 - x;
-        const dy = rect.top + rect.height / 2 - y;
-        const d = Math.hypot(dx, dy);
-        const strength = el.classList.contains('punch-time') ? 17.2
-          : el.classList.contains('tab-btn') ? 11.5 : 13.5;
-        return { el, d, dx: dx / Math.max(1, d), dy: dy / Math.max(1, d), strength,
-          translate: el.style.translate, scale: el.style.scale };
-      });
-    },
-    fade(p) {
-      base.style.opacity = 1 - p;
-    },
-    draw(t, power, colors, release) {
+    draw(t, power = 1) {
       const p = 1 - (1 - t) ** (release ? 1.35 : 1.13);
-      const r = p * (radius + (release ? 216 : 180));
+      const radius = p * (max + (release ? 216 : 180));
       const spread = release ? 82 + 46 * p : 44 + 36 * p;
-      const trail = spread * (release ? 1.03 : 1.05);
-      const lead = spread * (release ? .49 : .60);
-      const a = r - trail;
-      const fade = smooth(t / (release ? .065 : .09)) * smooth((1 - t) / (release ? .16 : .22));
-      const waveStops = release ? [.77, .46, .13, .10, .52] : [.75, .44, .12, .10, .55];
-      const offsets = [r - trail * waveStops[0], r - trail * waveStops[1], r - trail * waveStops[2],
-        r + lead * waveStops[3], r + lead * waveStops[4]];
-      wave.style.backgroundImage = 'radial-gradient(' + origin + ',transparent ' + px(a) +
-        ',' + colors.map((color, i) => color + ' ' + px(offsets[i])).join(',') +
-        ',transparent ' + px(r + lead) + ')';
-      const s = release ? [100, 78, 43, 12, 29] : [85, 68, 42, 8, 24];
-      wake.style.backgroundImage = 'radial-gradient(' + origin + ',transparent ' + px(a - s[0]) +
-        ',#49b18b18 ' + px(a - s[1]) + ',#63cb9e67 ' + px(a - s[2]) + ',#e5fff09c ' +
-        px(a - s[3]) + ',transparent ' + px(a + s[4]) + ')';
-      wave.style.opacity = fade * power * (release ? 1 : .62);
-      wake.style.opacity = fade * power * (release ? .86 * smooth(t / .14) : .28);
-      if (release) {
-        const solid = px(r - trail * .97);
-        const edge = px(r + lead * .95);
-        base.style.maskImage = 'radial-gradient(' + origin + ',transparent ' + solid + ',#000 ' + edge + ')';
-        base.style.webkitMaskImage = base.style.maskImage;
-        glow.style.opacity = .67 * (1 - t) ** 5;
-        veil.style.opacity = fade * .17;
-        veil.style.maskImage = 'radial-gradient(' + origin + ',#000,transparent ' + edge + ')';
-        veil.style.webkitMaskImage = veil.style.maskImage;
-      }
-      for (const item of targets) {
-        const delta = (item.d - r) / (spread * (release ? .69 : .74));
-        const amplitude = smooth(1 - Math.abs(delta) / 1.8) * Math.exp(-.85 * delta ** 2) *
-          Math.min(1, t * 17) * power * (release ? 1 : .28);
-        const shift = item.strength * amplitude;
-        item.el.style.translate = amplitude < .001 ? item.translate :
-          (item.dx * shift).toFixed(2) + 'px ' + (item.dy * shift).toFixed(2) + 'px';
-        item.el.style.scale = amplitude < .001 ? item.scale : (1 + .02 * amplitude).toFixed(4);
+      const trail = spread * (release ? 1.03 : 1.05), lead = spread * (release ? .49 : .60);
+      const a = radius - trail;
+      const crest = gradient([a, radius - .77 * trail, radius - .46 * trail, radius - .13 * trail,
+        radius + .1 * lead, radius + .52 * lead, radius + lead], [null, ...colors]);
+      const wake = gradient([a - 100, a - 78, a - 43, a - 12, a + 29],
+        [null, '#49b18b15', '#63cb9e58', '#e5fff086']);
+      wave.style.backgroundImage = crest + ',' + wake;
+      wave.style.opacity = power * smooth(t / .065) * smooth((1 - t) / .16) * (release ? 1 : .62);
+      if (release) base.style.maskImage = gradient([radius - .97 * trail, radius + .95 * lead], [null,'black']);
+      for (const { el, distance, dx, dy, strength } of targets) {
+        const delta = (distance - radius) / (spread * .69);
+        const amp = smooth(1 - Math.abs(delta) / 1.8) * Math.exp(-.85 * delta ** 2)
+          * Math.min(1, t * 17) * power * (release ? 1 : .28);
+        const shift = strength * amp / distance;
+        el.style.translate = amp ? `${dx * shift}px ${dy * shift}px` : '';
+        el.style.scale = amp ? 1 + .02 * amp : '';
       }
     },
-    dispose() {
-      clearTargets();
+    clear() {
+      for (const { el } of targets) el.style.translate = el.style.scale = '';
       field.remove();
     },
+    base,
   };
 }
 
-function releaseField(field, shell, dockIcon, held, reduced) {
+function celebrate(shell, dock, background, held, reduced) {
+  const field = fieldFor(shell, dock, background);
+  const impact = dock.animate([{scale:.94}, {scale:1.065,offset:.38}, {scale:1}], 330);
   const start = performance.now();
-  const duration = held ? RELEASE_MS : 320;
-  const colors = document.documentElement.dataset.punch === 'active' ? inColors : outColors;
-  const impact = dockIcon.animate([
-    { scale: .94 }, { scale: 1.065, offset: .38 }, { scale: 1 },
-  ], { duration: 330, easing: 'cubic-bezier(.18,.75,.32,1)' });
-  const controller = new AbortController();
   let frame;
   function finish() {
+    if (stopSuccess !== finish) return;
     cancelAnimationFrame(frame);
-    controller.abort();
     impact.cancel();
-    field.dispose();
-    if (stopSuccess === finish) stopSuccess = null;
+    field.clear();
+    window.removeEventListener('resize', finish);
+    document.removeEventListener('visibilitychange', finish);
+    stopSuccess = null;
   }
   function tick(now) {
-    if (reduced.matches || shell.dataset.activeTab !== 'home') return finish();
-    const t = clamp((now - start) / duration);
-    if (t === 1) return finish();
-    if (held) field.draw(t, 1, colors, true);
-    else field.fade(1 - (1 - t) ** 2);
+    const t = clamp((now - start) / 1550);
+    if (t === 1 || reduced.matches || shell.dataset.activeTab !== 'home') return finish();
+    field.draw(t);
     frame = requestAnimationFrame(tick);
   }
-  if (held) field.prepareTargets();
   stopSuccess = finish;
-  window.addEventListener('resize', finish, { signal: controller.signal });
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) finish();
-  }, { signal: controller.signal });
-  frame = requestAnimationFrame(tick);
+  window.addEventListener('resize', finish);
+  document.addEventListener('visibilitychange', finish);
+  if (held) frame = requestAnimationFrame(tick);
+  else field.base.animate([{opacity:1},{opacity:0}], {duration:320,easing:'ease-out'}).onfinish = finish;
 }
 
 export function bindPunchConfirmation({ sheet, button, photo, submit }) {
-  const shell = document.querySelector('.app-shell[data-active-tab="home"]');
-  const dockIcon = shell?.querySelector('[data-tab="home"] .tab-icon');
-  const capture = sheet.backdropEl;
+  stopSuccess?.();
+  const shell = document.querySelector('.app-shell[data-active-tab=home]');
+  const dock = shell?.querySelector('[data-tab=home] .tab-icon');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   const listeners = new AbortController();
-  const { signal } = listeners;
-  let gesture = null;
-  let pendingTimer;
-  let warmTimer;
-  let frame;
-  let generation = 0;
-  let texture = null;
-  let motion = null;
-  let ripple = null;
-  let disposed = false;
-  let saving = false;
-  let interrupted = false;
-  let confirmPointer = false;
-  let savingField = null;
-
-  stopSuccess?.();
-
+  const on = (el, type, handler, capture = false) =>
+    el.addEventListener(type, handler, { capture, signal: listeners.signal });
+  const { sheetEl, bodyEl, backdropEl } = sheet;
+  let gesture, texture, timer, frame, ripple, render, warmTimer;
+  let saving = false, revision = 0;
   function warm() {
-    const version = ++generation;
-    texture = null;
+    if (gesture || saving) return;
     clearTimeout(warmTimer);
-    if (!dockIcon || !photo() || reduced.matches || disposed || motion) return;
+    texture = null;
+    const current = ++revision;
+    if (!dock || !photo() || reduced.matches) return;
     warmTimer = setTimeout(async () => {
-      try {
-        const next = await snapshotReview(sheet, button);
-        if (version === generation && !disposed) texture = next;
-      } catch {
-        // The gesture can still use the live surface when SVG rasterization fails.
-      }
-    }, 55);
+      const image = await snapshotReview(sheet).catch(() => null);
+      if (current === revision) texture = image;
+    }, 30);
   }
-  // Mutations of the live review, including a replaced preview, invalidate its
-  // texture. The observer never watches the animation layers or footer styling.
   const observer = new MutationObserver(warm);
-  observer.observe(sheet.bodyEl, { subtree: true, childList: true, characterData: true, attributes: true });
-  for (const name of ['input', 'change', 'scroll', 'load']) {
-    sheet.bodyEl.addEventListener(name, warm, { signal, capture: true });
-  }
+  observer.observe(bodyEl, { subtree:true, childList:true, attributes:true, characterData:true });
+  for (const type of ['input','change','scroll','load']) on(bodyEl, type, warm, true);
+  warm();
 
-  function restore() {
-    clearTimeout(pendingTimer);
+  function stopCharge() {
+    clearTimeout(timer);
     cancelAnimationFrame(frame);
-    const previous = gesture;
+    ripple?.clear();
+    ripple = null;
+  }
+  function reset() {
+    stopCharge();
+    if (dock) shell.style.backgroundImage = '';
     gesture = null;
-    if (previous?.id != null && capture.hasPointerCapture(previous.id)) {
-      capture.releasePointerCapture(previous.id);
-    }
+    render?.(0);
+    render = null;
+    backdropEl.querySelector('.punch-vortex')?.remove();
+    backdropEl.classList.remove('punch-holding');
     button.classList.remove('punch-press');
     button.style.removeProperty('--hold');
-    motion?.dispose();
-    ripple?.dispose();
-    motion = ripple = null;
   }
-
-  function render(p) {
-    if (motion) motion.render(p);
-    else if (reduced.matches) button.style.setProperty('--hold', p * 100 + '%');
-  }
-
-  function reverse(immediate = false) {
-    if (!gesture) return;
-    clearTimeout(pendingTimer);
-    cancelAnimationFrame(frame);
+  function advance(now) {
     const g = gesture;
-    g.phase = 'returning';
-    if (g.id != null && capture.hasPointerCapture(g.id)) capture.releasePointerCapture(g.id);
-    ripple?.dispose();
-    ripple = null;
-    if (immediate || reduced.matches || g.p <= 0) return restore();
-    const start = performance.now();
-    const from = g.p;
-    function back(now) {
-      g.p = clamp(from - (now - start) / TRAVEL_MS);
-      render(g.p);
-      if (g.p > 0) frame = requestAnimationFrame(back);
-      else {
-        restore();
-        if (!texture) warm();
-      }
-    }
-    frame = requestAnimationFrame(back);
+    g.p = clamp(g.p + (g.inside ? 1 : -1) * Math.max(0, now - g.last) / travel);
+    g.last = Math.max(now, g.last);
   }
-
-  function step(g, now) {
-    g.p = clamp(g.p + (g.inside ? 1 : -1) * Math.max(0, now - g.last) / TRAVEL_MS);
-    g.last = Math.max(g.last, now);
-  }
-
-  function activate(g) {
-    if (gesture !== g || g.phase !== 'pending') return;
-    clearTimeout(pendingTimer);
-    g.phase = 'holding';
-    button.classList.remove('punch-press');
-    if (!reduced.matches && dockIcon) {
-      ripple = createField(shell, dockIcon);
-      ripple.prepareTargets();
-      motion = createReviewVortex({ sheet, button, dockIcon, viewport: ripple.viewport, texture });
-    }
-    g.last = g.started = performance.now();
-    let rippleLast = -Infinity;
-    function tick(now) {
-      step(g, now);
-      render(g.p);
-      if (ripple && now - rippleLast >= 32) {
-        rippleLast = now;
-        const t = ((now - g.started) % RIPPLE_MS) / RIPPLE_MS;
-        const intensity = smooth((g.p - .12) / .7) * (g.inside ? 1 : .4);
-        ripple.draw(t, intensity, chargeColors, false);
-      }
-      frame = requestAnimationFrame(tick);
+  function tick(now) {
+    const g = gesture;
+    advance(now);
+    if (g.returning && !g.p) return reset();
+    render(g.p);
+    if (ripple && now - g.waveTime >= 32) {
+      g.waveTime = now;
+      ripple.draw(((now - g.start) % 2450) / 2450, smooth((g.p - .12) / .7) * (g.inside ? 1 : .4));
     }
     frame = requestAnimationFrame(tick);
   }
-
-  async function commit(held) {
-    if (saving || disposed) return;
-    saving = true;
-    interrupted = false;
-    cancelAnimationFrame(frame);
-    ripple?.dispose();
-    ripple = null;
+  function activate() {
+    clearTimeout(timer);
     button.classList.remove('punch-press');
-    button.style.removeProperty('--hold');
-    if (!reduced.matches && dockIcon) {
-      savingField = createField(shell, dockIcon, getComputedStyle(shell).backgroundImage);
-    }
-
+    if (!reduced.matches) ripple = fieldFor(shell, dock);
+    render = reduced.matches ? t => button.style.setProperty('--hold', t * 100 + '%')
+      : createReviewVortex(sheet, button, dock, texture);
+    gesture.start = gesture.last = performance.now();
+    frame = requestAnimationFrame(tick);
+  }
+  function cancel() {
+    if (!gesture || saving || gesture.returning) return;
+    if (!gesture.p || reduced.matches) return reset();
+    gesture.returning = true;
+    gesture.inside = false;
+    gesture.last = performance.now();
+    stopCharge();
+    frame = requestAnimationFrame(tick);
+  }
+  function begin(event = {}) {
+    if (gesture || saving || button.disabled || backdropEl.inert) return false;
+    gesture = { id:event.pointerId, key:event.key, x:event.clientX, y:event.clientY,
+      p:0, inside:true, waveTime:-Infinity };
+    backdropEl.classList.add('punch-holding');
+    button.classList.add('punch-press');
+    if (photo() && dock) timer = setTimeout(activate, 220);
+    return true;
+  }
+  function move(event) {
+    const g = gesture;
+    if (g?.id !== event.pointerId || g.returning || saving) return;
+    if (render) advance(performance.now());
+    const distance = Math.hypot(event.clientX - g.x, event.clientY - g.y);
+    if (distance > 29) g.left = true;
+    if (!g.inside && distance < 21 && !render && photo() && dock) activate();
+    g.inside = g.inside ? distance <= 29 : distance < 21;
+  }
+  async function release(event) {
+    if (event) move(event);
+    const g = gesture;
+    if (!g || g.returning || saving) return;
+    const held = Boolean(render);
+    if (held && !event) advance(performance.now());
+    if (!g.inside || (held ? g.p < 1 : g.left)) return cancel();
+    saving = true;
+    stopCharge();
+    render?.(1);
+    button.classList.remove('punch-press');
+    const background = dock && !reduced.matches && getComputedStyle(shell).backgroundImage;
+    if (background) shell.style.backgroundImage = background;
     let saved;
     try {
       saved = await submit();
     } finally {
       if (!saved) {
-        savingField?.dispose();
-        savingField = null;
+        if (dock) shell.style.backgroundImage = '';
         saving = false;
-        reverse(interrupted);
-        if (!gesture) restore();
+        cancel();
         warm();
       }
     }
-    if (!saved || disposed) return;
-    if (savingField && !held && !interrupted) {
-      const timing = { duration: 220, easing: 'cubic-bezier(.22,.75,.25,1)', fill: 'forwards' };
-      const animation = sheet.sheetEl.animate([
-        { transform: 'translateY(0) scale(1)', opacity: 1 },
-        { transform: 'translateY(42px) scale(.86)', opacity: 0 },
-      ], timing);
-      capture.animate([{ backgroundColor: getComputedStyle(capture).backgroundColor },
-        { backgroundColor: 'transparent' }], timing);
-      await animation.finished.catch(() => {});
+    if (!saved || listeners.signal.aborted) return;
+    if (!held && background && gesture) {
+      const timing = { duration:220, easing:'cubic-bezier(.22,.75,.25,1)', fill:'forwards' };
+      backdropEl.animate([{backgroundColor:'transparent'}], timing);
+      await sheetEl.animate([{transform:'translateY(42px) scale(.86)',opacity:0}], timing).finished.catch(() => {});
     }
-    const field = savingField;
-    savingField = null;
+    const animate = gesture && background && !reduced.matches && shell.dataset.activeTab === 'home';
     sheet.close();
-    if (field && !interrupted && !reduced.matches && shell.dataset.activeTab === 'home') {
-      releaseField(field, shell, dockIcon, held, reduced);
-    } else field?.dispose();
+    if (animate) celebrate(shell, dock, background, held, reduced);
   }
 
-  function begin(event) {
-    if (disposed || saving || gesture || button.disabled || capture.inert) return false;
-    const g = { id: event?.pointerId, key: event?.key, x: event?.clientX, y: event?.clientY,
-      p: 0, phase: 'pending', inside: true, outside: false };
-    gesture = g;
-    if (!photo() || !dockIcon) return true;
-    button.classList.add('punch-press');
-    pendingTimer = setTimeout(() => activate(g), HOLD_DELAY);
-    return true;
-  }
-
-  function move(event) {
-    const g = gesture;
-    if (!g || g.id !== event.pointerId || !['pending', 'holding'].includes(g.phase)) return;
-    const distance = Math.hypot(event.clientX - g.x, event.clientY - g.y);
-    if (g.phase === 'holding') step(g, performance.now());
-    if (g.inside && distance > 29) {
-      g.inside = false;
-      g.outside = true;
-    } else if (!g.inside && distance < 21) {
-      g.inside = true;
-      if (g.phase === 'pending') activate(g);
-    }
-  }
-
-  function release() {
-    const g = gesture;
-    if (g.phase === 'holding') step(g, performance.now());
-    const held = g.phase === 'holding' && g.inside && g.p === 1;
-    const tap = g.phase === 'pending' && g.inside && !g.outside;
-    if (!held && !tap) return reverse();
-    clearTimeout(pendingTimer);
-    g.phase = 'saving';
-    if (g.id != null && capture.hasPointerCapture(g.id)) capture.releasePointerCapture(g.id);
-    if (held) render(1);
-    void commit(held);
-  }
-
-  function abort() {
-    if (saving) {
-      interrupted = true;
-      savingField?.dispose();
-      savingField = null;
-    }
-    restore();
-  }
-
-  capture.addEventListener('pointerdown', () => { confirmPointer = false; }, { capture: true, signal });
-  capture.addEventListener('click', (event) => {
-    if (confirmPointer && event.target === capture && event.detail > 0) {
-      event.stopImmediatePropagation();
-    }
-  }, { capture: true, signal });
-  button.addEventListener('pointerdown', (event) => {
+  on(button, 'pointerdown', event => {
     if (!event.isPrimary || event.button !== 0 || !begin(event)) return;
     event.preventDefault();
-    confirmPointer = true;
-    capture.setPointerCapture(event.pointerId);
-  }, { signal });
-  capture.addEventListener('pointermove', move, { signal });
-  capture.addEventListener('pointerup', (event) => {
-    if (gesture?.id !== event.pointerId || !['pending', 'holding'].includes(gesture.phase)) return;
-    move(event);
-    release();
-  }, { signal });
-  for (const type of ['pointercancel', 'lostpointercapture']) {
-    capture.addEventListener(type, (event) => {
-      if (gesture?.id === event.pointerId && ['pending', 'holding'].includes(gesture.phase)) reverse();
-    }, { signal });
+    button.setPointerCapture(event.pointerId);
+  });
+  on(button, 'pointermove', move);
+  on(button, 'pointerup', e => { if (gesture?.id === e.pointerId) release(e); });
+  for (const type of ['pointercancel','lostpointercapture']) {
+    on(button, type, e => { if (gesture?.id === e.pointerId) cancel(); });
   }
-  document.addEventListener('pointerdown', (event) => {
-    if (gesture?.id != null && gesture.id !== event.pointerId &&
-        ['pending', 'holding'].includes(gesture.phase)) reverse();
-  }, { capture: true, signal });
-  button.addEventListener('contextmenu', (event) => event.preventDefault(), { signal });
-  button.addEventListener('click', (event) => {
-    if (event.detail === 0 && begin()) release();
-  }, { signal });
-  button.addEventListener('keydown', (event) => {
-    if (event.key !== 'Enter' && event.key !== ' ') return;
-    event.preventDefault();
-    if (!event.repeat) begin(event);
-  }, { signal });
-  document.addEventListener('keyup', (event) => {
-    if (gesture?.key === event.key && ['pending', 'holding'].includes(gesture.phase)) {
-      event.preventDefault();
-      release();
-    }
-  }, { signal });
-  window.addEventListener('blur', abort, { signal });
-  window.addEventListener('resize', () => { abort(); warm(); }, { signal });
-  reduced.addEventListener('change', () => { abort(); warm(); }, { signal });
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) abort();
-  }, { signal });
-
-  warm();
+  on(document, 'pointerdown', e => { if (gesture && gesture.id !== e.pointerId) cancel(); }, true);
+  for (const type of ['contextmenu','selectstart','dragstart']) {
+    on(backdropEl, type, e => { if (gesture || button.contains(e.target)) e.preventDefault(); }, true);
+  }
+  on(button, 'click', e => { if (!e.detail && begin()) release(); });
+  on(button, 'keydown', e => {
+    if (!['Enter',' '].includes(e.key)) return;
+    e.preventDefault();
+    if (!e.repeat) begin(e);
+  });
+  on(document, 'keyup', e => { if (gesture?.key === e.key) release(); });
+  function interrupt() {
+    reset();
+    warm();
+  }
+  for (const [target, type] of [[window,'blur'],[window,'resize'],[reduced,'change']]) on(target, type, interrupt);
+  on(document, 'visibilitychange', () => { if (document.hidden) interrupt(); });
   return {
-    isActive: () => Boolean(gesture) || saving,
+    isActive: () => Boolean(gesture || saving),
     dispose() {
-      disposed = true;
-      observer.disconnect();
       listeners.abort();
+      observer.disconnect();
       clearTimeout(warmTimer);
-      savingField?.dispose();
-      texture = null;
-      restore();
+      reset();
     },
   };
 }
