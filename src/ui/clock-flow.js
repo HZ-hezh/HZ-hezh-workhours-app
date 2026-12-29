@@ -1,5 +1,4 @@
 import { icons } from './icons.js';
-import { bindPunch, celebrate } from './motion.js';
 import {
   formatLocalDate,
   formatLocalTime,
@@ -574,9 +573,9 @@ function openClockCaptureSheet(store, config) {
   photoSection.className = 'capture-media';
   photoSection.innerHTML = `
     <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;width:100%;max-width:100%;box-sizing:border-box;">
-      <button type="button" class="btn btn-primary btn-sm" style="min-width:0;" data-role="open-camera" data-testid="btn-open-camera">${icons.camera}实时相机</button>
+      <button type="button" class="btn btn-primary btn-sm" style="min-width:0;" data-role="open-camera" data-testid="btn-open-camera">${icons.camera}<span>拍摄照片</span>${icons.next}</button>
       <label class="btn btn-secondary btn-sm" style="position:relative;overflow:hidden;min-width:0;">
-        ${icons.photo}<span>从相册导入</span>
+        ${icons.photo}<span>从相册导入</span>${icons.next}
         <input type="file" accept="image/*" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" data-testid="gallery-import-input" />
       </label>
     </div>
@@ -777,7 +776,12 @@ function openClockCaptureSheet(store, config) {
   });
   fieldsBox.appendChild(noteRow);
 
-  bodyEl.appendChild(fieldsBox);
+  const details = document.createElement('details');
+  details.className = 'punch-details';
+  details.open = Boolean(transfer || backfillClockIn || clockOutOnlyMissing);
+  details.innerHTML = '<summary>打卡时间、类型和备注</summary>';
+  details.append(kind, fieldsBox);
+  bodyEl.append(details);
 
   // Footer action button
   const footerEl = document.createElement('div');
@@ -798,15 +802,10 @@ function openClockCaptureSheet(store, config) {
         : clockOutOnlyMissing
           ? '仅记下班卡（标缺卡）'
           : '确认下班打卡';
-  submitBtn.classList.add('charge-button');
-  footerEl.appendChild(submitBtn);
-  const hint = document.createElement('small');
-  hint.className = 'charge-hint';
-  hint.textContent = '轻点确认　·　长按蓄力';
-  footerEl.append(hint);
+  footerEl.append(submitBtn);
 
   const sheet = openSheet({
-    title: '拍照打卡',
+    title,
     bodyEl,
     footerEl,
     beforeClose: () => !submitting,
@@ -1964,6 +1963,7 @@ function openClockCaptureSheet(store, config) {
         return;
       }
       restoreGallery = null;
+      details.open = true;
       stopCameraStream();
 
       // Snap locks onto live minute ONLY when user has NOT manually calibrated time
@@ -2001,6 +2001,7 @@ function openClockCaptureSheet(store, config) {
     const file = ev.target.files?.[0];
     ev.target.value = '';
     if (file) {
+      details.open = true;
       await handleGalleryImageFile(file);
     }
   });
@@ -2224,11 +2225,7 @@ function openClockCaptureSheet(store, config) {
   updateLiveWatermarkOverlay();
   liveTimerId = window.setInterval(tickLiveClock, 1000);
 
-  // Auto-open live camera for 2-step clocking (Req 5); fallback silently if no camera
-  if (!transfer) {
-    if (!clockOutOnlyMissing && !backfillClockIn) openLiveCamera({ silentIfUnavailable: true });
-    else refreshLiveLocation({ force: false });
-  }
+  if (!transfer) refreshLiveLocation({ force: false });
 
   // Submit handler
   const setSubmitting = (flag) => {
@@ -2236,7 +2233,7 @@ function openClockCaptureSheet(store, config) {
     submitBtn.disabled = flag;
   };
 
-  async function submitPrimary(strength) {
+  async function submitPrimary() {
     if (closed || submitting || store.getState().saving) return;
     if (parsingGallery) return showToast('请等待照片识别完成', 'info');
     if (isStartMode && store.getState().activeScan?.activeCount) {
@@ -2319,28 +2316,6 @@ function openClockCaptureSheet(store, config) {
         }
       : null;
 
-    const postCaptureShareInfo =
-      photoMode === 'direct' && photoPayload?.blob
-        ? {
-            blob: photoPayload.blob,
-            width: photoPayload.width || 0,
-            height: photoPayload.height || 0,
-            byteSize: photoPayload.byteSize || photoPayload.blob.size || 0,
-            workDate,
-            timeStr: activeTimeForRecord,
-            purpose,
-            locationName: trimmedLocation,
-            summaryText:
-              mode === 'add_segment'
-                ? `已开启第 ${existingTargetSegments.length + 1} 段上班（${clockInTime}）`
-                : mode === 'clock_in'
-                  ? `上班打卡成功（${clockInTime}）`
-                  : clockOutOnlyMissing
-                    ? `已记录下班卡（${clockOutTime}），并标为缺卡`
-                    : `下班打卡成功（${clockOutTime}）`,
-          }
-        : null;
-
     const originalText = submitBtn.textContent;
     submitBtn.textContent = '保存中…';
 
@@ -2391,10 +2366,6 @@ function openClockCaptureSheet(store, config) {
         );
       }
       sheet.close();
-      celebrate(strength);
-      if (postCaptureShareInfo) {
-        openPostCaptureShareSheet(postCaptureShareInfo);
-      }
     } catch (err) {
       showToast(formatSaveError(err), 'error', 3600);
       bodyEl.inert = false;
@@ -2403,7 +2374,14 @@ function openClockCaptureSheet(store, config) {
     }
   }
 
-  bindPunch(submitBtn, submitPrimary);
+  submitBtn.onclick = submitPrimary;
+  const updateAction = () => {
+    if (!preparedPhoto && !submitting && !clockOutOnlyMissing && !backfillClockIn) {
+      submitBtn.textContent = details.open ? (isStartMode ? '确认上班打卡' : '确认下班打卡') : '直接打卡';
+    }
+  };
+  details.addEventListener('toggle', updateAction);
+  updateAction();
 
   return sheet;
 }

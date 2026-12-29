@@ -992,14 +992,15 @@ async function clickSaveDay(cdp) {
 }
 
 async function reloadAndGoCalendar(cdp) {
+  const timeOrigin = await cdp.evalJson('performance.timeOrigin');
   await cdp.send('Page.reload', { ignoreCache: false });
   await cdp.waitFor(
-    `document.querySelector('[data-testid="tab-calendar"]') && window.__workhoursApp?.getState?.().initialized === true && !window.__workhoursApp?.getState?.().loading`,
+    `performance.timeOrigin !== ${timeOrigin} && document.querySelector('[data-testid="tab-calendar"]') && window.__workhoursApp?.getState?.().initialized === true && !window.__workhoursApp?.getState?.().loading`,
     15000,
     '页面刷新及数据库初始化完成',
   );
   await cdp.evalJson(`document.querySelector('[data-testid="tab-calendar"]').click();`);
-  await cdp.waitFor(`document.querySelector('[data-testid="calendar-grid"]')`, 15000, '日历页渲染完成');
+  await cdp.waitFor(`document.querySelector('.app-shell > .page-content [data-testid="calendar-grid"]')`, 15000, '日历页渲染完成');
 }
 
 function getPhotoById(snapshot, photoId) {
