@@ -447,7 +447,7 @@ function openClockCaptureSheet(store, config) {
   cameraStageEl.dataset.testid = 'camera-fullscreen-overlay';
   cameraStageEl.innerHTML = `
     <div class="camera-fs-top">
-      <button type="button" class="camera-fs-btn" data-role="close-camera">关闭</button>
+      <button type="button" class="camera-fs-btn" data-role="close-camera" data-testid="btn-close-camera-edit-time">关闭</button>
       <span class="camera-fs-status" data-role="camera-loc-status" data-testid="camera-loc-status">定位中…</span>
       <button type="button" class="camera-fs-btn" data-role="flip-camera" data-testid="btn-flip-camera">翻转镜头</button>
     </div>
@@ -580,14 +580,13 @@ function openClockCaptureSheet(store, config) {
         <input type="file" accept="image/*" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" data-testid="gallery-import-input" />
       </label>
     </div>
-    <button type="button" class="btn btn-primary btn-sm btn-block" data-role="reopen-camera-watermark" data-testid="btn-reopen-camera-watermark" hidden style="display:none;">重开相机拍水印</button>
     <div class="photo-dup-warning" data-role="photo-dup-warning" hidden style="display:none;"></div>
     <div class="photo-compact-card" data-role="preview-wrap" data-testid="compact-photo-preview" hidden style="display:none;">
       <div class="photo-compact-thumb" data-role="preview-thumb-wrap">
         <img alt="打卡照片预览" data-role="preview-img" />
         <button type="button" class="photo-delete-btn" data-role="delete-preview-icon" data-testid="delete-preview-photo" aria-label="删除照片">×</button>
       </div>
-      <button class="retake" type="button">重拍</button>
+      <button class="retake" type="button" data-testid="btn-reopen-camera-watermark">重拍</button>
       <b class="photo-time"></b>
       <div class="photo-compact-meta">
         <span class="photo-compact-info" data-role="preview-info"></span>
@@ -820,7 +819,6 @@ function openClockCaptureSheet(store, config) {
 
   // Element refs inside photoSection & fullscreen camera overlay
   const openCameraBtn = photoSection.querySelector('[data-role="open-camera"]');
-  const reopenCameraBtn = photoSection.querySelector('[data-role="reopen-camera-watermark"]');
   const galleryImportInput = photoSection.querySelector('[data-testid="gallery-import-input"]');
   const photoDupWarningEl = photoSection.querySelector('[data-role="photo-dup-warning"]');
   const videoEl = cameraStageEl.querySelector('.camera-video');
@@ -835,7 +833,6 @@ function openClockCaptureSheet(store, config) {
   const toggleBeautyBtn = cameraStageEl.querySelector('[data-role="toggle-beauty"]');
   const cameraCalibrateTimeInput = cameraStageEl.querySelector('[data-role="camera-calibrate-time"]');
   const snapPhotoBtn = cameraStageEl.querySelector('[data-role="snap-photo"]');
-  const closeCameraEditTimeBtn = cameraStageEl.querySelector('[data-role="close-camera-edit-time"]');
   const closeCameraBtn = cameraStageEl.querySelector('[data-role="close-camera"]');
   const previewWrapEl = photoSection.querySelector('[data-role="preview-wrap"]');
   const previewThumbWrapEl = photoSection.querySelector('[data-role="preview-thumb-wrap"]');
@@ -913,7 +910,6 @@ function openClockCaptureSheet(store, config) {
     if (photoMode === 'gallery') {
       if (activeTimeInput) activeTimeInput.disabled = false;
       workDateInput.disabled = !allowEditWorkDate;
-      setVisible(reopenCameraBtn, false);
       if (timeLockHintEl) {
         timeLockHintEl.textContent = '';
         setVisible(timeLockHintEl, false);
@@ -924,7 +920,6 @@ function openClockCaptureSheet(store, config) {
     if (cameraOpen) {
       if (activeTimeInput) activeTimeInput.disabled = true;
       workDateInput.disabled = true;
-      setVisible(reopenCameraBtn, false);
       if (cameraCalibrateTimeInput && document.activeElement !== cameraCalibrateTimeInput) {
         cameraCalibrateTimeInput.value = getActiveWatermarkTime();
       }
@@ -940,7 +935,6 @@ function openClockCaptureSheet(store, config) {
     if (allowClockTimeEdit) {
       if (activeTimeInput) activeTimeInput.disabled = false;
       workDateInput.disabled = !allowEditWorkDate;
-      setVisible(reopenCameraBtn, false);
       if (timeLockHintEl) {
         timeLockHintEl.textContent = userEditedTime
           ? '已手动校准时间，照片水印与打卡记录保持一致（可点「同步实时时间」恢复）'
@@ -952,7 +946,6 @@ function openClockCaptureSheet(store, config) {
 
     if (activeTimeInput) activeTimeInput.disabled = true;
     workDateInput.disabled = !allowEditWorkDate;
-    setVisible(reopenCameraBtn, false);
     if (timeLockHintEl) {
       timeLockHintEl.textContent = '当前锁定系统实时时间';
       setVisible(timeLockHintEl, true);
@@ -1897,12 +1890,6 @@ function openClockCaptureSheet(store, config) {
   openCameraBtn.addEventListener('click', () => {
     openLiveCamera({ silentIfUnavailable: false });
   });
-
-  if (reopenCameraBtn) {
-    reopenCameraBtn.addEventListener('click', () => {
-      openLiveCamera({ silentIfUnavailable: false });
-    });
-  }
 
   if (flipCameraBtn) {
     flipCameraBtn.addEventListener('click', async () => {

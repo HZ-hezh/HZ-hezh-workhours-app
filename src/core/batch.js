@@ -1,5 +1,6 @@
 import {
   isValidDateString,
+  validatePlausibleWorkDate,
   parseTimeToMinutes,
   addDays,
   isScheduledWorkday,
@@ -12,7 +13,6 @@ import {
   detectLunchPreset,
   calcWorkHours,
 } from './calc.js';
-import { validatePlausibleWorkDate } from './photo-parse.js';
 
 export const CONFLICT_POLICIES = Object.freeze({
   CREATE: 'create',

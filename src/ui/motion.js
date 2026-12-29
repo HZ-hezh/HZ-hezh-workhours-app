@@ -31,58 +31,128 @@ export function animateNavigation(page, button, previous, next, render) {
     return;
   }
 
-  // The two masks meet on one circle. Keep the dock and gradient outside both layers.
+  // Only one opaque layer is clipped. The browser interpolates the circle,
+  // so rendering a frame never requires JS layout reads or mask repaints.
   const bounds = page.getBoundingClientRect();
   const old = document.createElement('div');
   old.className = 'departing';
   old.dataset.activeTab = previous;
   old.inert = true;
   old.setAttribute('aria-hidden', 'true');
-  const snapshot = page.cloneNode(true);
-  snapshot.querySelectorAll('[id], [data-testid]').forEach((el) => {
+  const snapshot = page.cloneNode(false);
+  for (const child of page.children) {
+    const main = child.matches('main');
+    const copy = child.cloneNode(!main);
+    if (main) copy.append(...child.childNodes);
+    snapshot.append(copy);
+  }
+  snapshot.querySelectorAll('[id],[data-testid]').forEach((el) => {
     el.removeAttribute('id');
     el.removeAttribute('data-testid');
   });
   snapshot.style.marginTop = `${bounds.top}px`;
   old.append(snapshot);
-  page.after(old);
+  page.before(old);
   snapshot.scrollTop = page.scrollTop;
   page.scrollTop = 0;
   render();
 
-  const returning = next === 'home';
-  const x = returning ? (previous === 'calendar' ? bounds.width : 0)
+  const back = next === 'home';
+  const x = back ? (previous === 'calendar' ? bounds.width : 0)
     : center.left + center.width / 2 - bounds.left;
-  const y = returning ? innerHeight : center.top + center.height / 2;
-  const radius = Math.hypot(Math.max(x, bounds.width - x), Math.max(y, innerHeight - y));
-  const inside = returning ? old : page;
-  const outside = returning ? page : old;
-  const start = performance.now();
-  let frame;
-  finishTransition = () => {
-    cancelAnimationFrame(frame);
+  const y = back ? innerHeight : center.top + center.height / 2;
+  const radius = Math.ceil(Math.hypot(Math.max(x, bounds.width - x), Math.max(y, innerHeight - y)));
+  const layer = back ? old : page;
+  layer.classList.add('revealing');
+  const timing = { duration: 510, easing: 'cubic-bezier(.32,.04,.22,1)', fill: 'both' };
+  const circle = r => `circle(${r}px at ${x}px ${y}px)`;
+  const reveal = layer.animate({ clipPath: (back ? [radius, 0] : [0, radius]).map(circle) }, timing);
+  const rim = document.createElement('i');
+  rim.className = 'reveal-rim';
+  rim.style.left = `${bounds.left + x}px`;
+  rim.style.top = `${y}px`;
+  page.after(rim);
+  const scale = `scale(${radius / 100})`;
+  rim.animate({ transform: back ? [scale, 'scale(0)'] : ['scale(0)', scale],
+    opacity: [0, .85, .55, 0] }, timing);
+  const finish = () => {
+    reveal.onfinish = null;
+    reveal.cancel();
+    layer.classList.remove('revealing');
+    rim.remove();
     old.remove();
-    page.style.clipPath = '';
-    page.style.maskImage = '';
-    page.style.webkitMaskImage = '';
     finishTransition = null;
   };
-  const draw = (now) => {
-    const t = Math.max(0, Math.min(1, (now - start) / 510));
-    if (t >= 1) {
-      finishTransition();
-      return;
-    }
-    const remaining = (1 - t) ** 2;
-    const r = radius * (returning ? remaining : 1 - remaining);
-    const origin = `${x}px ${y}px`;
-    inside.style.clipPath = `circle(${r}px at ${origin})`;
-    const mask = `radial-gradient(circle at ${origin}, transparent ${r}px, black ${r + 1}px)`;
-    outside.style.webkitMaskImage = mask;
-    outside.style.maskImage = mask;
-    frame = requestAnimationFrame(draw);
+  reveal.onfinish = finishTransition = finish;
+}
+
+// Touch browsers may omit click after a swipe. Resolve taps on pointerup,
+// and leave mouse clicks and keyboard activation to the native button.
+// A held pointer previews a destination and never invokes the camera.
+export function bindDock(dock, select) {
+  const buttons = [...dock.querySelectorAll('.tab-btn')];
+  let press;
+  let suppressTap = false;
+  const reset = () => {
+    clearTimeout(press?.timer);
+    dock.removeAttribute('data-dragging');
+    press?.target?.classList.remove('aimed');
+    press = null;
   };
-  draw(start);
+  function aim({ clientX: x, clientY: y }) {
+    const { left, right, top, bottom } = press.bounds;
+    const target = x >= left && x <= right && y >= top - 24 && y <= bottom + 24
+      ? buttons.find((_, i) => x < press.edges[i]) || buttons.at(-1) : null;
+    if (press.target === target) return;
+    press.target?.classList.remove('aimed');
+    press.target = target;
+    target?.classList.add('aimed');
+  }
+  dock.oncontextmenu = event => event.preventDefault();
+  dock.onpointerdown = event => {
+    if (event.button || !event.isPrimary) return;
+    reset();
+    suppressTap = false;
+    const button = event.target.closest('.tab-btn') || dock;
+    button.setPointerCapture(event.pointerId);
+    press = { id: event.pointerId, start: event, latest: event };
+    press.timer = setTimeout(() => {
+      suppressTap = true;
+      press.bounds = dock.getBoundingClientRect();
+      press.edges = buttons.map(b => b.getBoundingClientRect().right);
+      dock.dataset.dragging = '';
+      aim(press.latest);
+    }, 280);
+  };
+  dock.onpointermove = event => {
+    if (event.pointerId !== press?.id) return;
+    press.latest = event;
+    if (press.bounds) aim(event);
+  };
+  dock.onpointerup = event => {
+    if (event.pointerId !== press?.id) return;
+    if (press.bounds) aim(event);
+    else if (Math.hypot(event.clientX - press.start.clientX, event.clientY - press.start.clientY) > 14) {
+      suppressTap = true;
+    }
+    const target = press.target;
+    const tap = !suppressTap && event.pointerType === 'touch' && event.target.closest('.tab-btn');
+    reset();
+    if (target) select(target, false);
+    else if (tap) {
+      suppressTap = true;
+      select(tap, true);
+    }
+  };
+  dock.onpointercancel = reset;
+  dock.onlostpointercapture = event => {
+    if (event.pointerId === press?.id) reset();
+  };
+  window.addEventListener('blur', reset);
+  dock.onclick = event => {
+    const button = event.target.closest('.tab-btn');
+    if (button && (!suppressTap || event.detail === 0)) select(button, true);
+  };
 }
 
 export function animateNewProfile(start, button, name) {

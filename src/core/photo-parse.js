@@ -10,7 +10,7 @@ import {
   parseTimeToMinutes,
   formatLocalDate,
   formatLocalTime,
-  addDays,
+  validatePlausibleWorkDate,
 } from './date.js';
 import { matchGeofences } from './location.js';
 import { lookupOfflineChinaRegion } from './china-geo.js';
@@ -23,51 +23,7 @@ import {
 
 export const OCR_INIT_FAILED_MESSAGE = '本地时间识别启动失败，请手动填写日期和时间';
 export const UNRECOGNIZED_TIME_MESSAGE = '未识别到拍摄时间，请手动选择';
-export const MIN_PLAUSIBLE_WORK_DATE = '2015-01-01';
-export const MAX_FUTURE_WORK_DATE_DAYS = 1;
-
-/**
- * Validates whether a YYYY-MM-DD date string falls within a plausible workdate range:
- * [2015-01-01, nowDate + 1 day] (allowing +1 day for cross-timezone / early-morning drift).
- * Never rewrites or guesses the year.
- */
-export function validatePlausibleWorkDate(dateStr, nowMs = Date.now()) {
-  const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
-  const todayDate = formatLocalDate(new Date(safeNowMs));
-  const maxDate = addDays(todayDate, MAX_FUTURE_WORK_DATE_DAYS);
-
-  if (typeof dateStr !== 'string' || !isValidDateString(dateStr.trim())) {
-    return {
-      plausible: false,
-      reason: 'invalid',
-      minDate: MIN_PLAUSIBLE_WORK_DATE,
-      maxDate,
-    };
-  }
-  const clean = dateStr.trim();
-  if (clean < MIN_PLAUSIBLE_WORK_DATE) {
-    return {
-      plausible: false,
-      reason: 'too_old',
-      minDate: MIN_PLAUSIBLE_WORK_DATE,
-      maxDate,
-    };
-  }
-  if (clean > maxDate) {
-    return {
-      plausible: false,
-      reason: 'future_date',
-      minDate: MIN_PLAUSIBLE_WORK_DATE,
-      maxDate,
-    };
-  }
-  return {
-    plausible: true,
-    reason: null,
-    minDate: MIN_PLAUSIBLE_WORK_DATE,
-    maxDate,
-  };
-}
+export { MIN_PLAUSIBLE_WORK_DATE, MAX_FUTURE_WORK_DATE_DAYS, validatePlausibleWorkDate } from './date.js';
 
 const DATE_CANDIDATE_RE = /(?<!\d)(\d{4})\s*([-./:])\s*(\d{1,2})\s*\2\s*(\d{1,2})(?!\d)/g;
 const TIME_CANDIDATE_RE = /(?<!\d)(?<!\d[:：])(\d{1,2})\s*[:：]\s*(\d{2})(?::(\d{2}))?(?!\d)(?!:\d)/g;

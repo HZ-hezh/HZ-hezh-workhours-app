@@ -1,6 +1,4 @@
 import { icons } from './icons.js';
-import { openMonthlyTimesheetSheet } from './timesheet-sheet.js';
-import { openDayDetailDrawer } from './calendar-tab.js';
 import { formatLocalDate, formatLocalTime, getWeekRange, MS_PER_DAY } from '../core/date.js';
 import { formatMinutesToChineseDuration } from '../core/calc.js';
 import { isIosDevice } from '../core/media-share.js';
@@ -20,13 +18,29 @@ import {
   openConfirmDialog,
   formatChineseWeekday,
 } from './components.js';
-import {
-  openClockInFlow,
-  openAddSegmentFlow,
-  openClockOutFlow,
-  openCompOffFlow,
-} from './clock-flow.js';
-import { openBatchImportFlow } from './batch-flow.js';
+
+let loading = false;
+async function openTool(load, name, ...args) {
+  if (loading) return;
+  loading = true;
+  const home = document.querySelector('.punch-face');
+  try {
+    const tool = await load();
+    if (home?.closest('.app-shell > .page-content') && !document.querySelector('.sheet-backdrop, .modal-backdrop')) {
+      return tool[name](...args);
+    }
+  } catch {
+    showToast('页面加载失败，请刷新后重试', 'error');
+  } finally {
+    loading = false;
+  }
+}
+
+const clock = () => import('./clock-flow.js');
+const openClockInFlow = (...args) => openTool(clock, 'openClockInFlow', ...args);
+const openClockOutFlow = (...args) => openTool(clock, 'openClockOutFlow', ...args);
+const openAddSegmentFlow = (...args) => openTool(clock, 'openAddSegmentFlow', ...args);
+const openDayDetailDrawer = (...args) => openTool(() => import('./calendar-tab.js'), 'openDayDetailDrawer', ...args);
 
 const BACKUP_REMINDER_DAYS = 30;
 let iosA2hsDismissed = false;
@@ -339,7 +353,7 @@ export function renderHomeTab(containerEl, store) {
   };
   face.querySelector('[data-period="today"]').onclick = () => openDayDetailDrawer(store, todayDate);
   face.querySelector('[data-period="month"]').onclick = () =>
-    openMonthlyTimesheetSheet({ store, initialMonth: todayDate.slice(0, 7) });
+    openTool(() => import('./timesheet-sheet.js'), 'openMonthlyTimesheetSheet', { store, initialMonth: todayDate.slice(0, 7) });
   face.querySelector('[data-period="week"]').onclick = () => {
     const { start, end } = getWeekRange(todayDate);
     const body = document.createElement('div');
@@ -360,8 +374,8 @@ export function renderHomeTab(containerEl, store) {
   tools.innerHTML = `
     <button class="glass-pill" data-testid="btn-comp-off">${icons.moon}调休</button>
     <button class="glass-pill" data-testid="btn-batch-import">${icons.photo}批量导图</button>`;
-  tools.firstElementChild.onclick = () => openCompOffFlow(store);
-  tools.lastElementChild.onclick = () => openBatchImportFlow(store);
+  tools.firstElementChild.onclick = () => openTool(clock, 'openCompOffFlow', store);
+  tools.lastElementChild.onclick = () => openTool(() => import('./batch-flow.js'), 'openBatchImportFlow', store);
   containerEl.append(tools);
 }
 
