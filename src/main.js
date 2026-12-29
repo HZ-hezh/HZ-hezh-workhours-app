@@ -367,7 +367,21 @@ async function bootstrap() {
     store.dismissPwaUpdateBanner();
   });
 
+  function updatePageLight() {
+    const hour = new Date(store.getNowMs()).getHours();
+    document.documentElement.dataset.light = hour < 6 || hour >= 18 ? 'night'
+      : hour < 11 ? 'morning' : 'noon';
+  }
+  updatePageLight();
+  setInterval(updatePageLight, 60000);
+  document.addEventListener('visibilitychange', updatePageLight);
+
   function updateShellHeaderAndBanner(state) {
+    updatePageLight();
+    const record = state.recordsByDate?.[state.todayDate];
+    document.documentElement.toggleAttribute('data-punch-complete',
+      Boolean(record && state.activeScan?.activeCount === 0 &&
+        deriveRecordStatus(record, store.getNowMs()) === RECORD_STATUS.COMPLETE));
     shellEl.dataset.activeTab = activeTab;
     const name = getActiveProfile()?.name || '选择人员';
     headerProfileBtn.querySelector('span').textContent = name;
@@ -439,12 +453,12 @@ async function bootstrap() {
 
   const homeButton = tabBtns.find((btn) => btn.dataset.tab === 'home');
   rootEl.querySelector('[data-role="back"]').onclick = () => navigate('home', homeButton);
-  bindDock(rootEl.querySelector('.tab-bar'), (btn, tap) => {
+  bindDock(rootEl.querySelector('.tab-bar'), (btn, tap, held) => {
     if (document.querySelector('.sheet-backdrop, .modal-backdrop')) return;
     const next = btn.dataset.tab;
     const punch = tap && next === 'home' && activeTab === 'home' && destination === 'home';
     navigate(next, btn);
-    if (punch) punchToday(store);
+    if (punch) punchToday(store, held);
   });
 
   store.subscribe(() => {

@@ -1,3 +1,4 @@
+import { animatePunchOpening } from './motion.js';
 import { icons } from './icons.js';
 import {
   formatLocalDate,
@@ -813,6 +814,7 @@ function openClockCaptureSheet(store, config) {
   });
 
   sheet.sheetEl.classList.add('capture-sheet');
+  if (!transfer) animatePunchOpening(config.held);
   sheet.sheetEl.setAttribute('aria-label', title);
   photoSection.querySelector('.retake').onclick = () => openLiveCamera();
 
@@ -2374,7 +2376,15 @@ function openClockCaptureSheet(store, config) {
     }
   }
 
-  submitBtn.onclick = submitPrimary;
+  // A touch that opened the sheet may end over its confirm button.
+  let pressedHere = false;
+  submitBtn.onpointerdown = () => { pressedHere = true; };
+  submitBtn.onpointercancel = () => { pressedHere = false; };
+  submitBtn.onclick = event => {
+    if (event.detail > 0 && !pressedHere) return;
+    pressedHere = false;
+    submitPrimary();
+  };
   const updateAction = () => {
     if (!preparedPhoto && !submitting && !clockOutOnlyMissing && !backfillClockIn) {
       submitBtn.textContent = details.open ? (isStartMode ? '确认上班打卡' : '确认下班打卡') : '直接打卡';
@@ -2397,6 +2407,7 @@ export function openClockInFlow(store, options = {}) {
   }
   const todayDate = options.workDate || formatLocalDate(new Date(getLiveNowMs(store)));
   return openClockCaptureSheet(store, {
+    held: options.held,
     mode: 'clock_in',
     title: '上班打卡',
     purpose: 'clock_in',
@@ -2409,7 +2420,7 @@ export function openClockInFlow(store, options = {}) {
  * Opens the '+ 再加一段' sheet for adding segment 2+ to an already completed shift on the same day.
  * Blocked whenever any shift is still active.
  */
-export function openAddSegmentFlow(store, { targetRecord = null } = {}) {
+export function openAddSegmentFlow(store, { targetRecord = null, held } = {}) {
   const state = store.getState();
   if (state.activeScan?.activeCount > 0 || state.activeScan?.hasConflict) {
     showToast('当前已有进行中的班次，请先完成下班打卡后再添加新一段', 'warning');
@@ -2424,6 +2435,7 @@ export function openAddSegmentFlow(store, { targetRecord = null } = {}) {
   }
   const nextIndex = getRecordSegments(resolved).length + 1;
   return openClockCaptureSheet(store, {
+    held,
     mode: 'add_segment',
     title: `再加一段上班（第 ${nextIndex} 段）`,
     purpose: 'clock_in',
@@ -2439,9 +2451,9 @@ export function openAddSegmentFlow(store, { targetRecord = null } = {}) {
  *   1) 先补上班时间
  *   2) 仅记下班卡（标缺卡）
  */
-export async function openClockOutFlow(store, { targetRecord = null } = {}) {
+export async function openClockOutFlow(store, { targetRecord = null, held } = {}) {
   const config = await resolveClockOutConfig(store, targetRecord);
-  return config ? openClockCaptureSheet(store, config) : null;
+  return config ? openClockCaptureSheet(store, { ...config, held }) : null;
 }
 
 async function resolveClockOutConfig(store, targetRecord, selectedDate) {
