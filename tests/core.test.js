@@ -2408,6 +2408,26 @@ describe('24. v2 Multi-segment CSV export and batch 2-segment split + lunch cons
   });
 });
 
+describe('Batch photo role retention', () => {
+  it('preserves a manually assigned slot and attachment when adding photos to the date', () => {
+    const workDate = '2026-12-20';
+    const plan = buildBatchImportPlan([
+      { id: 'early', workDate, time: '07:30' },
+      { id: 'actual-in', workDate, time: '08:00' },
+      { id: 'out', workDate, time: '17:30' },
+    ], { nowMs: Date.UTC(2026, 11, 29) });
+    const edited = setBatchItemRole(plan, workDate, 'actual-in', ITEM_ROLES.CLOCK_IN);
+    const next = mergeBatchItemsIntoPlan(edited, [
+      { id: 'added', workDate, time: '07:00' },
+    ], { nowMs: Date.UTC(2026, 11, 29) });
+    const items = next.dayGroups[0].items;
+    assert.equal(items.find(item => item.id === 'actual-in').role, ITEM_ROLES.CLOCK_IN);
+    assert.equal(items.find(item => item.id === 'early').role, ITEM_ROLES.ATTACHMENT);
+    assert.equal(items.find(item => item.id === 'added').role, ITEM_ROLES.ATTACHMENT);
+    assert.equal(items.filter(item => item.role === ITEM_ROLES.CLOCK_IN).length, 1);
+  });
+});
+
 describe('25. Chinese duration formatting and batch custom lunch deduction', () => {
   it('formats minutes into X小时Y分 while keeping CSV export 2-decimal hours unchanged', () => {
     assert.equal(formatMinutesToChineseDuration(0), '0小时');
