@@ -68,7 +68,10 @@ export async function playPhotoFold({ camera, sheet, preview, reverse, signal })
     const y = mix(a.top, b.top, g) + 11 * swing;
     image.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0)';
     image.style.borderRadius = mix(0, radius, g) + 5 * swing + 'px';
-    image.style.objectPosition = mix(0, 50, g) + '% bottom';
+    // Keep the baked stamp in view while a narrow frame crops a wide photo.
+    const targetCropsWidth = b.width / b.height < image.naturalWidth / image.naturalHeight;
+    const horizontalCrop = targetCropsWidth ? 50 * smooth((g - 0.9) / 0.1) : 0;
+    image.style.objectPosition = horizontalCrop + '% bottom';
     image.style.boxShadow =
       '0 ' + 12 * swing + 'px ' + 28 * swing + 'px rgba(0,0,0,' + 0.22 * swing + ')';
     sheetEl.style.translate = '0 ' + (1 - ease((p - 0.13) / 0.87)) * 103 + '%';
