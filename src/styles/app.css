@@ -3316,3 +3316,31 @@ html[data-punch="complete"] .app-shell[data-active-tab="home"] {
 }
 .sheet.punch-snapshot { width: 100%; height: 100%; max-height: none; animation: none; transform: none; }
 .punch-snapshot .sheet-footer .btn-primary { visibility: hidden; }
+.photo-fold-image {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 2001;
+  object-fit: cover;
+  pointer-events: none;
+}
+.photo-fold-source { visibility: hidden; }
+.photo-fold-running .camera-fs-viewport { visibility: hidden; }
+.camera-fullscreen-overlay.photo-fold-preparing { opacity: 0; animation: none; }
+.photo-fold-freeze {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 1;
+  pointer-events: none;
+}
+.photo-fold-flash {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  background: #fff;
+  opacity: 0;
+  pointer-events: none;
+}

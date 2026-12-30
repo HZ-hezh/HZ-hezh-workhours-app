@@ -1,3 +1,4 @@
+import { shutterFlash, freezeViewfinder, playPhotoFold } from './photo-fold.js';
 import { bindPunchConfirmation } from './punch-motion.js';
 import { icons } from './icons.js';
 import {
@@ -389,6 +390,8 @@ function openClockCaptureSheet(store, config) {
   let userEditedDate = false;
   let timeLockedByPhoto = false;
   let cameraOpen = false;
+  let photoFolding = false;
+  const foldLifetime = new AbortController();
   let liveTimerId = null;
 
   const baseLunchStart =
@@ -539,6 +542,7 @@ function openClockCaptureSheet(store, config) {
     if (closed) return;
     closed = true;
     confirmationMotion?.dispose();
+    foldLifetime.abort();
     locationRequestSeq += 1;
     if (liveTimerId !== null) {
       window.clearInterval(liveTimerId);
@@ -831,7 +835,7 @@ function openClockCaptureSheet(store, config) {
     title,
     bodyEl,
     footerEl,
-    beforeClose: () => !submitting && !confirmationMotion?.isActive(),
+    beforeClose: () => !submitting && !photoFolding && !confirmationMotion?.isActive(),
     onClose: cleanupAllResources,
   });
 
@@ -845,7 +849,7 @@ function openClockCaptureSheet(store, config) {
     event.stopImmediatePropagation();
   }, true);
   sheet.sheetEl.setAttribute('aria-label', title);
-  photoSection.querySelector('.retake').onclick = () => openLiveCamera();
+  photoSection.querySelector('.retake').onclick = () => openLiveCamera({ reverseFold: photoMode === 'direct' });
 
   // Element refs inside photoSection & fullscreen camera overlay
   const galleryImportInput = photoSection.querySelector('[data-testid="gallery-import-input"]');
@@ -1835,8 +1839,8 @@ function openClockCaptureSheet(store, config) {
     return true;
   }
 
-  async function openLiveCamera({ silentIfUnavailable = false } = {}) {
-    if (closed || parsingGallery || cameraOpen) return false;
+  async function openLiveCamera({ silentIfUnavailable = false, reverseFold = false } = {}) {
+    if (closed || parsingGallery || cameraOpen || photoFolding) return false;
     setVisible(photoDupWarningEl, false);
     if (photoMode === 'gallery') {
       // Retaking is provisional until a new frame is captured. Cancel or permission
@@ -1891,6 +1895,8 @@ function openClockCaptureSheet(store, config) {
 
     // Mount fullscreen camera viewfinder IMMEDIATELY ("秒开") while camera stream & GPS warm up in background
     cameraOpen = true;
+    photoFolding = reverseFold;
+    cameraStageEl.classList.toggle('photo-fold-preparing', reverseFold);
     videoEl.classList.toggle('camera-video-mirrored', currentFacingMode === 'user');
     videoEl.classList.toggle('camera-video-beauty', beautyEnabled);
     if (!cameraStageEl.parentNode) {
@@ -1907,6 +1913,7 @@ function openClockCaptureSheet(store, config) {
       }
       syncTimeInputLockState();
       updateLiveWatermarkOverlay();
+      if (reverseFold) await runPhotoFold(true);
       return true;
     } catch (err) {
       stopCameraStream();
@@ -1922,6 +1929,9 @@ function openClockCaptureSheet(store, config) {
         showToast(msg, 'warning', 4000);
       }
       return false;
+    } finally {
+      cameraStageEl.classList.remove('photo-fold-preparing');
+      photoFolding = false;
     }
   }
 
@@ -1990,7 +2000,16 @@ function openClockCaptureSheet(store, config) {
     cameraCalibrateTimeInput.addEventListener('change', onCameraWatermarkTimeChange);
   }
 
+  function runPhotoFold(reverse) {
+    return playPhotoFold({ camera: cameraStageEl, sheet, preview: previewImgEl, reverse, signal: foldLifetime.signal });
+  }
+
   snapPhotoBtn.addEventListener('click', async () => {
+    if (!cameraOpen || photoFolding) return;
+    photoFolding = true;
+    snapPhotoBtn.disabled = true;
+    shutterFlash(cameraStageEl);
+    let unfreeze;
     try {
       // Front camera mirrors & subtle beauty apply ONLY to the clean scene frame before watermark baking
       const nextClean = await captureVideoFrameAsCleanImage(videoEl, {
@@ -2002,7 +2021,7 @@ function openClockCaptureSheet(store, config) {
         return;
       }
       restoreGallery = null;
-      stopCameraStream();
+      unfreeze = freezeViewfinder(cameraStageEl, nextClean);
 
       // Snap locks onto live minute ONLY when user has NOT manually calibrated time
       const snapNow = new Date(getEffectiveCameraNowMs());
@@ -2024,13 +2043,24 @@ function openClockCaptureSheet(store, config) {
       setVisible(photoDupWarningEl, false);
       syncTimeUnrecognizedHint();
       syncTimeInputLockState();
-      await triggerWatermarkRedraw();
+      if (await triggerWatermarkRedraw() && cameraOpen && !closed) {
+        cameraOpen = false;
+        syncTimeInputLockState();
+        await runPhotoFold(false);
+        stopCameraStream();
+      }
     } catch (err) {
       showToast(err?.message || '拍照失败，请重试', 'error');
+    } finally {
+      unfreeze?.();
+      photoFolding = false;
+      snapPhotoBtn.disabled = false;
+      if (!closed) syncTimeInputLockState();
     }
   });
 
   closeCameraBtn.addEventListener('click', () => {
+    if (photoFolding) return;
     stopCameraStream();
     syncTimeInputLockState();
   });
@@ -2297,7 +2327,7 @@ function openClockCaptureSheet(store, config) {
   async function submitPrimary() {
     if (closed || submitting || store.getState().saving) return;
     if (parsingGallery) return showToast('请等待照片识别完成', 'info');
-    if (cameraOpen || (photoMode !== 'none' && !preparedPhoto?.blob)) return;
+    if (photoFolding || cameraOpen || (photoMode !== 'none' && !preparedPhoto?.blob)) return;
     if (isStartMode && !deferOutId && store.getState().activeScan?.activeCount) {
       return showToast('有进行中的班次，请先完成下班打卡或在首页处理缺卡', 'warning');
     }
