@@ -264,6 +264,14 @@ function promptDialog({ title, message, choices, password, cancelText = '取消'
     }
     if (cancelText) action(cancelText, choices ? 'ghost' : 'secondary', () => finish(cancel), 'cancel');
     if (!choices) action(confirmText, danger ? 'danger' : 'primary', confirm, 'confirm', input && 'btn-password-confirm');
+    // A dock touch that opens the prompt can synthesize a click at the same position.
+    let pressedInPrompt = false;
+    backdrop.addEventListener('pointerdown', () => { pressedInPrompt = true; }, true);
+    backdrop.addEventListener('click', event => {
+      if (pressedInPrompt || event.detail === 0) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
     backdrop.onclick = event => { if (event.target === backdrop) finish(cancel); };
     document.addEventListener('keydown', onKeyDown);
     document.body.append(backdrop);
