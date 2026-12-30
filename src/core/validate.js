@@ -347,7 +347,9 @@ export function resolveSegmentTimeline(segments) {
     }
 
     if (eMin === null) {
-      openFound = true;
+      // A deliberately deferred clock-out reserves the start, never an invented end.
+      openFound = seg.deferredOut !== true;
+      prevEnd = start;
       if (firstStart !== null && start - firstStart >= MINUTES_PER_DAY) {
         errors.push(`segments[${i}] start exceeds 24-hour day span`);
       }
@@ -997,6 +999,7 @@ export function migrateRecordToV2(record, options = {}) {
         clockIn: seg.clockIn ?? null,
         clockInAt: seg.clockInAt ?? null,
         clockOut: seg.clockOut ?? null,
+        ...(seg.deferredOut === true && !seg.clockOut ? { deferredOut: true } : {}),
         clockOutAt: seg.clockOutAt ?? null,
         inPhotoId: inSlot.photoId,
         outPhotoId: outSlot.photoId,

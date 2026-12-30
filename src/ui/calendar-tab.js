@@ -204,6 +204,7 @@ export function openDayDetailDrawer(store, workDate, showPhotos = false) {
       id: s.id || `seg_${idx + 1}`,
       clockIn: s.clockIn || '',
       clockOut: s.clockOut || '',
+      deferredOut: s.deferredOut,
       inPhotoId: s.inPhotoId ?? null,
       outPhotoId: s.outPhotoId ?? null,
       inPhotoState: s.inPhotoState ?? null,
@@ -274,9 +275,9 @@ export function openDayDetailDrawer(store, workDate, showPhotos = false) {
   dayCameraStageEl.dataset.testid = 'day-camera-fullscreen-overlay';
   dayCameraStageEl.innerHTML = `
     <div class="camera-fs-top">
-      <button type="button" class="camera-fs-btn" data-role="day-close-camera">关闭</button>
+      <button type="button" class="camera-fs-btn" data-role="day-close-camera" aria-label="关闭相机">${icons.close}</button>
       <span class="camera-fs-status" data-role="day-camera-loc-status">定位中…</span>
-      <button type="button" class="camera-fs-btn" data-role="day-flip-camera" data-testid="btn-day-flip-camera">翻转镜头</button>
+      <button type="button" class="camera-fs-btn" data-role="day-flip-camera" data-testid="btn-day-flip-camera" aria-label="翻转镜头">${icons.refresh}</button>
     </div>
     <div class="camera-fs-viewport">
       <video class="camera-video camera-video-beauty" data-role="day-camera-video" autoplay playsinline muted></video>
@@ -295,8 +296,8 @@ export function openDayDetailDrawer(store, workDate, showPhotos = false) {
     </div>
     <div class="camera-fs-bottom">
       <div class="camera-fs-controls">
-        <button type="button" class="camera-fs-btn" data-role="day-refresh-loc">刷新定位</button>
-        <button type="button" class="camera-fs-shutter" data-role="day-snap-photo" data-testid="btn-day-snap-photo">拍照</button>
+        <button type="button" class="camera-fs-btn" data-role="day-refresh-loc">${icons.refresh}<span>刷新定位</span></button>
+        <button type="button" class="camera-fs-shutter" data-role="day-snap-photo" data-testid="btn-day-snap-photo" aria-label="拍照"></button>
         <button type="button" class="camera-fs-btn active" data-role="day-toggle-beauty" data-testid="btn-day-toggle-beauty" aria-pressed="true">美颜：开</button>
       </div>
     </div>
@@ -1093,6 +1094,7 @@ export function openDayDetailDrawer(store, workDate, showPhotos = false) {
         id: seg.id || `seg_${i + 1}`,
         clockIn: cIn,
         clockOut: cOut,
+        deferredOut: !cOut && seg.deferredOut === true,
         inPhotoId: seg.inPhotoId ?? null,
         outPhotoId: seg.outPhotoId ?? null,
         inPhotoState: seg.inPhotoState ?? null,
@@ -2767,7 +2769,8 @@ export function openDayDetailDrawer(store, workDate, showPhotos = false) {
     if (!draftNoWork && cleanSegments.length > 0) {
       const timelineCheck = resolveSegmentTimeline(cleanSegments);
       if (!timelineCheck.valid) {
-        showToast('班次时段存在时间重叠或顺序错误，请调整后再保存', 'error', 3600);
+        renderSummaryAndRuleDetails();
+        detailOverlapErrorEl.scrollIntoView({ block: 'nearest' });
         return;
       }
     }
@@ -2826,7 +2829,9 @@ export function openDayDetailDrawer(store, workDate, showPhotos = false) {
         locationSource: trimmedLoc ? draftLocationSource : 'empty',
         note: trimmedNote,
       });
-      showToast(`已保存 ${workDate} 的记录`, 'success');
+      if (!currentExisting?.segments?.some(s => s.deferredOut)) {
+        showToast(`已保存 ${workDate} 的记录`, 'success');
+      }
       sheet.close();
     } catch (err) {
       saving = false;
