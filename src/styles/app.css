@@ -3144,7 +3144,24 @@ button.cal-cell {
 @media (prefers-reduced-motion: reduce) { html { transition: none; } }
 
 html[data-punch="active"] .app-shell:is([data-active-tab="home"], [data-active-tab="calendar"]) { --punch-wash: #91ddc54d; }
-html[data-punch="complete"] .app-shell:is([data-active-tab="home"], [data-active-tab="calendar"]) { --punch-wash: #a2d6e054; }
+html[data-punch="complete"] .app-shell[data-active-tab="calendar"] { --punch-wash: #a2d6e054; }
+html[data-punch="complete"] .app-shell[data-active-tab="home"] {
+  --page-background:
+    radial-gradient(ellipse at 12% 0%, #eff0f3, transparent 52%),
+    radial-gradient(ellipse at 83% 100%, #ecf0f1, transparent 50%),
+    linear-gradient(150deg, #fafafa, #fff 64%, #f4f6f5);
+}
+.capture-sheet .settings-hint.punch-segment-hint {
+  display: grid;
+  gap: 2px;
+  margin: 5px 0;
+  padding: 9px 12px;
+  border-left: 2px solid #9ac8b4;
+  border-radius: 8px;
+  background: #edf4ef;
+  color: #365347;
+}
+.punch-segment-hint strong { font-size: 14px; }
 .app-shell[data-active-tab="settings"] {
   --page-background: linear-gradient(155deg, #f0f6f5, #f7f8fa 48%, #f5f6f8);
 }

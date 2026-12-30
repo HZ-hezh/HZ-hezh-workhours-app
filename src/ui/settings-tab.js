@@ -236,7 +236,7 @@ export function renderSettingsTab(containerEl, store) {
   // =========================================================================
   // 1. Global Defaults (全局默认设置 & 上下班工时取整规则)
   // =========================================================================
-  function buildGlobal() {
+  function buildGlobal({ lunchOnly = false } = {}) {
     let draftRuleSnapshot = defaultRule;
     let draftLunchStart = defaultRule.lunchStart || '12:00';
     const overtimeOutsideEnabled = draftRuleSnapshot.overtimeOutsideStandard !== false;
@@ -246,7 +246,13 @@ export function renderSettingsTab(containerEl, store) {
 
     const globalCard = document.createElement('div');
     globalCard.className = 'settings-card defaults-form';
-    globalCard.innerHTML = `
+    globalCard.innerHTML = lunchOnly ? `
+      <div class="form-row">
+        <label class="form-label" for="set-lunch-start">默认午休开始</label>
+        <input id="set-lunch-start" type="time" class="input" value="${escapeHtml(draftLunchStart)}" />
+      </div>
+      <div class="form-row" data-role="global-lunch-wrap"></div>
+    ` : `
       <div class="form-row">
         <label class="form-label" for="set-worker">默认打卡人</label>
         <input id="set-worker" type="text" class="input" placeholder="选填" value="${escapeHtml(settings.workerName || '')}" />
@@ -289,20 +295,17 @@ export function renderSettingsTab(containerEl, store) {
         <input id="set-std-hours" type="number" class="input" min="0" max="24" step="0.5" value="${escapeHtml(String((draftRuleSnapshot.regularLimitMinutes || 480) / 60))}" />
       </div>
       <div class="form-row">
-        <label class="form-label" for="set-lunch-start">默认午休开始</label>
-        <input id="set-lunch-start" type="time" class="input" value="${escapeHtml(draftLunchStart)}" />
-      </div>
-      <div class="form-row" data-role="global-lunch-wrap"></div>
-      <div class="form-row">
         <span class="form-label">默认计工模式</span>
         <div class="pill-group" data-role="global-mode-pills"></div>
       </div>
       <div class="form-row" data-role="global-custom-ot-wrap" hidden style="display:none;"></div>
+    `;
+    globalCard.insertAdjacentHTML('beforeend', `
       <div class="settings-save-actions">
         <button type="button" class="btn btn-primary" data-testid="save-global-settings">保存（以后生效）</button>
         <button type="button" class="btn btn-secondary" data-testid="save-global-settings-sync-all">保存并全部生效</button>
       </div>
-    `;
+    `);
 
     const workerInput = globalCard.querySelector('#set-worker');
     const clockInInput = globalCard.querySelector('#set-clock-in');
@@ -319,20 +322,20 @@ export function renderSettingsTab(containerEl, store) {
     const saveGlobalBtn = globalCard.querySelector('[data-testid="save-global-settings"]');
     const saveGlobalAllBtn = globalCard.querySelector('[data-testid="save-global-settings-sync-all"]');
 
-    clampEarlyCheckbox.addEventListener('change', () => {
+    clampEarlyCheckbox?.addEventListener('change', () => {
       draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
         clampEarlyClockIn: clampEarlyCheckbox.checked,
         standardWorkStart: clockInInput.value || '08:00',
       });
     });
 
-    clockOutRoundingSelect.addEventListener('change', () => {
+    clockOutRoundingSelect?.addEventListener('change', () => {
       draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
         clockOutRounding: clockOutRoundingSelect.value || 'none',
       });
     });
 
-    otOutsideStdCheckbox.addEventListener('change', () => {
+    otOutsideStdCheckbox?.addEventListener('change', () => {
       draftRuleSnapshot = createRuleSnapshot(draftRuleSnapshot, {
         overtimeOutsideStandard: otOutsideStdCheckbox.checked,
         standardWorkStart: clockInInput.value || '08:00',
@@ -475,7 +478,7 @@ export function renderSettingsTab(containerEl, store) {
       }
     };
 
-    lunchStartInput.addEventListener('change', () => {
+    lunchStartInput?.addEventListener('change', () => {
       if (parseTimeToMinutes(lunchStartInput.value) === null) return;
       draftLunchStart = lunchStartInput.value;
       const oldStart = parseTimeToMinutes(draftRuleSnapshot.lunchStart) ?? 720;
@@ -492,21 +495,23 @@ export function renderSettingsTab(containerEl, store) {
       renderGlobalLunchBar();
     });
 
-    renderGlobalLunchBar();
-    renderGlobalModePills();
-    renderGlobalCustomOtEditor();
+    if (lunchOnly) renderGlobalLunchBar();
+    else {
+      renderGlobalModePills();
+      renderGlobalCustomOtEditor();
+    }
 
     const handleSaveGlobalSettings = async ({ forceSyncAll = false } = {}) => {
       if (store.getState().saving) return;
 
-      const cIn = clockInInput.value;
-      const cOut = clockOutInput.value;
+      const cIn = clockInInput?.value ?? settings.defaultClockIn ?? '08:00';
+      const cOut = clockOutInput?.value ?? settings.defaultClockOut ?? '17:00';
       if (parseTimeToMinutes(cIn) === null || parseTimeToMinutes(cOut) === null) {
         showToast('默认上下班时间格式无效', 'error');
         return;
       }
 
-      const stdHours = Number(stdHoursInput.value);
+      const stdHours = Number(stdHoursInput?.value ?? draftRuleSnapshot.regularLimitMinutes / 60);
       if (!Number.isFinite(stdHours) || stdHours < 0 || stdHours > 24) {
         showToast('每日标准工时需在 0 至 24 小时之间', 'error');
         return;
@@ -514,7 +519,7 @@ export function renderSettingsTab(containerEl, store) {
       const regularLimitMinutes = Math.round(stdHours * 60);
 
       if (
-        draftRuleSnapshot.dayMode === 'custom_overtime' &&
+        !lunchOnly && draftRuleSnapshot.dayMode === 'custom_overtime' &&
         (!Array.isArray(draftRuleSnapshot.customOvertimeWindows) ||
           draftRuleSnapshot.customOvertimeWindows.length === 0)
       ) {
@@ -522,8 +527,8 @@ export function renderSettingsTab(containerEl, store) {
         return;
       }
 
-      const nextWeekendMode = weekendModeSelect.value === 'normal' ? 'normal' : 'overtime';
-      const nextRule = createRuleSnapshot(draftRuleSnapshot, {
+      const nextWeekendMode = weekendModeSelect?.value === 'normal' ? 'normal' : 'overtime';
+      const nextRule = lunchOnly ? draftRuleSnapshot : createRuleSnapshot(draftRuleSnapshot, {
         regularLimitMinutes,
         overtimeOutsideStandard: otOutsideStdCheckbox.checked,
         standardWorkStart: cIn,
@@ -551,7 +556,7 @@ export function renderSettingsTab(containerEl, store) {
       try {
         saveGlobalBtn.disabled = true;
         saveGlobalAllBtn.disabled = true;
-        const settingsPayload = {
+        const settingsPayload = lunchOnly ? { defaultRuleSnapshot: nextRule } : {
           workerName: workerInput.value.trim(),
           defaultClockIn: cIn,
           defaultClockOut: cOut,
@@ -1092,7 +1097,7 @@ export function renderSettingsTab(containerEl, store) {
   }
 
   // Build only the requested form, using the current saved values on each open.
-  const present = (title, build, focus) => {
+  const present = (title, build) => {
     const section = build();
     let unsubscribe;
     const sheet = openSheet({ title, bodyEl: section, onClose: () => unsubscribe?.() });
@@ -1102,12 +1107,6 @@ export function renderSettingsTab(containerEl, store) {
       if (latest.settings !== state.settings || latest.locations !== state.locations ||
           latest.photoStats !== state.photoStats) sheet.close();
     });
-    if (focus) {
-      requestAnimationFrame(() => {
-        const field = section.querySelector(focus);
-        sheet.bodyEl.scrollTop = field.getBoundingClientRect().top - sheet.bodyEl.getBoundingClientRect().top;
-      });
-    }
   };
   const group = (title, items) => {
     const block = document.createElement('section');
@@ -1122,8 +1121,8 @@ export function renderSettingsTab(containerEl, store) {
     containerEl.append(block);
   };
   group('日常打卡', [
-    ['clock', '上下班与工时', `${defaultRule.regularLimitMinutes / 60} 小时`, () => present('全局默认设置', buildGlobal)],
-    ['moon', '午休与加班', defaultRule.lunchStart || '12:00', () => present('全局默认设置', buildGlobal, '#set-lunch-start')],
+    ['clock', '上下班与工时', `${defaultRule.regularLimitMinutes / 60} 小时`, () => present('上下班与工时', buildGlobal)],
+    ['moon', '午休设置', defaultRule.lunchEnabled ? (defaultRule.lunchStart || '12:00') : '不扣除', () => present('午休设置', () => buildGlobal({ lunchOnly: true }))],
     ['pin', '常用地点', `${locations.length} 个`, () => present('常用地点', buildLoc)],
   ]);
   group('数据管理', [
