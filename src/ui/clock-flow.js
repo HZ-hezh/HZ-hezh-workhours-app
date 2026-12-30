@@ -57,6 +57,7 @@ import {
   setVisible,
   openSheet,
   openChoiceDialog,
+  openConfirmDialog,
   openPhotoViewer,
   renderLunchPresetBar,
   formatBytes,
@@ -615,7 +616,8 @@ function openClockCaptureSheet(store, config) {
   kind.firstElementChild.onclick = () => switchKind(true);
   kind.lastElementChild.onclick = () => switchKind(false);
   if (canSkip) {
-    kind.firstElementChild.textContent = '第 ' + (segmentCount + 1) + ' 段上班';
+    kind.firstElementChild.textContent = '第 ' + (segmentCount + 1) + ' 段打卡';
+    kind.firstElementChild.classList.add('punch-next-segment');
     kind.lastElementChild.textContent = '第 ' + segmentCount + ' 段下班';
     kind.prepend(kind.lastElementChild);
   }
@@ -1533,19 +1535,24 @@ function openClockCaptureSheet(store, config) {
    * Direct-capture watermark redraw rule:
    * Always redraws from cleanImage (original un-watermarked bitmap), revoking previous preview URL.
    */
-  async function triggerWatermarkRedraw() {
+  let renderedWatermarkKey;
+  async function triggerWatermarkRedraw({ forSave = false } = {}) {
+    if (submitting && !forSave) return;
     if (photoMode !== 'direct' || !cleanImage || closed) {
       return;
     }
+    const fields = {
+      timeStr: getActiveWatermarkTime(),
+      workDate: getActiveWatermarkDate(),
+      workerName: workerName.trim(),
+      locationName: locationName.trim(),
+      purpose,
+    };
+    const key = JSON.stringify(fields);
     const seq = ++redrawSeq;
+    if (forSave && preparedPhoto?.blob && renderedWatermarkKey === key) return true;
     try {
-      const result = await renderWatermarkedPreview(cleanImage, {
-        timeStr: getActiveWatermarkTime(),
-        workDate: getActiveWatermarkDate(),
-        workerName: workerName.trim(),
-        locationName: locationName.trim(),
-        purpose,
-      });
+      const result = await renderWatermarkedPreview(cleanImage, fields);
 
       if (closed || seq !== redrawSeq) {
         if (result?.previewUrl) {
@@ -1556,6 +1563,7 @@ function openClockCaptureSheet(store, config) {
 
       revokePreviewUrl();
       previewUrl = result.previewUrl;
+      renderedWatermarkKey = key;
       preparedPhoto = {
         blob: result.blob,
         width: result.width,
@@ -2250,6 +2258,7 @@ function openClockCaptureSheet(store, config) {
     const existing = current.recordsByDate?.[workDate];
     let next;
     if (canSkip && start) {
+      if (!await confirmNextSegment(segmentCount + 1, true) || closed || submitting) return;
       next = { mode: 'add_segment', purpose: 'clock_in', title: '下一段上班',
         initialWorkDate: workDate, targetRecord, deferOutId: activeTargetSeg.id };
     } else if (start && active) {
@@ -2378,11 +2387,13 @@ function openClockCaptureSheet(store, config) {
       }
     }
 
+    const originalText = submitBtn.textContent;
     setSubmitting(true);
+    submitBtn.textContent = '保存中…';
     bodyEl.inert = true;
     // Ensure direct watermark matches final field values before saving
     if (photoMode === 'direct' && cleanImage) {
-      if (!await triggerWatermarkRedraw()) {
+      if (!await triggerWatermarkRedraw({ forSave: true })) {
         bodyEl.inert = false;
         setSubmitting(false);
         return;
@@ -2410,9 +2421,6 @@ function openClockCaptureSheet(store, config) {
                 }),
         }
       : null;
-
-    const originalText = submitBtn.textContent;
-    submitBtn.textContent = '保存中…';
 
     try {
       if (mode === 'add_segment') {
@@ -2466,7 +2474,6 @@ function openClockCaptureSheet(store, config) {
   confirmationMotion = bindPunchConfirmation({
     sheet,
     button: submitBtn,
-    hasPhoto: () => Boolean(preparedPhoto?.blob),
     submit: submitPrimary,
   });
   syncPhotoConfirm();
@@ -2493,7 +2500,17 @@ export function openClockInFlow(store, options = {}) {
   });
 }
 
-export function openAddSegmentFlow(store, { targetRecord = null } = {}) {
+function confirmNextSegment(number, deferOut) {
+  return openConfirmDialog({
+    title: '开始第 ' + number + ' 段上班？',
+    message: deferOut
+      ? '保存后，第 ' + (number - 1) + ' 段下班会标为待补，之后可在日历补录。'
+      : '确认后可选择拍照或直接打卡，记录这一段的上班时间。',
+    confirmText: '继续打卡',
+  });
+}
+
+export async function openAddSegmentFlow(store, { targetRecord = null } = {}) {
   const state = store.getState();
   const nowMs = getLiveNowMs(store);
   const todayDate = formatLocalDate(new Date(nowMs));
@@ -2508,6 +2525,7 @@ export function openAddSegmentFlow(store, { targetRecord = null } = {}) {
     return null;
   }
   const nextIndex = segments.length + 1;
+  if (!await confirmNextSegment(nextIndex, Boolean(deferOutId))) return null;
   return openClockCaptureSheet(store, {
     mode: 'add_segment',
     title: `再加一段上班（第 ${nextIndex} 段）`,

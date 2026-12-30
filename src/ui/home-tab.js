@@ -272,6 +272,7 @@ export function renderHomeTab(containerEl, store) {
   else if (todayStatus === RECORD_STATUS.NO_WORK) status = '今日调休';
   else if (todayStatus === RECORD_STATUS.MISSING) status = '今日缺卡';
 
+  if (!hasConflict && working && segments.length > 1) status = '第 ' + segments.length + ' 段工作中';
   if (!hasConflict && pending.length) status = (working ? '第 ' + segments.length + ' 段工作中' : '已下班') +
     ' · 第 ' + pending.join('、') + ' 段待补下班';
 
@@ -342,7 +343,7 @@ export function renderHomeTab(containerEl, store) {
         }
       }, 'btn-missing-and-new');
     } else if (complete) {
-      action('再加一段', () => openAddSegmentFlow(store), 'btn-add-segment');
+      action('第 ' + (segments.length + 1) + ' 段打卡', () => openAddSegmentFlow(store), 'btn-add-segment');
     } else {
       action('上班打卡', () => openClockInFlow(store), 'btn-clock-in');
       action('下班打卡', () => openClockOutFlow(store), 'btn-clock-out');
@@ -396,6 +397,15 @@ export function renderHomeTab(containerEl, store) {
     <button class="glass-pill" data-testid="btn-batch-import">${icons.photo}批量导图</button>`;
   tools.firstElementChild.onclick = () => openTool(loadClockFlow, 'openCompOffFlow', store);
   tools.lastElementChild.onclick = () => openTool(() => import('./batch-flow.js'), 'openBatchImportFlow', store);
+  if (working && !hasConflict && record.workDate === todayDate) {
+    const next = document.createElement('button');
+    next.type = 'button';
+    next.className = 'glass-pill punch-next-action';
+    next.dataset.testid = 'btn-next-segment';
+    next.textContent = '第 ' + (segments.length + 1) + ' 段打卡';
+    next.onclick = () => openAddSegmentFlow(store, { targetRecord: record });
+    tools.prepend(next);
+  }
   containerEl.append(tools);
 }
 
@@ -405,7 +415,7 @@ export function punchToday(store) {
   if (state.activeScan?.activeCount === 1) return openClockOutFlow(store);
   const now = getLiveNowMs(store, state);
   const record = state.recordsByDate?.[formatLocalDate(new Date(now))];
-  if (record && (deriveRecordStatus(record, now) === RECORD_STATUS.COMPLETE || getRecordSegments(record).some(s => s.deferredOut))) {
+  if (record && (deriveRecordStatus(record, now) === RECORD_STATUS.COMPLETE || (getRecordSegments(record).at(-1)?.clockOut && getRecordSegments(record).some(s => s.deferredOut)))) {
     return openAddSegmentFlow(store, { targetRecord: record });
   }
   return openClockInFlow(store);

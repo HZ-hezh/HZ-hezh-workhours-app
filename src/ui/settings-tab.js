@@ -220,12 +220,12 @@ export function renderSettingsTab(containerEl, store) {
     profileSec.className = 'profile-hero';
     const profileCard = document.createElement('div');
     profileCard.innerHTML = `
-      <small>当前打卡人</small>
-      <strong data-testid="settings-active-profile-name">${escapeHtml(activeProfile.name)}</strong>
-      <div class="settings-row">
-        <span>${escapeHtml(settings.defaultClockIn || '08:00')} – ${escapeHtml(settings.defaultClockOut || '17:00')}</span>
-        <button type="button" class="glass-pill" data-testid="btn-settings-switch-profile">切换 / 管理</button>
-      </div>`;
+      <span class="profile-avatar" aria-hidden="true">${icons.person}</span>
+      <div class="profile-summary">
+        <strong data-testid="settings-active-profile-name">${escapeHtml(activeProfile.name)}</strong>
+        <small>当前打卡人 · ${escapeHtml(settings.defaultClockIn || '08:00')}–${escapeHtml(settings.defaultClockOut || '17:00')}</small>
+      </div>
+      <button type="button" data-testid="btn-settings-switch-profile" aria-label="管理打卡人">管理 ${icons.next}</button>`;
     profileCard.querySelector('[data-testid="btn-settings-switch-profile"]').addEventListener('click', () => {
       window.__openProfileSwitcher?.();
     });
@@ -252,6 +252,11 @@ export function renderSettingsTab(containerEl, store) {
         <input id="set-lunch-start" type="time" class="input" value="${escapeHtml(draftLunchStart)}" />
       </div>
       <div class="form-row" data-role="global-lunch-wrap"></div>
+      <div class="form-row">
+        <span class="form-label">默认计工模式</span>
+        <div class="pill-group" data-role="global-mode-pills"></div>
+      </div>
+      <div class="form-row" data-role="global-custom-ot-wrap" hidden style="display:none;"></div>
     ` : `
       <div class="form-row">
         <label class="form-label" for="set-worker">默认打卡人</label>
@@ -294,11 +299,7 @@ export function renderSettingsTab(containerEl, store) {
         <label class="form-label" for="set-std-hours">每日标准工时（小时）</label>
         <input id="set-std-hours" type="number" class="input" min="0" max="24" step="0.5" value="${escapeHtml(String((draftRuleSnapshot.regularLimitMinutes || 480) / 60))}" />
       </div>
-      <div class="form-row">
-        <span class="form-label">默认计工模式</span>
-        <div class="pill-group" data-role="global-mode-pills"></div>
-      </div>
-      <div class="form-row" data-role="global-custom-ot-wrap" hidden style="display:none;"></div>
+
     `;
     globalCard.insertAdjacentHTML('beforeend', `
       <div class="settings-save-actions">
@@ -495,8 +496,8 @@ export function renderSettingsTab(containerEl, store) {
       renderGlobalLunchBar();
     });
 
-    if (lunchOnly) renderGlobalLunchBar();
-    else {
+    if (lunchOnly) {
+      renderGlobalLunchBar();
       renderGlobalModePills();
       renderGlobalCustomOtEditor();
     }
@@ -519,7 +520,7 @@ export function renderSettingsTab(containerEl, store) {
       const regularLimitMinutes = Math.round(stdHours * 60);
 
       if (
-        !lunchOnly && draftRuleSnapshot.dayMode === 'custom_overtime' &&
+        lunchOnly && draftRuleSnapshot.dayMode === 'custom_overtime' &&
         (!Array.isArray(draftRuleSnapshot.customOvertimeWindows) ||
           draftRuleSnapshot.customOvertimeWindows.length === 0)
       ) {
@@ -1122,7 +1123,7 @@ export function renderSettingsTab(containerEl, store) {
   };
   group('日常打卡', [
     ['clock', '上下班与工时', `${defaultRule.regularLimitMinutes / 60} 小时`, () => present('上下班与工时', buildGlobal)],
-    ['moon', '午休设置', defaultRule.lunchEnabled ? (defaultRule.lunchStart || '12:00') : '不扣除', () => present('午休设置', () => buildGlobal({ lunchOnly: true }))],
+    ['moon', '午休与加班', defaultRule.lunchEnabled ? (defaultRule.lunchStart || '12:00') : '不扣除', () => present('午休与加班', () => buildGlobal({ lunchOnly: true }))],
     ['pin', '常用地点', `${locations.length} 个`, () => present('常用地点', buildLoc)],
   ]);
   group('数据管理', [
