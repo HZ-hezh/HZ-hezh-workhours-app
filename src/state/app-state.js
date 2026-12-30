@@ -469,11 +469,9 @@ export function createAppStore() {
     });
   }
 
-  /**
-   * Starts a new shift segment (segment 2, 3, ...) on an existing completed day record.
-   * Strictly forbidden if ANY shift is currently active, or if the new clockIn overlaps prior segments.
-   */
   async function startNextSegment({
+    deferOutId = null,
+    reviewedRecord,
     workDate,
     clockIn: clockInInput,
     workerName,
@@ -487,9 +485,6 @@ export function createAppStore() {
     return withSaveLock(async () => {
       const effectiveNow = Number.isSafeInteger(nowMs) ? nowMs : getNowMs();
       const activeCheck = scanActiveShifts(state.records, effectiveNow);
-      if (activeCheck.activeCount > 0) {
-        throw new Error('当前已有进行中的班次，请先完成下班打卡后再添加新一段');
-      }
 
       const targetWorkDate = workDate || formatLocalDate(new Date(effectiveNow));
       const existing = state.recordsByDate[targetWorkDate] ?? null;
@@ -498,14 +493,20 @@ export function createAppStore() {
       }
 
       const currentStatus = deriveRecordStatus(existing, effectiveNow);
-      if (currentStatus !== RECORD_STATUS.COMPLETE) {
-        throw new Error('仅当本段班次已结束后才可添加下一段上班');
+      const existingSegments = getRecordSegments(existing);
+      const last = existingSegments.at(-1);
+      const continuing = deferOutId && activeCheck.activeCount === 1 &&
+        currentStatus === RECORD_STATUS.ACTIVE && last?.id === deferOutId;
+      const ended = currentStatus === RECORD_STATUS.COMPLETE ||
+        (last?.clockOut && existingSegments.some(s => s.deferredOut));
+      if (!continuing && (deferOutId || activeCheck.activeCount || !ended)) {
+        throw new Error('班次已变更，请重新打开打卡页核对');
       }
-
       const clockInTime =
         clockInInput || formatLocalTime(new Date(floorTimestampToMinute(effectiveNow)));
-      const existingSegments = getRecordSegments(existing);
-      const nextSegmentId = `seg_${existingSegments.length + 1}`;
+      let seq = existingSegments.length + 1;
+      while (existingSegments.some(s => s.id === 'seg_' + seq)) seq++;
+      const nextSegmentId = 'seg_' + seq;
 
       const finalWorkerName =
         typeof workerName === 'string'
@@ -535,7 +536,8 @@ export function createAppStore() {
         : null;
 
       const nextSegments = [
-        ...existingSegments,
+        ...existingSegments.slice(0, -1),
+        continuing ? { ...last, deferredOut: true } : last,
         {
           id: nextSegmentId,
           clockIn: clockInTime,
@@ -570,6 +572,7 @@ export function createAppStore() {
 
       const saved = await saveShiftTransaction({
         record,
+        reviewedRecord: reviewedRecord || existing,
         isStrictlyNew: false,
         photo: photoToSave,
         photoBinding: photoToSave ? { segmentId: nextSegmentId, slot: 'in' } : null,
@@ -600,6 +603,7 @@ export function createAppStore() {
   }
 
   async function clockOut({
+    reviewedRecord,
     targetWorkDate,
     clockInIfNew = null,
     clockOut: clockOutInput,
@@ -730,6 +734,7 @@ export function createAppStore() {
       const saved = await saveShiftTransaction({
         record,
         isStrictlyNew: !existing,
+        reviewedRecord: reviewedRecord || existing,
         photo: photoToSave,
         photoBinding: photoToSave ? { segmentId: targetSegmentId, slot: 'out' } : null,
         locationConfirm,

@@ -903,6 +903,35 @@ describe('12. Invalid input rejection across date.js, validate.js, and calc.js',
 });
 
 describe('13. State machine (noWork & manualMissing) and active shift conflict detection', () => {
+  it('keeps a deferred first clock-out through reload and closes only the latest segment', () => {
+    const workDate = '2026-05-11';
+    const now = buildLocalMinuteTimestamp(workDate, '18:00');
+    const first = { id: 'seg_1', clockIn: '08:00', clockOut: null, deferredOut: true };
+    const second = { id: 'seg_2', clockIn: '14:00', clockOut: null };
+    const record = normalizeRecordOnSave(makeRecord({ workDate, segments: [first, second] }));
+    const loaded = migrateRecordToV2(record);
+    assert.equal(deriveRecordStatus(loaded, now), RECORD_STATUS.ACTIVE);
+    const closed = normalizeRecordOnSave({ ...loaded, segments: [
+      loaded.segments[0], { ...second, clockOut: '18:00' },
+    ] });
+    assert.equal(closed.segments[0].clockOut, null);
+    assert.equal(deriveRecordStatus(closed, now), RECORD_STATUS.MISSING);
+    const fixed = normalizeRecordOnSave({ ...closed, segments: [
+      { ...first, clockOut: '12:00' }, closed.segments[1],
+    ] });
+    assert.equal(fixed.segments[0].deferredOut, undefined);
+    assert.equal(deriveRecordStatus(fixed, now), RECORD_STATUS.COMPLETE);
+  });
+
+  it('requires explicit deferral and rejects reversed starts and overlapping repairs', () => {
+    const first = { clockIn: '08:00', clockOut: null };
+    const second = { clockIn: '14:00', clockOut: null };
+    assert.equal(resolveSegmentTimeline([first, second]).valid, false);
+    first.deferredOut = true;
+    assert.equal(resolveSegmentTimeline([first, { ...second, clockIn: '07:00' }]).valid, false);
+    assert.equal(resolveSegmentTimeline([{ ...first, clockOut: '15:00' }, second]).valid, false);
+  });
+
   it('enforces exact 24h boundary [0, 86400000) for active vs missing', () => {
     const t0 = buildLocalMinuteTimestamp('2026-05-11', '08:00');
     const rec = makeRecord({

@@ -1050,6 +1050,7 @@ async function putPhotoPairs(tx, pairs) {
 
 async function writeShiftRecord(tx, {
   record,
+  reviewedRecord,
   isStrictlyNew = false,
   photo = null,
   photos = null,
@@ -1104,6 +1105,10 @@ async function writeShiftRecord(tx, {
   let updatedSettings = null;
 
   const recordsStore = tx.objectStore('records');
+  if (reviewedRecord) {
+    const current = await recordsStore.get(normalized.workDate);
+    await assertRecordUnchanged(tx, normalized.workDate, current, reviewedRecord, '请重新打开打卡页核对');
+  }
   if (dayOverride === false) {
     const current = await recordsStore.get(normalized.workDate);
     if (current && !current.noWork && (current.clockIn || current.clockOut || current.segments?.length)) {
@@ -2862,8 +2867,8 @@ export async function commitBatchPlanTransaction(plan) {
   return runShiftWriteTransaction(tx => writeBatchPlan(tx, plan));
 }
 
-async function assertBatchRecordUnchanged(tx, workDate, existing, reviewed) {
-  const conflict = () => new Error(workDate + ' 的工时记录已变更，请重新打开批量导图核对');
+async function assertRecordUnchanged(tx, workDate, existing, reviewed, hint = '请重新打开批量导图核对') {
+  const conflict = () => new Error(workDate + ' 的工时记录已变更，' + hint);
   if (!existing || !reviewed) throw conflict();
 
   // Match the migration used when the preview read the record, including old photo slots.
@@ -2937,7 +2942,7 @@ async function writeBatchPlan(tx, plan) {
     }
 
     if (policy === CONFLICT_POLICIES.OVERWRITE) {
-      await assertBatchRecordUnchanged(tx, workDate, existing, plan.existingByDate?.[workDate]);
+      await assertRecordUnchanged(tx, workDate, existing, plan.existingByDate?.[workDate]);
     }
 
     const scheduledWorkday =

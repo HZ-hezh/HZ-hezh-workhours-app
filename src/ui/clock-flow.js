@@ -32,7 +32,6 @@ import {
   computeBlobHash,
   formatWatermarkDateLine,
   PURPOSE_LABELS,
-  PURPOSE_BADGE_COLORS,
 } from '../core/watermark.js';
 import { parseSinglePhoto, UNRECOGNIZED_TIME_MESSAGE } from '../core/photo-parse.js';
 import {
@@ -360,6 +359,13 @@ function openClockCaptureSheet(store, config) {
 
   const existingTargetSegments = targetRecord ? getRecordSegments(targetRecord) : [];
   const activeTargetSeg = targetRecord ? getActiveSegment(targetRecord) : null;
+  const deferOutId = config.deferOutId;
+  const segmentCount = existingTargetSegments.length;
+  const canSkip = activeTargetSeg && initialWorkDate === todayDate &&
+    (mode === 'clock_out' || deferOutId);
+  const priorSegments = deferOutId
+    ? existingTargetSegments.map(s => s.id === deferOutId ? { ...s, deferredOut: true } : s)
+    : existingTargetSegments;
   const fallbackTargetClockIn =
     activeTargetSeg?.clockIn ??
     existingTargetSegments[existingTargetSegments.length - 1]?.clockIn ??
@@ -448,14 +454,13 @@ function openClockCaptureSheet(store, config) {
   cameraStageEl.dataset.testid = 'camera-fullscreen-overlay';
   cameraStageEl.innerHTML = `
     <div class="camera-fs-top">
-      <button type="button" class="camera-fs-btn" data-role="close-camera" data-testid="btn-close-camera-edit-time">关闭</button>
+      <button type="button" class="camera-fs-btn" data-role="close-camera" data-testid="btn-close-camera-edit-time" aria-label="关闭相机">${icons.close}</button>
       <span class="camera-fs-status" data-role="camera-loc-status" data-testid="camera-loc-status">定位中…</span>
-      <button type="button" class="camera-fs-btn" data-role="flip-camera" data-testid="btn-flip-camera">翻转镜头</button>
+      <button type="button" class="camera-fs-btn" data-role="flip-camera" data-testid="btn-flip-camera" aria-label="翻转镜头">${icons.refresh}</button>
     </div>
     <div class="camera-fs-viewport">
       <video class="camera-video camera-video-beauty" autoplay playsinline muted></video>
       <div class="camera-watermark-overlay" data-testid="camera-live-watermark">
-        <div class="camera-wm-bar"></div>
         <div class="camera-wm-content">
           <div class="camera-wm-top">
             <span class="camera-wm-badge" data-role="live-wm-badge"></span>
@@ -469,15 +474,14 @@ function openClockCaptureSheet(store, config) {
             }
           </div>
           <div class="camera-wm-line" data-role="live-wm-date"></div>
-          <div class="camera-wm-line" data-role="live-wm-worker" hidden style="display:none;"></div>
           <div class="camera-wm-line" data-role="live-wm-location" data-testid="live-wm-location"></div>
         </div>
       </div>
     </div>
     <div class="camera-fs-bottom">
       <div class="camera-fs-controls">
-        <button type="button" class="camera-fs-btn" data-role="refresh-live-loc">刷新定位</button>
-        <button type="button" class="camera-fs-shutter" data-role="snap-photo" data-testid="btn-snap-photo">拍照</button>
+        <button type="button" class="camera-fs-btn" data-role="refresh-live-loc">${icons.refresh}<span>刷新定位</span></button>
+        <button type="button" class="camera-fs-shutter" data-role="snap-photo" data-testid="btn-snap-photo" aria-label="拍照"></button>
         <button type="button" class="camera-fs-btn active" data-role="toggle-beauty" data-testid="btn-toggle-beauty" aria-pressed="true">美颜：开</button>
       </div>
     </div>
@@ -576,7 +580,6 @@ function openClockCaptureSheet(store, config) {
   photoSection.className = 'capture-media';
   photoSection.innerHTML = `
     <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;width:100%;max-width:100%;box-sizing:border-box;">
-      <button type="button" class="btn btn-primary btn-sm" style="min-width:0;" data-role="open-camera" data-testid="btn-open-camera">${icons.camera}<span>拍摄照片</span>${icons.next}</button>
       <label class="btn btn-secondary btn-sm" style="position:relative;overflow:hidden;min-width:0;">
         ${icons.photo}<span>从相册导入</span>${icons.next}
         <input type="file" accept="image/*" style="position:absolute;width:1px;height:1px;opacity:0;pointer-events:none;" data-testid="gallery-import-input" />
@@ -607,7 +610,12 @@ function openClockCaptureSheet(store, config) {
     <button aria-pressed="${!isStartMode}">下班打卡</button>`;
   kind.firstElementChild.onclick = () => switchKind(true);
   kind.lastElementChild.onclick = () => switchKind(false);
-  bodyEl.append(kind);
+  if (canSkip) {
+    kind.firstElementChild.textContent = '第 ' + (segmentCount + 1) + ' 段上班';
+    kind.lastElementChild.textContent = '第 ' + segmentCount + ' 段下班';
+    kind.prepend(kind.lastElementChild);
+  }
+  if (mode !== 'add_segment' || canSkip) bodyEl.insertBefore(kind, shiftInfoBox);
 
   // 3. Date & Time form fields
   const fieldsBox = document.createElement('div');
@@ -781,23 +789,22 @@ function openClockCaptureSheet(store, config) {
 
   const details = document.createElement('details');
   details.className = 'punch-details';
-  details.open = Boolean(transfer || backfillClockIn || clockOutOnlyMissing);
-  details.innerHTML = '<summary>打卡时间、类型和备注</summary>';
-  details.append(kind, fieldsBox);
+  details.open = Boolean(transfer?.expanded || backfillClockIn || clockOutOnlyMissing);
+  details.innerHTML = '<summary>时间、地点和备注</summary>';
+  details.append(fieldsBox);
   bodyEl.append(details);
 
   // Footer action button
   const footerEl = document.createElement('div');
   footerEl.style.display = 'flex';
-  footerEl.style.flexDirection = 'column';
-  footerEl.style.gap = '8px';
+  footerEl.style.gap = '10px';
   footerEl.style.width = '100%';
 
   const submitBtn = document.createElement('button');
   submitBtn.type = 'button';
   submitBtn.className = 'btn btn-primary btn-block';
   submitBtn.dataset.testid = isStartMode ? 'confirm-clock-in' : 'confirm-clock-out';
-  submitBtn.textContent =
+  const confirmLabel =
     mode === 'add_segment'
       ? `确认开启第 ${existingTargetSegments.length + 1} 段上班`
       : mode === 'clock_in'
@@ -805,11 +812,19 @@ function openClockCaptureSheet(store, config) {
         : clockOutOnlyMissing
           ? '仅记下班卡（标缺卡）'
           : '确认下班打卡';
+  footerEl.className = 'capture-actions';
+  footerEl.innerHTML = `<button type="button" class="btn btn-secondary" data-testid="btn-open-camera">${icons.camera}拍照</button>`;
+  const openCameraBtn = footerEl.firstElementChild;
   footerEl.append(submitBtn);
   function syncPhotoConfirm() {
-    const ready = Boolean(preparedPhoto?.blob) && !parsingGallery;
-    submitBtn.closest('.sheet-footer')?.toggleAttribute('hidden', !ready);
-    submitBtn.disabled = submitting || !ready;
+    const hasPhoto = Boolean(preparedPhoto?.blob);
+    setVisible(openCameraBtn, !hasPhoto);
+    openCameraBtn.disabled = submitting || parsingGallery;
+    submitBtn.disabled = submitting || parsingGallery || (!hasPhoto && photoMode !== 'none');
+    if (!submitting) {
+      submitBtn.textContent = hasPhoto || clockOutOnlyMissing
+        ? confirmLabel : '直接打卡';
+    }
   }
 
   const sheet = openSheet({
@@ -833,14 +848,12 @@ function openClockCaptureSheet(store, config) {
   photoSection.querySelector('.retake').onclick = () => openLiveCamera();
 
   // Element refs inside photoSection & fullscreen camera overlay
-  const openCameraBtn = photoSection.querySelector('[data-role="open-camera"]');
   const galleryImportInput = photoSection.querySelector('[data-testid="gallery-import-input"]');
   const photoDupWarningEl = photoSection.querySelector('[data-role="photo-dup-warning"]');
   const videoEl = cameraStageEl.querySelector('.camera-video');
   const liveWmBadgeEl = cameraStageEl.querySelector('[data-role="live-wm-badge"]');
   const liveWmTimeEl = cameraStageEl.querySelector('[data-role="live-wm-time"]');
   const liveWmDateEl = cameraStageEl.querySelector('[data-role="live-wm-date"]');
-  const liveWmWorkerEl = cameraStageEl.querySelector('[data-role="live-wm-worker"]');
   const liveWmLocationEl = cameraStageEl.querySelector('[data-role="live-wm-location"]');
   const cameraLocStatusEl = cameraStageEl.querySelector('[data-role="camera-loc-status"]');
   const refreshLiveLocBtn = cameraStageEl.querySelector('[data-role="refresh-live-loc"]');
@@ -979,9 +992,7 @@ function openClockCaptureSheet(store, config) {
       photoMode !== 'gallery';
 
     const badgeLabel = PURPOSE_LABELS?.[purpose] || (mode === 'clock_out' ? '下班' : '上班');
-    const badgeColor = PURPOSE_BADGE_COLORS?.[purpose] || '#17644e';
     liveWmBadgeEl.textContent = badgeLabel;
-    liveWmBadgeEl.style.background = badgeColor;
     liveWmTimeEl.textContent = useCustomTime
       ? `${activeTime}:00`
       : liveTimeSec;
@@ -994,17 +1005,7 @@ function openClockCaptureSheet(store, config) {
       typeof formatWatermarkDateLine === 'function'
         ? formatWatermarkDateLine(wmDate)
         : `${wmDate} ${formatChineseWeekday(wmDate, true)}`;
-    liveWmDateEl.textContent = formattedDateLine;
-
-    const trimmedWorker = workerName.trim();
-    if (trimmedWorker) {
-      liveWmWorkerEl.textContent = `打卡人：${trimmedWorker}`;
-      setVisible(liveWmWorkerEl, true);
-    } else {
-      liveWmWorkerEl.textContent = '';
-      setVisible(liveWmWorkerEl, false);
-    }
-
+    liveWmDateEl.textContent = [formattedDateLine, workerName.trim()].filter(Boolean).join(' · ');
     const trimmedLoc = locationName.trim();
     if (trimmedLoc) {
       if (isLocating && locationSource !== 'gps' && !userEditedLocation) {
@@ -1029,7 +1030,7 @@ function openClockCaptureSheet(store, config) {
       if (isLocating) {
         cameraLocStatusEl.textContent = `${customPrefix}${liveLocationOverlayNote || '正在定位与解析地址…'}`;
       } else if (trimmedLoc && locationSource === 'gps') {
-        cameraLocStatusEl.textContent = `${customPrefix}已定位：${trimmedLoc}`;
+        cameraLocStatusEl.textContent = `${customPrefix}已定位\n${trimmedLoc}`;
       } else {
         cameraLocStatusEl.textContent = `${customPrefix}${gpsStatusText || liveLocationOverlayNote || '可手动填写地点'}`;
       }
@@ -1070,6 +1071,12 @@ function openClockCaptureSheet(store, config) {
   }
 
   function updateShiftBanner() {
+    if (canSkip) {
+      shiftInfoBox.textContent = '第 ' + segmentCount + ' 段 ' + activeTargetSeg.clockIn + ' 上班' +
+        (deferOutId ? ' · 下班时间稍后在日历补' : '');
+      setVisible(shiftInfoBox, true);
+      return;
+    }
     if (mode === 'add_segment' && targetRecord) {
       const lastSeg = existingTargetSegments[existingTargetSegments.length - 1];
       shiftInfoBox.innerHTML = `
@@ -1103,13 +1110,15 @@ function openClockCaptureSheet(store, config) {
   }
 
   function updateLivePreview() {
-    photoSection.querySelector('.photo-time').textContent = (isStartMode ? clockInTime : clockOutTime) || '';
+    const punchTime = (isStartMode ? clockInTime : clockOutTime) || '';
+    photoSection.querySelector('.photo-time').textContent = punchTime;
+    if (canSkip || mode === 'clock_in') sheet.setTitle('打卡  ' + punchTime);
     updateShiftBanner();
 
     if (mode === 'add_segment') {
       if (parseTimeToMinutes(clockInTime) !== null) {
         const check = resolveSegmentTimeline([
-          ...existingTargetSegments,
+          ...priorSegments,
           { id: `seg_${existingTargetSegments.length + 1}`, clockIn: clockInTime, clockOut: null },
         ]);
         if (!check.valid) {
@@ -1147,6 +1156,11 @@ function openClockCaptureSheet(store, config) {
       return;
     }
 
+    if (mode === 'clock_out' && existingTargetSegments.some(seg => seg.deferredOut)) {
+      calcPreviewBox.textContent = '补齐之前的下班时间后，自动结算当天工时';
+      setVisible(calcPreviewBox, true);
+      return;
+    }
     if (mode === 'clock_out' && !clockOutOnlyMissing) {
       if (parseTimeToMinutes(clockInTime) !== null && parseTimeToMinutes(clockOutTime) !== null) {
         try {
@@ -1207,7 +1221,7 @@ function openClockCaptureSheet(store, config) {
 
   function updateLocationDisplay() {
     locBadgeEl.className = getLocationTagClass(locationSource);
-    locBadgeEl.textContent = getLocationTagLabel(locationSource);
+    locBadgeEl.textContent = photoRecognizedLocation ? '照片识别' : getLocationTagLabel(locationSource);
     gpsHintEl.textContent = gpsStatusText;
 
     locMatchesEl.innerHTML = '';
@@ -1225,7 +1239,7 @@ function openClockCaptureSheet(store, config) {
       for (const loc of sortedLocs.slice(0, 4)) {
         chipItems.push({
           name: loc.name,
-          source: 'last',
+          source: 'manual',
           label: loc.name,
         });
       }
@@ -1240,6 +1254,8 @@ function openClockCaptureSheet(store, config) {
         chip.textContent = item.label;
         chip.addEventListener('click', () => {
           userEditedLocation = true;
+          photoRecognizedLocation = false;
+          gpsStatusText = item.source === 'gps' ? '已选择匹配地点' : '已选择常用地点';
           liveLocationOverlayNote = '';
           locationName = item.name;
           locationSource = item.source;
@@ -1284,7 +1300,7 @@ function openClockCaptureSheet(store, config) {
         locationCoords = resolved.coords;
       }
       matchedLocations = resolved.allMatches || [];
-      gpsStatusText = resolved.gpsStatusText || '定位完成';
+      if (!userEditedLocation) gpsStatusText = resolved.gpsStatusText || '定位完成';
 
       if (resolved.gpsReason === 'ok' && resolved.source === 'gps' && resolved.name) {
         liveLocationState = 'resolved';
@@ -1331,7 +1347,7 @@ function openClockCaptureSheet(store, config) {
       isLocating = false;
       liveLocationState = 'error';
       liveLocationOverlayNote = '定位失败（可手动填写）';
-      gpsStatusText = '获取定位失败，可手动填写或点选常用地点';
+      if (!userEditedLocation) gpsStatusText = '获取定位失败，可手动填写或点选常用地点';
       updateLocationDisplay();
       updateLiveWatermarkOverlay();
     }
@@ -1763,8 +1779,8 @@ function openClockCaptureSheet(store, config) {
     } catch (err) {
       parsingGallery = false;
       preparedPhoto = null;
-      syncPhotoConfirm();
       photoMode = 'none';
+      syncPhotoConfirm();
       timeLockedByPhoto = false;
       currentRawPhotoHash = null;
       setVisible(previewWrapEl, false);
@@ -1985,7 +2001,6 @@ function openClockCaptureSheet(store, config) {
         return;
       }
       restoreGallery = null;
-      details.open = true;
       stopCameraStream();
 
       // Snap locks onto live minute ONLY when user has NOT manually calibrated time
@@ -2171,6 +2186,8 @@ function openClockCaptureSheet(store, config) {
     const nextVal = locationInput.value;
     if (nextVal === locationName) return;
     locationName = nextVal;
+    photoRecognizedLocation = false;
+    gpsStatusText = '';
     locationSource = locationName.trim() ? 'manual' : 'empty';
     updateLocationDisplay();
     updateLiveWatermarkOverlay();
@@ -2201,7 +2218,12 @@ function openClockCaptureSheet(store, config) {
     const active = current.activeScan?.activeRecords?.[0];
     const existing = current.recordsByDate?.[workDate];
     let next;
-    if (start) {
+    if (canSkip && start) {
+      next = { mode: 'add_segment', purpose: 'clock_in', title: '下一段上班',
+        initialWorkDate: workDate, targetRecord, deferOutId: activeTargetSeg.id };
+    } else if (start && active) {
+      return showToast('跨夜班次请先在首页处理', 'warning');
+    } else if (start) {
       const append = existing && deriveRecordStatus(existing, getLiveNowMs(store)) === RECORD_STATUS.COMPLETE;
       next = {
         mode: append ? 'add_segment' : 'clock_in', purpose: 'clock_in',
@@ -2213,6 +2235,7 @@ function openClockCaptureSheet(store, config) {
       if (!next || closed || submitting) return;
     }
     const draft = {
+      expanded: details.open,
       cleanImage, photoMode, preparedPhoto, parsedCandidates, currentRawPhotoHash,
       time: isStartMode ? clockInTime : clockOutTime, userEditedTime, timeLockedByPhoto,
       galleryDateNeedsConfirm, locationName, locationSource, locationCoords, gpsStatusText,
@@ -2273,8 +2296,8 @@ function openClockCaptureSheet(store, config) {
   async function submitPrimary() {
     if (closed || submitting || store.getState().saving) return;
     if (parsingGallery) return showToast('请等待照片识别完成', 'info');
-    if (!preparedPhoto?.blob) return showToast('请先拍摄照片或从相册导入', 'warning');
-    if (isStartMode && store.getState().activeScan?.activeCount) {
+    if (cameraOpen || (photoMode !== 'none' && !preparedPhoto?.blob)) return;
+    if (isStartMode && !deferOutId && store.getState().activeScan?.activeCount) {
       return showToast('有进行中的班次，请先完成下班打卡或在首页处理缺卡', 'warning');
     }
 
@@ -2298,7 +2321,7 @@ function openClockCaptureSheet(store, config) {
 
     if (mode === 'add_segment') {
       const check = resolveSegmentTimeline([
-        ...existingTargetSegments,
+        ...priorSegments,
         { id: `seg_${existingTargetSegments.length + 1}`, clockIn: clockInTime, clockOut: null },
       ]);
       if (!check.valid) {
@@ -2308,6 +2331,9 @@ function openClockCaptureSheet(store, config) {
     }
 
     if (mode === 'clock_out') {
+      if (!targetRecord && store.getState().recordsByDate?.[workDate]) {
+        return showToast('当天已有记录，请在日历选择要补的时段', 'warning');
+      }
       if (parseTimeToMinutes(clockOutTime) === null) {
         showToast(
           photoMode === 'gallery' ? UNRECOGNIZED_TIME_MESSAGE : '请选择有效的下班时间',
@@ -2360,6 +2386,7 @@ function openClockCaptureSheet(store, config) {
     try {
       if (mode === 'add_segment') {
         await store.startNextSegment({
+          deferOutId, reviewedRecord: targetRecord,
           workDate,
           clockIn: clockInTime,
           workerName: trimmedWorker,
@@ -2369,7 +2396,6 @@ function openClockCaptureSheet(store, config) {
           photo: photoPayload,
           note: trimmedNote,
         });
-        showToast(`已开启第 ${existingTargetSegments.length + 1} 段上班（${clockInTime}）`, 'success');
       } else if (mode === 'clock_in') {
         await store.clockIn({
           workDate,
@@ -2381,9 +2407,9 @@ function openClockCaptureSheet(store, config) {
           photo: photoPayload,
           note: trimmedNote,
         });
-        showToast(`上班打卡成功（${clockInTime}）`, 'success');
       } else if (mode === 'clock_out') {
         await store.clockOut({
+          reviewedRecord: targetRecord,
           targetWorkDate: workDate,
           clockInIfNew: backfillClockIn ? clockInTime : null,
           clockOut: clockOutTime,
@@ -2396,12 +2422,6 @@ function openClockCaptureSheet(store, config) {
           note: trimmedNote,
           manualMissing: clockOutOnlyMissing,
         });
-        showToast(
-          clockOutOnlyMissing
-            ? `已记录下班卡（${clockOutTime}），并标为缺卡`
-            : `下班打卡成功（${clockOutTime}）`,
-          'success',
-        );
       }
       return true;
     } catch (err) {
@@ -2415,7 +2435,6 @@ function openClockCaptureSheet(store, config) {
   confirmationMotion = bindPunchConfirmation({
     sheet,
     button: submitBtn,
-    photo: () => preparedPhoto?.blob,
     submit: submitPrimary,
   });
   syncPhotoConfirm();
@@ -2442,24 +2461,21 @@ export function openClockInFlow(store, options = {}) {
   });
 }
 
-/**
- * Opens the '+ 再加一段' sheet for adding segment 2+ to an already completed shift on the same day.
- * Blocked whenever any shift is still active.
- */
 export function openAddSegmentFlow(store, { targetRecord = null } = {}) {
   const state = store.getState();
-  if (state.activeScan?.activeCount > 0 || state.activeScan?.hasConflict) {
-    showToast('当前已有进行中的班次，请先完成下班打卡后再添加新一段', 'warning');
-    return null;
-  }
   const nowMs = getLiveNowMs(store);
   const todayDate = formatLocalDate(new Date(nowMs));
-  const resolved = targetRecord || state.recordsByDate?.[todayDate] || null;
-  if (!resolved || deriveRecordStatus(resolved, nowMs) !== RECORD_STATUS.COMPLETE) {
-    showToast('仅当当日班次已下班结束时才可再加一段', 'warning');
+  const resolved = targetRecord || state.recordsByDate?.[todayDate];
+  const segments = resolved ? getRecordSegments(resolved) : [];
+  const active = state.activeScan?.activeRecords?.[0];
+  const deferOutId = active && active.workDate === todayDate && resolved?.workDate === todayDate
+    ? getActiveSegment(active)?.id : null;
+  if (!resolved || state.activeScan?.hasConflict || (active && !deferOutId) ||
+      (!deferOutId && !segments.at(-1)?.clockOut)) {
+    showToast('请先在日历核对当前班次', 'warning');
     return null;
   }
-  const nextIndex = getRecordSegments(resolved).length + 1;
+  const nextIndex = segments.length + 1;
   return openClockCaptureSheet(store, {
     mode: 'add_segment',
     title: `再加一段上班（第 ${nextIndex} 段）`,
@@ -2467,6 +2483,7 @@ export function openAddSegmentFlow(store, { targetRecord = null } = {}) {
     initialWorkDate: resolved.workDate,
     allowEditWorkDate: false,
     targetRecord: resolved,
+    deferOutId,
   });
 }
 

@@ -260,7 +260,9 @@ export function renderHomeTab(containerEl, store) {
   const record = activeCount === 1 ? activeRecords[0] : todayRecord;
   const working = activeCount === 1;
   const complete = todayStatus === RECORD_STATUS.COMPLETE && !working;
-  const last = record && getRecordSegments(record).at(-1);
+  const segments = record ? getRecordSegments(record) : [];
+  const last = segments.at(-1);
+  const pending = segments.flatMap((s,i) => s.deferredOut ? [i+1] : []);
   const time = working ? getActiveSegment(record)?.clockIn : last?.clockOut || last?.clockIn;
   const location = record?.locationName || state.settings?.lastLocationName;
   let status = '今日未打卡';
@@ -270,14 +272,18 @@ export function renderHomeTab(containerEl, store) {
   else if (todayStatus === RECORD_STATUS.NO_WORK) status = '今日调休';
   else if (todayStatus === RECORD_STATUS.MISSING) status = '今日缺卡';
 
+  if (!hasConflict && pending.length) status = (working ? '第 ' + segments.length + ' 段工作中' : '已下班') +
+    ' · 第 ' + pending.join('、') + ' 段待补下班';
+
   containerEl.closest('.app-shell').dataset.mode = working ? '1' : complete ? '2' : '0';
   const face = document.createElement('section');
   face.className = 'punch-face';
   const value = time || formatLocalTime(nowDateObj);
   const [hour, minute] = value.split(':');
+  const digits = `<span>${escapeHtml(hour)}</span><span class="punch-time-separator">:</span><span>${escapeHtml(minute)}</span>`;
   face.innerHTML = `
     <div class="punch-date">${nowDateObj.getMonth() + 1} 月 ${nowDateObj.getDate()} 日　${formatChineseWeekday(todayDate, true)}</div>
-    <div class="punch-time" data-testid="home-live-clock" data-text="${escapeHtml(value)}"><span>${escapeHtml(hour)}</span><span class="punch-time-separator">:</span><span>${escapeHtml(minute)}</span></div>
+    <div class="punch-time" data-testid="home-live-clock" data-text="${escapeHtml(value)}"><span>${digits}</span><span class="punch-reflection" aria-hidden="true">${digits}</span></div>
     <button class="punch-status" data-testid="${working ? 'active-shift-card' : 'punch-status'}">${status}</button>
     <button class="punch-place">${icons.pin}<span>${escapeHtml(location || '添加地点')}</span></button>
     <div class="punch-stats">
@@ -295,13 +301,16 @@ export function renderHomeTab(containerEl, store) {
       if (clockDisplay.dataset.text !== current) {
         const [nextHour, nextMinute] = current.split(':');
         clockDisplay.dataset.text = current;
-        clockDisplay.firstElementChild.textContent = nextHour;
-        clockDisplay.lastElementChild.textContent = nextMinute;
+        for (const row of clockDisplay.children) {
+          row.firstElementChild.textContent = nextHour;
+          row.lastElementChild.textContent = nextMinute;
+        }
       }
     }, 1000);
   }
   face.querySelector('.punch-status').onclick = () => {
     if (hasConflict) return openConflictRepairSheet(store);
+    if (pending.length && !working) return openDayDetailDrawer(store, record.workDate);
     const body = document.createElement('div');
     body.className = 'punch-options';
     const action = (text, fn, id) => {
@@ -312,11 +321,14 @@ export function renderHomeTab(containerEl, store) {
       button.onclick = () => { sheet.close(); fn(); };
       body.append(button);
     };
+    if (pending.length) action('补第 ' + pending[0] + ' 段下班', () => openDayDetailDrawer(store, record.workDate), 'btn-repair-out');
     if (working) {
       const preview = getActivePreviewCalc(record, getLiveNowMs(store, store.getState()));
-      body.textContent = `${record.workDate}　预计 ${formatMinutesToChineseDuration(preview?.totalMinutes || 0)}`;
+      body.prepend(`${record.workDate}　预计 ${formatMinutesToChineseDuration(preview?.totalMinutes || 0)}`);
       action('下班打卡', () => openClockOutFlow(store), 'btn-clock-out');
-      action('标缺卡并开启新班', async () => {
+      if (record.workDate === todayDate) {
+        action('第 ' + (segments.length + 1) + ' 段上班', () => openAddSegmentFlow(store, { targetRecord: record }), 'btn-missing-and-new');
+      } else action('标缺卡并开启新班', async () => {
         if (!await openConfirmDialog({
           title: '标缺卡并开启新班',
           message: `将 ${record.workDate}（上班 ${record.clockIn}）标为缺卡，并立即开启新班？`,
@@ -329,8 +341,9 @@ export function renderHomeTab(containerEl, store) {
           showToast(err.message, 'error');
         }
       }, 'btn-missing-and-new');
+    } else if (complete) {
+      action('再加一段', () => openAddSegmentFlow(store), 'btn-add-segment');
     } else {
-      if (complete) action('再加一段', () => openAddSegmentFlow(store), 'btn-add-segment');
       action('上班打卡', () => openClockInFlow(store), 'btn-clock-in');
       action('下班打卡', () => openClockOutFlow(store), 'btn-clock-out');
     }
@@ -392,7 +405,7 @@ export function punchToday(store) {
   if (state.activeScan?.activeCount === 1) return openClockOutFlow(store);
   const now = getLiveNowMs(store, state);
   const record = state.recordsByDate?.[formatLocalDate(new Date(now))];
-  if (record && deriveRecordStatus(record, now) === RECORD_STATUS.COMPLETE) {
+  if (record && (deriveRecordStatus(record, now) === RECORD_STATUS.COMPLETE || getRecordSegments(record).some(s => s.deferredOut))) {
     return openAddSegmentFlow(store, { targetRecord: record });
   }
   return openClockInFlow(store);

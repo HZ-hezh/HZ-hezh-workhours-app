@@ -271,7 +271,7 @@ export function getRecordPhotoSummary(record, photosOrMap = null) {
  * 2. record.noWork === true -> 'no_work'
  * 3. record.manualMissing === true -> 'missing'
  * 4. Open last segment with valid clockIn, null clockOut, valid clockInAt, 0 <= (nowMs - clockInAt) < MS_PER_DAY
- *    (and all prior segments complete) -> 'active'
+ *    (and each prior segment complete or deliberately deferred) -> 'active'
  * 5. Fallback -> 'missing'
  */
 export function deriveRecordStatus(record, nowMs) {
@@ -304,12 +304,12 @@ export function deriveRecordStatus(record, nowMs) {
 
   // 4. Active shift (strictly < 24h from active segment's clockInAt)
   if (segments.length > 0) {
-    const priorComplete = segments
+    const priorResolved = segments
       .slice(0, -1)
-      .every((seg) => seg && seg.clockIn !== null && seg.clockOut !== null);
+      .every((seg) => seg && seg.clockIn !== null && (seg.clockOut !== null || seg.deferredOut === true));
     const lastSeg = segments[segments.length - 1];
     if (
-      priorComplete &&
+      priorResolved &&
       lastSeg &&
       lastSeg.clockIn !== null &&
       parseTimeToMinutes(lastSeg.clockIn) !== null &&
@@ -355,6 +355,7 @@ export function normalizeRecordOnSave(record) {
       id: typeof seg?.id === 'string' && seg.id.trim().length > 0 ? seg.id.trim() : `seg_${idx + 1}`,
       clockIn: seg?.clockIn ?? null,
       clockOut: seg?.clockOut ?? null,
+      deferredOut: seg?.deferredOut === true,
       inPhotoId: seg?.inPhotoId ?? null,
       outPhotoId: seg?.outPhotoId ?? null,
       inPhotoState: seg?.inPhotoState ?? null,
@@ -424,6 +425,7 @@ export function normalizeRecordOnSave(record) {
       clockInAt,
       clockOut,
       clockOutAt,
+      ...(seg.deferredOut && !clockOut && idx < rawSegments.length - 1 ? { deferredOut: true } : {}),
       inPhotoId: inSlot.photoId,
       outPhotoId: outSlot.photoId,
       inPhotoState: inSlot.photoState,
