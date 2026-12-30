@@ -565,7 +565,7 @@ function openClockCaptureSheet(store, config) {
   bodyEl.className = 'capture-body';
   // 1. Shift banner for clock_out / add_segment
   const shiftInfoBox = document.createElement('div');
-  shiftInfoBox.className = 'settings-hint';
+  shiftInfoBox.className = mode === 'add_segment' ? 'settings-hint punch-segment-hint' : 'settings-hint';
   setVisible(shiftInfoBox, false);
   bodyEl.appendChild(shiftInfoBox);
 
@@ -1071,18 +1071,19 @@ function openClockCaptureSheet(store, config) {
   }
 
   function updateShiftBanner() {
-    if (canSkip) {
-      shiftInfoBox.textContent = '第 ' + segmentCount + ' 段 ' + activeTargetSeg.clockIn + ' 上班' +
-        (deferOutId ? ' · 下班时间稍后在日历补' : '');
+    if (mode === 'add_segment' && targetRecord) {
+      const heading = document.createElement('strong');
+      heading.textContent = '第 ' + (segmentCount + 1) + ' 段上班';
+      const detail = document.createElement('span');
+      detail.textContent = deferOutId
+        ? '保存后，第 ' + segmentCount + ' 段下班待补，可在日历补录。'
+        : '第 ' + segmentCount + ' 段已于 ' + existingTargetSegments.at(-1).clockOut + ' 下班。';
+      shiftInfoBox.replaceChildren(heading, detail);
       setVisible(shiftInfoBox, true);
       return;
     }
-    if (mode === 'add_segment' && targetRecord) {
-      const lastSeg = existingTargetSegments[existingTargetSegments.length - 1];
-      shiftInfoBox.innerHTML = `
-        <strong>追加第 ${existingTargetSegments.length + 1} 段上班：</strong>
-        ${escapeHtml(targetRecord.workDate)} ${escapeHtml(formatChineseWeekday(targetRecord.workDate))} · 上一段 ${escapeHtml(lastSeg?.clockIn || '--:--')}-${escapeHtml(lastSeg?.clockOut || '--:--')}
-      `;
+    if (canSkip) {
+      shiftInfoBox.textContent = '第 ' + segmentCount + ' 段 ' + activeTargetSeg.clockIn + ' 上班';
       setVisible(shiftInfoBox, true);
       return;
     }
