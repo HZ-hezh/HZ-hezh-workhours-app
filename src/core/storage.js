@@ -2862,6 +2862,26 @@ export async function commitBatchPlanTransaction(plan) {
   return runShiftWriteTransaction(tx => writeBatchPlan(tx, plan));
 }
 
+async function assertBatchRecordUnchanged(tx, workDate, existing, reviewed) {
+  const conflict = () => new Error(workDate + ' 的工时记录已变更，请重新打开批量导图核对');
+  if (!existing || !reviewed) throw conflict();
+
+  // Match the migration used when the preview read the record, including old photo slots.
+  const photos = await tx.objectStore('photos').index('by_workDate').getAll(workDate);
+  const blobs = tx.objectStore('photo_blobs');
+  const dayPhotos = await Promise.all(photos.map(async photo =>
+    photo.cleaned || await blobs.getKey(photo.id) ? photo : { ...photo, missingFile: true },
+  ));
+  const current = migrateRecordToV2(existing, { dayPhotos });
+  // Two edits can share an updatedAt value, for example after clock calibration.
+  const sortObjectKeys = (_key, value) => isPlainObject(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+    : value;
+  if (JSON.stringify(current, sortObjectKeys) !== JSON.stringify(reviewed, sortObjectKeys)) {
+    throw conflict();
+  }
+}
+
 async function writeBatchPlan(tx, plan) {
   const settingsEntry = await tx.objectStore('meta').get('settings');
   const settings = mergeWithDefaultSettings(settingsEntry?.value);
@@ -2917,10 +2937,7 @@ async function writeBatchPlan(tx, plan) {
     }
 
     if (policy === CONFLICT_POLICIES.OVERWRITE) {
-      const reviewed = plan.existingByDate?.[workDate];
-      if (!existing || !reviewed || existing.createdAt !== reviewed.createdAt || existing.updatedAt !== reviewed.updatedAt) {
-        throw new Error(`${workDate} 的工时记录已变更，请重新打开批量导图核对`);
-      }
+      await assertBatchRecordUnchanged(tx, workDate, existing, plan.existingByDate?.[workDate]);
     }
 
     const scheduledWorkday =
