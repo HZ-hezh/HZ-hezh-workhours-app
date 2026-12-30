@@ -10,7 +10,7 @@ import {
   deleteUserProfile,
   setActiveDbName,
 } from './core/storage.js';
-import { deriveRecordStatus, RECORD_STATUS } from './core/status.js';
+import { deriveRecordStatus, getRecordSegments, RECORD_STATUS } from './core/status.js';
 import { createAppStore } from './state/app-state.js';
 import {
   escapeHtml,
@@ -394,8 +394,10 @@ async function bootstrap() {
         const inProgress = state.activeScan?.activeCount > 0;
         const today = state.recordsByDate?.[state.todayDate];
         const complete = today && deriveRecordStatus(today, store.getNowMs()) === RECORD_STATUS.COMPLETE;
+        const segments = today ? getRecordSegments(today) : [];
+        const canAppend = complete || (segments.at(-1)?.clockOut && segments.some(seg => seg.deferredOut));
         const action = state.activeScan?.hasConflict ? '修复班次冲突'
-          : inProgress ? '下班打卡' : complete ? '再次打卡' : '上班打卡';
+          : inProgress ? '下班打卡' : canAppend ? '第 ' + (segments.length + 1) + ' 段打卡' : '上班打卡';
         btn.setAttribute('aria-label', isCurrent ? action : '返回打卡');
         btn.querySelector('.tab-label').textContent = action;
       }

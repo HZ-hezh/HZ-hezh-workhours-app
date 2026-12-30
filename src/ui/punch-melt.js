@@ -8,7 +8,7 @@ const rrnd = (i) => {
 };
 const smooth = (x) => ease(clamp(x)),
   TAU = Math.PI * 2,
-  holdDelay = 190,
+  holdDelay = 350,
   chargeMs = 1550;
 const streams = Array.from({ length: 23 }, (_, i) => {
   const a = i * 2.39996 + 0.21 * rrnd(i);
@@ -577,12 +577,7 @@ export function createMelt(shell, mainBtn, { sheetEl: sheet, backdropEl }, textu
       cctx.restore();
     }
   }
-  function pulse(hasPhoto, finish) {
-    const duration = hasPhoto ? 720 : 490;
-    const width = hasPhoto ? 34 : 50;
-    const power = hasPhoto ? 2.5 : 5;
-    const opacity = hasPhoto ? 0.27 : 0.45;
-    const easeOut = hasPhoto ? 1.22 : 1.5;
+  function pulse(finish) {
     const o = rect(mainBtn),
       dist = Math.hypot(Math.max(o.x, cw - o.x), Math.max(o.y, ch - o.y)),
       start = performance.now();
@@ -590,11 +585,12 @@ export function createMelt(shell, mainBtn, { sheetEl: sheet, backdropEl }, textu
     phone.style.setProperty('--origin-x', o.x + 'px');
     phone.style.setProperty('--origin-y', o.y + 'px');
     function frame(now) {
-      const t = clamp((now - start) / duration);
-      const rad = (1 - (1 - t) ** easeOut) * (dist + 160);
+      const t = clamp((now - start) / 840),
+        rad = (1 - (1 - t) ** 1.2) * (dist + 160),
+        width = 32;
       phone.style.setProperty('--solid', Math.max(0, rad - width) + 'px');
       phone.style.setProperty('--edge', Math.max(0, rad + width) + 'px');
-      soundlessRipple(o, rad, width, power, targets, Math.sin(Math.PI * t) * opacity);
+      soundlessRipple(o, rad, width, 2.2, targets, Math.sin(Math.PI * t) ** 2 * 0.24);
       if (t < 1) visualRaf = requestAnimationFrame(frame);
       else finish();
     }
@@ -796,9 +792,9 @@ export function createMelt(shell, mainBtn, { sheetEl: sheet, backdropEl }, textu
     frame(start);
   }
   function success(g, background, finish) {
-    prior.style.backgroundImage = background;
+    prior.style.background = background;
     if (g.ball) releaseCore(g, finish);
-    else pulse(g.hasPhoto, finish);
+    else pulse(finish);
   }
   return { start, paint, success, dispose };
 }
