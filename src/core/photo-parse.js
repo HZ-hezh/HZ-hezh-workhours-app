@@ -2404,18 +2404,22 @@ export async function parseBatchPhotosSerial(
 
       let parsed = null;
       let photoData = null;
-      let compressError = null;
+      let fileError = null;
       try {
         // Run the EXACT SAME offline recognition pipeline on the original file as parseSinglePhoto,
         // reusing the single pre-decoded bitmap across eng OCR, chi OCR, and gallery compression.
-        parsed = await parsePhotoWithSession(file, getEngSession, {
-          savedLocations,
-          getChiSession,
-          signal,
-          nowMs,
-          cleanImage: prepared.cleanImage,
-          preloaded: prepared.preloaded,
-        });
+        try {
+          parsed = await parsePhotoWithSession(file, getEngSession, {
+            savedLocations,
+            getChiSession,
+            signal,
+            nowMs,
+            cleanImage: prepared.cleanImage,
+            preloaded: prepared.preloaded,
+          });
+        } catch (err) {
+          fileError = err instanceof Error ? err.message : String(err);
+        }
 
         if (signal?.aborted) {
           cancelled = true;
@@ -2425,7 +2429,7 @@ export async function parseBatchPhotosSerial(
         try {
           photoData = await compressGalleryPhoto(file, { cleanImage: prepared.cleanImage });
         } catch (err) {
-          compressError = err instanceof Error ? err.message : String(err);
+          fileError = err instanceof Error ? err.message : String(err);
         }
       } finally {
         releaseCleanImageSafe(prepared.cleanImage);
@@ -2440,7 +2444,7 @@ export async function parseBatchPhotosSerial(
         id: createBatchItemId(i),
         fileName,
         ...parsed,
-        errorMessage: compressError || parsed.errorMessage || null,
+        errorMessage: fileError || parsed?.errorMessage || null,
         contentHash,
         photoData,
       });

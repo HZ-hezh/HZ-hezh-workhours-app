@@ -2566,7 +2566,6 @@ export function openCompOffFlow(store, options = {}) {
   let workDate = options.workDate || formatLocalDate(new Date(getLiveNowMs(store)));
   let note = options.note || '';
   let submitting = false;
-  let confirmationMotion;
   let closed = false;
   let unsubscribe = null;
 
@@ -2636,6 +2635,7 @@ export function openCompOffFlow(store, options = {}) {
     title: '调休',
     bodyEl,
     footerEl: confirmBtn,
+    beforeClose: () => !submitting,
     onClose: () => {
       if (closed) return;
       closed = true;

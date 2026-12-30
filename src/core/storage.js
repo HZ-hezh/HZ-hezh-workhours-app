@@ -402,18 +402,13 @@ export function findDuplicatePhoto(
 /**
  * Collects all photo IDs owned by currently live shift records:
  * - explicit segment `inPhotoId` / `outPhotoId` references on every live record, plus
- * - photo entries attached to any live record's `workDate`.
- * When `records` is empty, strictly returns an empty Set (0 records => 0 active hashes).
+ * - photo entries attached to a live record's date, or intentionally archived
+ *   by batch import as standalone attachments.
  */
 export function collectLiveRecordPhotoIds(records = [], rawPhotos = []) {
   const liveIds = new Set();
-  if (!Array.isArray(records) || records.length === 0) {
-    return liveIds;
-  }
-
   const liveDates = new Set();
-  for (let i = 0; i < records.length; i += 1) {
-    const rec = records[i];
+  for (const rec of Array.isArray(records) ? records : []) {
     if (!rec || typeof rec !== 'object') {
       continue;
     }
@@ -438,7 +433,9 @@ export function collectLiveRecordPhotoIds(records = [], rawPhotos = []) {
     for (let i = 0; i < rawPhotos.length; i += 1) {
       const p = rawPhotos[i];
       if (!p || typeof p.id !== 'string' || !p.id.trim()) continue;
-      if (typeof p.workDate === 'string' && liveDates.has(p.workDate.trim())) {
+      const isStandaloneAttachment =
+        p.source === 'batch' && p.purpose === 'attachment' && isValidDateString(p.workDate);
+      if (isStandaloneAttachment || (typeof p.workDate === 'string' && liveDates.has(p.workDate.trim()))) {
         liveIds.add(p.id.trim());
       }
     }
@@ -448,32 +445,24 @@ export function collectLiveRecordPhotoIds(records = [], rawPhotos = []) {
 }
 
 /**
- * Queries IndexedDB directly using `records` as the SINGLE source of truth:
- * only photos referenced by live `records` (segment in/out or live record date attachments)
- * whose blobs actually exist in `photo_blobs` (non-cleaned, non-missing) contribute hashes.
- * When `records` is empty, strictly returns empty `activePhotos`, `activeBlobIds`, and `hashes`.
+ * Reads hashes for live photos whose metadata and blobs both exist.
  */
 export async function getActivePhotoHashes(dbOverride = null) {
   const db = dbOverride || (await openAppDb());
   const tx = db.transaction(['records', 'photos', 'photo_blobs'], 'readonly');
   const donePromise = tx.done;
   donePromise.catch(() => {});
+  const result = await readActivePhotoHashes(tx);
+  await donePromise;
+  return result;
+}
 
+async function readActivePhotoHashes(tx) {
   const [rawRecords, rawPhotos, blobKeys] = await Promise.all([
     tx.objectStore('records').getAll(),
     tx.objectStore('photos').getAll(),
     tx.objectStore('photo_blobs').getAllKeys(),
   ]);
-  await donePromise;
-
-  if (!Array.isArray(rawRecords) || rawRecords.length === 0) {
-    return {
-      activePhotos: [],
-      activeBlobIds: new Set(),
-      hashes: new Set(),
-      hashSources: new Map(),
-    };
-  }
 
   const liveRecordPhotoIds = collectLiveRecordPhotoIds(rawRecords, rawPhotos);
   const blobKeySet = new Set(blobKeys);
@@ -540,8 +529,8 @@ export async function findDuplicatePhotoFresh({ contentHash = null } = {}, dbOve
 }
 
 /**
- * Atomically deletes all orphan `photos` and `photo_blobs` entries not referenced by any
- * live shift record in `records` in ONE readwrite transaction.
+ * Removes orphan photo metadata and blobs in one readwrite transaction.
+ * Photos tied to a live record or intentionally archived as standalone attachments are retained.
  */
 export async function purgeOrphanPhotos(dbOverride = null) {
   const db = dbOverride || (await openAppDb());
@@ -1026,7 +1015,40 @@ export async function getPhotoBlobUrl(photoId) {
  * Supports optional `photoBinding: { segmentId, slot: 'in'|'out' }` to bind the saved primary photo ID
  * directly onto the target segment slot before writing.
  */
-export async function saveShiftTransaction({
+export async function saveShiftTransaction(payload = {}) {
+  return runShiftWriteTransaction(tx => writeShiftRecord(tx, payload));
+}
+
+async function runShiftWriteTransaction(write) {
+  const db = await openAppDb();
+  const tx = db.transaction(['records', 'photos', 'photo_blobs', 'locations', 'meta'], 'readwrite');
+  const donePromise = tx.done;
+  donePromise.catch(() => {});
+  try {
+    const result = await write(tx);
+    await donePromise;
+    return result;
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // The browser may already have aborted the transaction.
+    }
+    await donePromise.catch(() => {});
+    throw normalizeStorageError(err);
+  }
+}
+
+async function putPhotoPairs(tx, pairs) {
+  const photosStore = tx.objectStore('photos');
+  const blobsStore = tx.objectStore('photo_blobs');
+  for (const pair of pairs) {
+    await photosStore.put(pair.meta);
+    await blobsStore.put(pair.blobEntry);
+  }
+}
+
+async function writeShiftRecord(tx, {
   record,
   isStrictlyNew = false,
   photo = null,
@@ -1034,6 +1056,7 @@ export async function saveShiftTransaction({
   photoBinding = null,
   locationConfirm = null,
   settingsPatch = null,
+  dayOverride = null,
 } = {}) {
   const nowMs = Date.now();
   const photoInputs = [];
@@ -1077,76 +1100,67 @@ export async function saveShiftTransaction({
     assertValid(validateSettingsFields(settingsPatch), 'Invalid settingsPatch');
   }
 
-  const db = await openAppDb();
-  const tx = db.transaction(['records', 'photos', 'photo_blobs', 'locations', 'meta'], 'readwrite');
-  const donePromise = tx.done;
-  donePromise.catch(() => {});
-
   let savedLocation = null;
   let updatedSettings = null;
 
-  try {
-    const recordsStore = tx.objectStore('records');
-    if (isStrictlyNew === true) {
-      await recordsStore.add(normalized);
-    } else {
-      await recordsStore.put(normalized);
+  const recordsStore = tx.objectStore('records');
+  if (dayOverride === false) {
+    const current = await recordsStore.get(normalized.workDate);
+    if (current && !current.noWork && (current.clockIn || current.clockOut || current.segments?.length)) {
+      throw new Error('该日期已有打卡记录，请先到日历核对后再安排休息');
+    }
+  }
+  if (isStrictlyNew === true) {
+    await recordsStore.add(normalized);
+  } else {
+    await recordsStore.put(normalized);
+  }
+
+  if (photoPairs.length) await putPhotoPairs(tx, photoPairs);
+
+  let confirmedLocationName = '';
+  if (locationConfirm && typeof locationConfirm === 'object') {
+    const locationsStore = tx.objectStore('locations');
+    const existingLocations = await locationsStore.getAll();
+    const confirmNowMs = isValidInteger(locationConfirm.nowMs) ? locationConfirm.nowMs : nowMs;
+    const locResult = upsertLocationOnConfirm(existingLocations, {
+      name: locationConfirm.name,
+      coords: locationConfirm.coords ?? null,
+      radius: locationConfirm.radius,
+      nowMs: confirmNowMs,
+    });
+
+    if (locResult?.savedLocation) {
+      assertValid(validateLocation(locResult.savedLocation), 'Invalid saved location');
+      await locationsStore.put(locResult.savedLocation);
+      savedLocation = locResult.savedLocation;
     }
 
-    if (photoPairs.length > 0) {
-      const photosStore = tx.objectStore('photos');
-      const blobsStore = tx.objectStore('photo_blobs');
-      for (const pair of photoPairs) {
-        await photosStore.put(pair.meta);
-        await blobsStore.put(pair.blobEntry);
-      }
+    if (typeof locationConfirm.name === 'string' && locationConfirm.name.trim().length > 0) {
+      confirmedLocationName = locationConfirm.name.trim();
     }
+  }
 
-    let confirmedLocationName = '';
-    if (locationConfirm && typeof locationConfirm === 'object') {
-      const locationsStore = tx.objectStore('locations');
-      const existingLocations = await locationsStore.getAll();
-      const confirmNowMs = isValidInteger(locationConfirm.nowMs) ? locationConfirm.nowMs : nowMs;
-      const locResult = upsertLocationOnConfirm(existingLocations, {
-        name: locationConfirm.name,
-        coords: locationConfirm.coords ?? null,
-        radius: locationConfirm.radius,
-        nowMs: confirmNowMs,
-      });
+  if (settingsPatch || confirmedLocationName.length > 0) {
+    const metaStore = tx.objectStore('meta');
+    const settingsEntry = await metaStore.get('settings');
+    const currentSettings = mergeWithDefaultSettings(settingsEntry?.value);
+    const candidateSettings = {
+      ...currentSettings,
+      ...(settingsPatch ?? {}),
+      ...(confirmedLocationName.length > 0 ? { lastLocationName: confirmedLocationName } : {}),
+    };
+    assertValid(validateSettingsFields(candidateSettings), 'Invalid merged settings');
+    updatedSettings = mergeWithDefaultSettings(candidateSettings);
+    await metaStore.put({ key: 'settings', value: updatedSettings });
+  }
 
-      if (locResult?.savedLocation) {
-        assertValid(validateLocation(locResult.savedLocation), 'Invalid saved location');
-        await locationsStore.put(locResult.savedLocation);
-        savedLocation = locResult.savedLocation;
-      }
-
-      if (typeof locationConfirm.name === 'string' && locationConfirm.name.trim().length > 0) {
-        confirmedLocationName = locationConfirm.name.trim();
-      }
-    }
-
-    if (settingsPatch || confirmedLocationName.length > 0) {
-      const metaStore = tx.objectStore('meta');
-      const settingsEntry = await metaStore.get('settings');
-      const currentSettings = mergeWithDefaultSettings(settingsEntry?.value);
-      const candidateSettings = {
-        ...currentSettings,
-        ...(settingsPatch ?? {}),
-        ...(confirmedLocationName.length > 0 ? { lastLocationName: confirmedLocationName } : {}),
-      };
-      assertValid(validateSettingsFields(candidateSettings), 'Invalid merged settings');
-      updatedSettings = mergeWithDefaultSettings(candidateSettings);
-      await metaStore.put({ key: 'settings', value: updatedSettings });
-    }
-
-    await donePromise;
-  } catch (err) {
-    try {
-      tx.abort();
-    } catch {
-      // Transaction may already be aborted by ConstraintError or other IDB error.
-    }
-    throw normalizeStorageError(err);
+  if (typeof dayOverride === 'boolean') {
+    const metaStore = tx.objectStore('meta');
+    const previous = await metaStore.get('dayOverrides');
+    const next = { ...previous?.value, [normalized.workDate]: dayOverride };
+    assertValid(validateDayOverrides(next), 'Invalid dayOverrides');
+    await metaStore.put({ key: 'dayOverrides', value: next });
   }
 
   const savedPhotoMetas = photoPairs.map((pair) => pair.meta);
@@ -2838,22 +2852,42 @@ function normalizeExifCoords(rawCoords) {
 }
 
 /**
- * Commits a batch import plan day by day following each day's conflictPolicy:
- * - 'skip': skips day
- * - 'append_attachments': writes all items as attachments via addAttachmentPhotoTransaction without modifying records
- * - 'create' / 'overwrite': writes normalized v2 shift record (single or multi-segment, using the exact same
- *   ruleSnapshot/lunch/weekend logic as preview) + all day photos (bound to each segment's inPhotoId/outPhotoId)
- *   in ONE atomic transaction.
+ * Saves all selected dates, including standalone attachments, in one transaction.
+ * Any failure leaves the preview available for a safe retry.
  */
 export async function commitBatchPlanTransaction(plan) {
   if (!plan || typeof plan !== 'object' || !Array.isArray(plan.dayGroups)) {
     throw new TypeError('Invalid batch plan');
   }
+  return runShiftWriteTransaction(tx => writeBatchPlan(tx, plan));
+}
 
-  const db = await openAppDb();
-  const settingsEntry = await db.get('meta', 'settings');
+async function assertBatchRecordUnchanged(tx, workDate, existing, reviewed) {
+  const conflict = () => new Error(workDate + ' 的工时记录已变更，请重新打开批量导图核对');
+  if (!existing || !reviewed) throw conflict();
+
+  // Match the migration used when the preview read the record, including old photo slots.
+  const photos = await tx.objectStore('photos').index('by_workDate').getAll(workDate);
+  const blobs = tx.objectStore('photo_blobs');
+  const dayPhotos = await Promise.all(photos.map(async photo =>
+    photo.cleaned || await blobs.getKey(photo.id) ? photo : { ...photo, missingFile: true },
+  ));
+  const current = migrateRecordToV2(existing, { dayPhotos });
+  // Two edits can share an updatedAt value, for example after clock calibration.
+  const sortObjectKeys = (_key, value) => isPlainObject(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+    : value;
+  if (JSON.stringify(current, sortObjectKeys) !== JSON.stringify(reviewed, sortObjectKeys)) {
+    throw conflict();
+  }
+}
+
+async function writeBatchPlan(tx, plan) {
+  const settingsEntry = await tx.objectStore('meta').get('settings');
   const settings = mergeWithDefaultSettings(settingsEntry?.value);
-  const clockOffsetMs = isValidInteger(settings.clockOffsetMs) ? settings.clockOffsetMs : 0;
+  const nowMs = Date.now() + (isValidInteger(settings.clockOffsetMs) ? settings.clockOffsetMs : 0);
+  const { hashes } = await readActivePhotoHashes(tx);
+  const recordsStore = tx.objectStore('records');
 
   let createdDays = 0;
   let overwrittenDays = 0;
@@ -2873,208 +2907,192 @@ export async function commitBatchPlanTransaction(plan) {
       continue;
     }
 
-    if (policy === CONFLICT_POLICIES.APPEND_ATTACHMENTS) {
-      const nowMs = Date.now() + clockOffsetMs;
-      for (const item of items) {
-        const photoObj = extractBatchItemPhoto(
-          item,
-          'attachment',
-          settings.workerName,
-          trimmedGroupLocation,
-          nowMs,
-        );
-        if (photoObj) {
-          await addAttachmentPhotoTransaction({ workDate, photo: photoObj });
-          savedPhotos += 1;
-        }
+    for (const item of items) {
+      if (item.contentHash && !item.allowDuplicate && hashes.has(item.contentHash)) {
+        throw new Error(`「${item.fileName || '照片'}」已入库，请从本批移除重复照片后重试`);
       }
+      if (item.contentHash) hashes.add(item.contentHash);
+    }
+
+    const existing = await recordsStore.get(workDate);
+    const changesRecord =
+      policy === CONFLICT_POLICIES.CREATE || policy === CONFLICT_POLICIES.OVERWRITE;
+    if (!changesRecord && policy !== CONFLICT_POLICIES.APPEND_ATTACHMENTS) {
+      throw new RangeError(`Unsupported batch conflict policy: ${String(policy)}`);
+    }
+    const extractedSegments = changesRecord
+      ? extractBatchDaySegments(group, existing ? { [workDate]: existing } : {})
+      : [];
+
+    if (extractedSegments.length === 0) {
+      const pairs = items.map(item => {
+        const photo = extractBatchItemPhoto(item, 'attachment', settings.workerName, trimmedGroupLocation, nowMs);
+        if (!photo) throw new Error(`「${item.fileName || '照片'}」未能读取，请重新选择原图`);
+        return buildPhotoPair(workDate, photo, nowMs);
+      });
+      await putPhotoPairs(tx, pairs);
+      savedPhotos += pairs.length;
       appendedDays += 1;
       continue;
     }
 
-    if (policy === CONFLICT_POLICIES.CREATE || policy === CONFLICT_POLICIES.OVERWRITE) {
-      const existing = await db.get('records', workDate);
-      const existingMap = existing ? { [workDate]: existing } : {};
-      const extractedSegments = extractBatchDaySegments(group, existingMap);
-      const nowMs = Date.now() + clockOffsetMs;
-
-      // If no main shift times exist in this group, store any photos safely as attachments only.
-      if (extractedSegments.length === 0) {
-        for (const item of items) {
-          const photoObj = extractBatchItemPhoto(
-            item,
-            'attachment',
-            settings.workerName,
-            trimmedGroupLocation,
-            nowMs,
-          );
-          if (photoObj) {
-            await addAttachmentPhotoTransaction({ workDate, photo: photoObj });
-            savedPhotos += 1;
-          }
-        }
-        appendedDays += 1;
-        continue;
-      }
-
-      const scheduledWorkday =
-        typeof group.scheduledWorkday === 'boolean'
-          ? group.scheduledWorkday
-          : isScheduledWorkday(workDate, plan.dayOverrides ?? {});
-
-      // Share exact same ruleSnapshot resolution (lunch + weekend policy) as preview & live clocking
-      const ruleSnapshot = resolveRuleSnapshotForDate(workDate, {
-        defaultRuleSnapshot: settings.defaultRuleSnapshot,
-        dayOverrides: plan.dayOverrides ?? {},
-        weekendWorkMode: plan.weekendWorkMode ?? settings.weekendWorkMode ?? 'overtime',
-        existingRuleSnapshot: group.ruleSnapshot ?? existing?.ruleSnapshot ?? null,
-        useExistingRule: Boolean(group.ruleSnapshot),
-      });
-
-      const clockInItem = items.find((it) => it.role === ITEM_ROLES.CLOCK_IN);
-      const clockOutItem = items.find((it) => it.role === ITEM_ROLES.CLOCK_OUT);
-      const workerName =
-        clockInItem?.workerName ??
-        clockOutItem?.workerName ??
-        existing?.workerName ??
-        settings.workerName ??
-        '';
-
-      const trimmedClockInLoc =
-        typeof clockInItem?.locationName === 'string' ? clockInItem.locationName.trim() : '';
-      const trimmedClockOutLoc =
-        typeof clockOutItem?.locationName === 'string' ? clockOutItem.locationName.trim() : '';
-      const trimmedExistingLoc =
-        typeof existing?.locationName === 'string' ? existing.locationName.trim() : '';
-      const locationName =
-        trimmedGroupLocation ||
-        trimmedClockInLoc ||
-        trimmedClockOutLoc ||
-        (group.locationName === undefined ? trimmedExistingLoc : '');
-
-      const validGroupLocationSource =
-        typeof group.locationSource === 'string' && LOCATION_SOURCES.includes(group.locationSource)
-          ? group.locationSource
-          : null;
-
-      let locationSource;
-      if (locationName.length === 0) {
-        locationSource = 'empty';
-      } else if (validGroupLocationSource && validGroupLocationSource !== 'empty') {
-        locationSource = validGroupLocationSource;
-      } else if (
-        typeof existing?.locationSource === 'string' &&
-        LOCATION_SOURCES.includes(existing.locationSource) &&
-        existing.locationSource !== 'empty' &&
-        existing.locationName === locationName
-      ) {
-        locationSource = existing.locationSource;
-      } else {
-        locationSource = 'manual';
-      }
-
-      const rawExifCoords =
-        group.exifCoords ?? items.find((it) => it && it.exifCoords)?.exifCoords ?? null;
-      const exifCoords = normalizeExifCoords(rawExifCoords);
-      const locationConfirm =
-        locationName.length > 0 && exifCoords
-          ? {
-              name: locationName,
-              coords: exifCoords,
-              nowMs,
-            }
-          : null;
-
-      // Pre-assign deterministic photo IDs per batch item so every segment binds its exact saved photo ID
-      const itemPhotoIdMap = new Map();
-      const dayPhotos = [];
-      for (const item of items) {
-        const photoId = generateId('photo');
-        const photoObj = extractBatchItemPhoto(
-          item,
-          undefined,
-          workerName,
-          locationName,
-          nowMs,
-          photoId,
-        );
-        if (photoObj) {
-          itemPhotoIdMap.set(item.id, photoId);
-          dayPhotos.push(photoObj);
-        }
-      }
-
-      const existingMigrated = existing ? migrateRecordToV2(existing) : null;
-      const recordSegments = extractedSegments.map((seg, idx) => {
-        const boundInId = seg.inItemId ? itemPhotoIdMap.get(seg.inItemId) ?? null : null;
-        const boundOutId = seg.outItemId ? itemPhotoIdMap.get(seg.outItemId) ?? null : null;
-        // Preserve existing seg_1 inPhotoId if overnight clockOut merged onto an existing shift
-        const preservedInId =
-          !boundInId && idx === 0 && !seg.inItemId && existingMigrated?.segments?.[0]?.inPhotoId
-            ? existingMigrated.segments[0].inPhotoId
-            : null;
-        const finalInId = boundInId ?? preservedInId;
-        const finalInState =
-          seg.clockIn === null
-            ? null
-            : finalInId
-              ? 'present'
-              : idx === 0 && !seg.inItemId && existingMigrated?.segments?.[0]?.inPhotoState
-                ? existingMigrated.segments[0].inPhotoState
-                : 'missing_photo';
-        const finalOutState =
-          seg.clockOut === null ? null : boundOutId ? 'present' : 'missing_photo';
-
-        return {
-          id: seg.id || `seg_${idx + 1}`,
-          clockIn: seg.clockIn,
-          clockInAt: null,
-          clockOut: seg.clockOut,
-          clockOutAt: null,
-          inPhotoId: finalInId,
-          outPhotoId: boundOutId,
-          inPhotoState: finalInState,
-          outPhotoState: finalOutState,
-        };
-      });
-
-      const record = {
-        workDate,
-        clockIn: recordSegments[0]?.clockIn ?? null,
-        clockInAt: null,
-        clockOut: recordSegments[recordSegments.length - 1]?.clockOut ?? null,
-        clockOutAt: null,
-        segments: recordSegments,
-        scheduledWorkday,
-        manualMissing: false,
-        noWork: false,
-        ruleSnapshot,
-        calcVersion: CALC_VERSION,
-        workerName,
-        locationName,
-        locationSource,
-        note: existing?.note ?? '',
-        createdAt: existing?.createdAt ?? nowMs,
-        updatedAt: nowMs,
-      };
-
-      await saveShiftTransaction({
-        record,
-        isStrictlyNew: policy === CONFLICT_POLICIES.CREATE,
-        photos: dayPhotos,
-        locationConfirm,
-      });
-
-      savedPhotos += dayPhotos.length;
-      if (policy === CONFLICT_POLICIES.CREATE) {
-        createdDays += 1;
-      } else {
-        overwrittenDays += 1;
-      }
-      continue;
+    if (policy === CONFLICT_POLICIES.OVERWRITE) {
+      await assertBatchRecordUnchanged(tx, workDate, existing, plan.existingByDate?.[workDate]);
     }
 
-    throw new RangeError(`Unsupported batch conflict policy: ${String(policy)}`);
+    const scheduledWorkday =
+      typeof group.scheduledWorkday === 'boolean'
+        ? group.scheduledWorkday
+        : isScheduledWorkday(workDate, plan.dayOverrides ?? {});
+
+    // Share exact same ruleSnapshot resolution (lunch + weekend policy) as preview & live clocking
+    const ruleSnapshot = resolveRuleSnapshotForDate(workDate, {
+      defaultRuleSnapshot: settings.defaultRuleSnapshot,
+      dayOverrides: plan.dayOverrides ?? {},
+      weekendWorkMode: plan.weekendWorkMode ?? settings.weekendWorkMode ?? 'overtime',
+      existingRuleSnapshot: group.ruleSnapshot ?? existing?.ruleSnapshot ?? null,
+      useExistingRule: Boolean(group.ruleSnapshot),
+    });
+
+    const clockInItem = items.find((it) => it.role === ITEM_ROLES.CLOCK_IN);
+    const clockOutItem = items.find((it) => it.role === ITEM_ROLES.CLOCK_OUT);
+    const workerName =
+      clockInItem?.workerName ??
+      clockOutItem?.workerName ??
+      existing?.workerName ??
+      settings.workerName ??
+      '';
+
+    const trimmedClockInLoc =
+      typeof clockInItem?.locationName === 'string' ? clockInItem.locationName.trim() : '';
+    const trimmedClockOutLoc =
+      typeof clockOutItem?.locationName === 'string' ? clockOutItem.locationName.trim() : '';
+    const trimmedExistingLoc =
+      typeof existing?.locationName === 'string' ? existing.locationName.trim() : '';
+    const locationName =
+      trimmedGroupLocation ||
+      trimmedClockInLoc ||
+      trimmedClockOutLoc ||
+      (group.locationName === undefined ? trimmedExistingLoc : '');
+
+    const validGroupLocationSource =
+      typeof group.locationSource === 'string' && LOCATION_SOURCES.includes(group.locationSource)
+        ? group.locationSource
+        : null;
+
+    let locationSource;
+    if (locationName.length === 0) {
+      locationSource = 'empty';
+    } else if (validGroupLocationSource && validGroupLocationSource !== 'empty') {
+      locationSource = validGroupLocationSource;
+    } else if (
+      typeof existing?.locationSource === 'string' &&
+      LOCATION_SOURCES.includes(existing.locationSource) &&
+      existing.locationSource !== 'empty' &&
+      existing.locationName === locationName
+    ) {
+      locationSource = existing.locationSource;
+    } else {
+      locationSource = 'manual';
+    }
+
+    const rawExifCoords =
+      group.exifCoords ?? items.find((it) => it && it.exifCoords)?.exifCoords ?? null;
+    const exifCoords = normalizeExifCoords(rawExifCoords);
+    const locationConfirm =
+      locationName.length > 0 && exifCoords
+        ? {
+            name: locationName,
+            coords: exifCoords,
+            nowMs,
+          }
+        : null;
+
+    // Pre-assign deterministic photo IDs per batch item so every segment binds its exact saved photo ID
+    const itemPhotoIdMap = new Map();
+    const dayPhotos = [];
+    for (const item of items) {
+      const photoId = generateId('photo');
+      const photoObj = extractBatchItemPhoto(
+        item,
+        undefined,
+        workerName,
+        locationName,
+        nowMs,
+        photoId,
+      );
+      if (!photoObj) throw new Error(`「${item.fileName || '照片'}」未能读取，请重新选择原图`);
+      itemPhotoIdMap.set(item.id, photoId);
+      dayPhotos.push(photoObj);
+    }
+
+    const existingMigrated = existing ? migrateRecordToV2(existing) : null;
+    const recordSegments = extractedSegments.map((seg, idx) => {
+      const boundInId = seg.inItemId ? itemPhotoIdMap.get(seg.inItemId) ?? null : null;
+      const boundOutId = seg.outItemId ? itemPhotoIdMap.get(seg.outItemId) ?? null : null;
+      // Preserve existing seg_1 inPhotoId if overnight clockOut merged onto an existing shift
+      const preservedInId =
+        !boundInId && idx === 0 && !seg.inItemId && existingMigrated?.segments?.[0]?.inPhotoId
+          ? existingMigrated.segments[0].inPhotoId
+          : null;
+      const finalInId = boundInId ?? preservedInId;
+      const finalInState =
+        seg.clockIn === null
+          ? null
+          : finalInId
+            ? 'present'
+            : idx === 0 && !seg.inItemId && existingMigrated?.segments?.[0]?.inPhotoState
+              ? existingMigrated.segments[0].inPhotoState
+              : 'missing_photo';
+      const finalOutState =
+        seg.clockOut === null ? null : boundOutId ? 'present' : 'missing_photo';
+
+      return {
+        id: seg.id || `seg_${idx + 1}`,
+        clockIn: seg.clockIn,
+        clockInAt: null,
+        clockOut: seg.clockOut,
+        clockOutAt: null,
+        inPhotoId: finalInId,
+        outPhotoId: boundOutId,
+        inPhotoState: finalInState,
+        outPhotoState: finalOutState,
+      };
+    });
+
+    const record = {
+      workDate,
+      clockIn: recordSegments[0]?.clockIn ?? null,
+      clockInAt: null,
+      clockOut: recordSegments[recordSegments.length - 1]?.clockOut ?? null,
+      clockOutAt: null,
+      segments: recordSegments,
+      scheduledWorkday,
+      manualMissing: false,
+      noWork: false,
+      ruleSnapshot,
+      calcVersion: CALC_VERSION,
+      workerName,
+      locationName,
+      locationSource,
+      note: existing?.note ?? '',
+      createdAt: existing?.createdAt ?? nowMs,
+      updatedAt: nowMs,
+    };
+
+    await writeShiftRecord(tx, {
+      record,
+      isStrictlyNew: policy === CONFLICT_POLICIES.CREATE,
+      photos: dayPhotos,
+      locationConfirm,
+    });
+
+    savedPhotos += dayPhotos.length;
+    if (policy === CONFLICT_POLICIES.CREATE) {
+      createdDays += 1;
+    } else {
+      overwrittenDays += 1;
+    }
   }
 
   return {

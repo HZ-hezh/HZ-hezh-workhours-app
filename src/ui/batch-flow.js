@@ -27,7 +27,6 @@ import {
   terminateIdleOcrWorkers,
   UNRECOGNIZED_TIME_MESSAGE,
 } from '../core/photo-parse.js';
-import { purgeOrphanPhotos } from '../core/storage.js';
 import {
   buildWatermarkPhotoFilename,
   savePhotoToDevice,
@@ -81,8 +80,6 @@ function formatLocationSourcesLabel(sources = []) {
  */
 export function openBatchImportFlow(store) {
   store.beginDraft('batch-import');
-  // Automatically purge any orphan photos/blobs before batch import opens
-  const initialPurgePromise = purgeOrphanPhotos().catch(() => {});
 
   let closed = false;
   let parsing = false;
@@ -93,6 +90,7 @@ export function openBatchImportFlow(store) {
   let removal = null;
   const foldedDates = new Set();
   const expandedSettings = new Set();
+  const expandedPhotoActions = new Set();
   let ocrWarning = '';
   let lastInterceptedDuplicates = [];
   const customLunchOpenDates = new Set();
@@ -137,12 +135,9 @@ export function openBatchImportFlow(store) {
   };
 
   /**
-   * Purges orphan DB photos first, then collects active photo file hashes AND conflict source
-   * metadata freshly from IndexedDB (`records` as single source of truth) plus current plan items.
+   * Collect existing photo hashes and conflict labels from IndexedDB and the current preview.
    */
   const collectFreshExistingHashState = async () => {
-    await initialPurgePromise;
-    await purgeOrphanPhotos().catch(() => {});
     const hashes = new Set();
     const hashSources = new Map();
 
@@ -254,7 +249,8 @@ export function openBatchImportFlow(store) {
     bodyEl,
     footerEl: footer,
     beforeClose: async () => {
-      if (committed || committing) return true;
+      if (committing) return false;
+      if (committed) return true;
       const pendingCount = plan?.pendingItems?.length || 0;
       const groupedCount = (plan?.dayGroups || []).reduce((acc, g) => acc + (g.items?.length || 0), 0);
       if (parsing || pendingCount + groupedCount > 0) {
@@ -284,6 +280,7 @@ export function openBatchImportFlow(store) {
       lastInterceptedDuplicates = [];
       ocrWarning = '';
       customLunchOpenDates.clear();
+      expandedPhotoActions.clear();
       pendingDrafts.clear();
       revokeAllThumbs();
       terminateIdleOcrWorkers().catch(() => {});
@@ -329,7 +326,12 @@ export function openBatchImportFlow(store) {
   function updateCommitButtonState() {
     if (removal && plan !== removal.after) removal = null;
     undo.hidden = !removal || parsing || committing;
-    if (committing) return;
+    contentBox.inert = committing;
+    fileInput.disabled = parsing || committing;
+    if (committing) {
+      commitBtn.disabled = true;
+      return;
+    }
     const activeDays = (plan?.dayGroups || []).filter(group => group.conflictPolicy !== CONFLICT_POLICIES.SKIP);
     const photoCount = activeDays.reduce((sum, group) => sum + group.items.length, 0);
     const pendingCount = plan?.pendingItems?.length || 0;
@@ -959,6 +961,8 @@ export function openBatchImportFlow(store) {
                 <button type="button" class="pill${item.role === ITEM_ROLES.ATTACHMENT ? ' active' : ''}" data-role-val="${ITEM_ROLES.ATTACHMENT}">附件</button>
               `;
 
+          const expanded = expandedPhotoActions.has(item.id);
+          const actionsId = 'batch-actions-' + item.id;
           row.classList.add('batch-photo-entry');
           row.innerHTML = `
             <button type="button" class="photo-thumb" data-action="view-thumb" aria-label="预览 ${escapeHtml(item.fileName || '照片')}">
@@ -969,18 +973,26 @@ export function openBatchImportFlow(store) {
               <input type="time" value="${escapeHtml(hasValidTime ? item.time : '')}" aria-label="手动调整拍摄时间" data-role="item-time-adjust" data-testid="batch-item-time-input" />
             </label>
             <div class="pill-group batch-photo-roles${group.splitTwoSegments ? ' split-roles' : ''}">${roleButtonsHtml}</div>
-            <details class="batch-photo-more">
-              <summary aria-label="照片选项">⋯</summary>
-              <div class="batch-photo-actions">
+            <button type="button" class="btn btn-ghost batch-photo-toggle" aria-label="照片选项" aria-controls="${escapeHtml(actionsId)}" aria-expanded="${expanded}">⋯</button>
+            <div id="${escapeHtml(actionsId)}" class="batch-photo-actions"${expanded ? '' : ' hidden'}>
                 <small>${escapeHtml(item.fileName || '相册图片')}${item.isOvernightMerged ? ' · 次日跨夜' : ''}</small>
                 <label>归档日期 <input type="date" class="input batch-item-date-input" value="${escapeHtml(group.workDate)}" aria-label="修改照片归档日期" data-role="batch-item-date" data-testid="batch-item-date-input" /></label>
                 ${itemBlob ? `<button type="button" class="btn btn-secondary btn-sm" data-action="save-batch-photo" data-testid="btn-save-batch-photo" title="${escapeHtml(getPhotoSavePathLabel())}">保存到相册</button>` : ''}
                 <button type="button" class="btn btn-ghost btn-sm" data-action="delete-batch-photo" data-testid="delete-batch-photo">移除照片</button>
                 ${item.locationName || item.locationStatus ? `<small>${escapeHtml(item.locationName || item.locationStatus)}</small>` : ''}
-              </div>
-            </details>
+            </div>
             ${!hasValidTime ? `<div class="batch-adjust-warn" data-testid="batch-item-time-unrecognized">${escapeHtml(UNRECOGNIZED_TIME_MESSAGE)}</div>` : ''}
           `;
+
+          const photoActions = row.querySelector('.batch-photo-actions');
+          const photoToggle = row.querySelector('.batch-photo-toggle');
+          photoToggle.addEventListener('click', () => {
+            const willExpand = photoActions.hidden;
+            if (willExpand) expandedPhotoActions.add(item.id);
+            else expandedPhotoActions.delete(item.id);
+            photoActions.hidden = !willExpand;
+            photoToggle.setAttribute('aria-expanded', String(willExpand));
+          });
 
           const itemDateInp = row.querySelector('[data-role="batch-item-date"]');
           if (itemDateInp) {
@@ -1057,7 +1069,7 @@ export function openBatchImportFlow(store) {
               chip.onclick = () => handleInlineFieldUpdate(item.id, { time: candidate.value });
               candidates.append(chip);
             }
-            row.querySelector('.batch-photo-actions').append(candidates);
+            photoActions.append(candidates);
           }
 
           row.querySelectorAll('[data-role-val]').forEach((btn) => {
@@ -1096,11 +1108,7 @@ export function openBatchImportFlow(store) {
   });
 
   async function parseFilesIntoPlan(files, { skipDuplicateCheck = false } = {}) {
-    if (!Array.isArray(files) || files.length === 0) return;
-
-    if (abortController) {
-      abortController.abort();
-    }
+    if (closed || parsing || committing || !Array.isArray(files) || files.length === 0) return;
 
     ocrWarning = '';
     if (!skipDuplicateCheck) {
@@ -1120,15 +1128,14 @@ export function openBatchImportFlow(store) {
       renderPlan();
     }
 
-    const preState = store.getState();
-    const { hashes: existingHashes, hashSources: existingHashSources } = skipDuplicateCheck
-      ? { hashes: new Set(), hashSources: new Map() }
-      : await collectFreshExistingHashState();
-    if (closed) return;
-
-    const effectiveNowMs =
-      typeof store.getNowMs === 'function' ? store.getNowMs() : Date.now();
     try {
+      const preState = store.getState();
+      const { hashes: existingHashes, hashSources: existingHashSources } = skipDuplicateCheck
+        ? { hashes: new Set(), hashSources: new Map() }
+        : await collectFreshExistingHashState();
+      if (closed) return;
+
+      const effectiveNowMs = typeof store.getNowMs === 'function' ? store.getNowMs() : Date.now();
       const result = await parseBatchPhotosSerial(files, {
         signal: abortController.signal,
         savedLocations: preState.locations || [],
@@ -1170,8 +1177,19 @@ export function openBatchImportFlow(store) {
       const defaultRuleSnapshot =
         state.settings?.defaultRuleSnapshot || DEFAULT_RULE_SNAPSHOT;
 
-      if (Array.isArray(result.items) && result.items.length > 0) {
-        plan = mergeBatchItemsIntoPlan(plan, result.items, {
+      const readableItems = result.items.filter(item => Boolean(item.photoData?.blob));
+      if (readableItems.length !== result.items.length) {
+        const names = result.items.filter(item => !item.photoData?.blob).map(item => item.fileName);
+        const shown = names.slice(0, 3).join('、');
+        const suffix = names.length > 3 ? '等 ' + names.length + ' 张' : '';
+        ocrWarning = [ocrWarning, '无法读取 ' + shown + suffix + '，请重新选择原图。这些照片未加入待入库列表。']
+          .filter(Boolean).join(' ');
+      }
+      if (readableItems.length > 0) {
+        const items = skipDuplicateCheck
+          ? readableItems.map(item => ({ ...item, allowDuplicate: true }))
+          : readableItems;
+        plan = mergeBatchItemsIntoPlan(plan, items, {
           existingByDate: state.recordsByDate || {},
           dayOverrides: state.dayOverrides || {},
           defaultRuleSnapshot,
@@ -1184,13 +1202,13 @@ export function openBatchImportFlow(store) {
 
       if (result.cancelled) {
         showToast(
-          result.items?.length > 0
-            ? `已取消，保留已解析的 ${result.items.length} 张照片`
+          readableItems.length > 0
+            ? '已取消，保留已解析的 ' + readableItems.length + ' 张照片'
             : '已取消本次批量解析',
           'info',
         );
-      } else if (skipDuplicateCheck && result.items?.length > 0) {
-        showToast(`已忽略重复并导入 ${result.items.length} 张照片`, 'success', 3200);
+      } else if (skipDuplicateCheck && readableItems.length > 0) {
+        showToast('已忽略重复并加入 ' + readableItems.length + ' 张照片', 'success', 3200);
       }
 
       renderPlan();
@@ -1227,22 +1245,21 @@ export function openBatchImportFlow(store) {
       (g) => g.conflictPolicy !== CONFLICT_POLICIES.SKIP,
     ).length;
 
-    if (plan.pendingItems.length > 0) {
-      const proceed = await openConfirmDialog({
-        title: '部分照片未识别拍摄日期',
-        message: `还有 ${plan.pendingItems.length} 张照片未选归档日期。继续入库将正常保存已归档的 ${activeDayCount} 天照片，未归档照片会被跳过。确定继续吗？`,
-        confirmText: '跳过未归档并入库',
-        cancelText: '返回微调',
-      });
-      if (!proceed) return;
-    }
-
     committing = true;
-    undo.hidden = true;
-    commitBtn.disabled = true;
-    commitBtn.textContent = '正在入库…';
+    updateCommitButtonState();
 
     try {
+      if (plan.pendingItems.length > 0) {
+        const proceed = await openConfirmDialog({
+          title: '部分照片未识别拍摄日期',
+          message: `还有 ${plan.pendingItems.length} 张照片未选归档日期。继续入库将正常保存已归档的 ${activeDayCount} 天照片，未归档照片会被跳过。确定继续吗？`,
+          confirmText: '跳过未归档并入库',
+          cancelText: '返回微调',
+        });
+        if (!proceed) return;
+      }
+      if (closed) return;
+      commitBtn.textContent = '正在入库…';
       const summary = await store.commitBatchPlan(plan);
       committed = true;
       const parts = [];
@@ -1250,16 +1267,18 @@ export function openBatchImportFlow(store) {
       if (summary.overwrittenDays > 0) parts.push(`覆盖 ${summary.overwrittenDays} 天`);
       if (summary.appendedDays > 0) parts.push(`追加附件 ${summary.appendedDays} 天`);
       if (summary.savedPhotos > 0) parts.push(`保存 ${summary.savedPhotos} 张照片`);
+      const successMessage = parts.length > 0 ? '批量入库完成：' + parts.join('，') : '已完成批量导入';
       showToast(
-        parts.length > 0 ? `批量入库完成：${parts.join('，')}` : '已完成批量导入',
+        summary.needsRefresh ? successMessage + '。请刷新页面查看最新记录。' : successMessage,
         'success',
         3500,
       );
       sheet.close();
     } catch (err) {
-      committing = false;
-      updateCommitButtonState();
       showToast(err?.message || '批量入库失败', 'error', 3600);
+    } finally {
+      committing = false;
+      if (!closed) updateCommitButtonState();
     }
   });
 

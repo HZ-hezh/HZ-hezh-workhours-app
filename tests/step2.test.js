@@ -2140,6 +2140,27 @@ describe('26. Real-Device Bug Fixes — 0-record orphan dedup, conflict sources,
     assert.equal(mixedDb.stores.photos.has('photo_orphan_2'), false);
   });
 
+  it('keeps a date-only batch attachment through cleanup and duplicate lookup', async () => {
+    const photo = {
+      id: 'batch-attachment',
+      workDate: '2026-12-05',
+      source: 'batch',
+      purpose: 'attachment',
+      contentHash: 'attachment-hash',
+    };
+    const db = createMockAppDb({
+      records: [],
+      photos: [photo],
+      photoBlobs: [{ id: photo.id, blob: new Blob(['image']) }],
+    });
+
+    const cleanup = await purgeOrphanPhotos(db);
+    assert.equal(cleanup.purgedPhotos, 0);
+    assert.equal(db.stores.photo_blobs.has(photo.id), true);
+    const duplicate = await findDuplicatePhotoFresh({ contentHash: photo.contentHash }, db);
+    assert.equal(duplicate?.id, photo.id);
+  });
+
   it('Bug 4: reports exact duplicate conflict sources (db / plan / intra-batch) and supports skipDuplicateCheck force-import override', async () => {
     const bytesA = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x11, 0x22, 0x33, 0x44, 0xff, 0xd9]);
     const bytesB = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x55, 0x66, 0x77, 0x88, 0xff, 0xd9]);

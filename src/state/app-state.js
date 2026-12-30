@@ -947,16 +947,12 @@ export function createAppStore() {
             ? { name: finalLocationName, coords, nowMs: effectiveNow }
             : null;
 
-        await saveSettingsAndOverrides({
-          settings: state.settings,
-          dayOverrides: nextOverrides,
-        });
-
         const saved = await saveShiftTransaction({
           record,
           isStrictlyNew: false,
           photo: photoToSave,
           locationConfirm,
+          dayOverride: false,
         });
 
         await reloadFromDb(effectiveNow);
@@ -992,11 +988,6 @@ export function createAppStore() {
         }
       }
 
-      await saveSettingsAndOverrides({
-        settings: state.settings,
-        dayOverrides: nextOverrides,
-      });
-
       let savedRecord = null;
       if (existing) {
         let nextRuleSnapshot;
@@ -1016,6 +1007,7 @@ export function createAppStore() {
         const updatedRecord = {
           ...existing,
           scheduledWorkday: true,
+          noWork: false,
           ruleSnapshot: nextRuleSnapshot,
           note: trimmedNote.length > 0 ? trimmedNote : (existing.note ?? ''),
           updatedAt: effectiveNow,
@@ -1024,8 +1016,11 @@ export function createAppStore() {
         const saved = await saveShiftTransaction({
           record: updatedRecord,
           isStrictlyNew: false,
+          dayOverride: true,
         });
         savedRecord = saved.record;
+      } else {
+        await saveSettingsAndOverrides({ dayOverrides: nextOverrides });
       }
 
       await reloadFromDb(effectiveNow);
@@ -1265,7 +1260,13 @@ export function createAppStore() {
   async function commitBatchPlan(plan) {
     return withSaveLock(async () => {
       const summary = await commitBatchPlanTransaction(plan);
-      await reloadFromDb();
+      try {
+        await reloadFromDb();
+      } catch (err) {
+        // The batch is already committed. A refresh error must not offer a write retry.
+        console.error('Failed to refresh after batch import', err);
+        return { ...summary, needsRefresh: true };
+      }
       return summary;
     });
   }

@@ -27,19 +27,20 @@ async function openTool(load, name, ...args) {
   try {
     const tool = await load();
     if (home?.closest('.app-shell > .page-content') && !document.querySelector('.sheet-backdrop, .modal-backdrop')) {
-      return tool[name](...args);
+      return await tool[name](...args);
     }
-  } catch {
+  } catch (err) {
+    console.error('Failed to open home tool', name, err);
     showToast('页面加载失败，请刷新后重试', 'error');
   } finally {
     loading = false;
   }
 }
 
-const clock = () => import('./clock-flow.js');
-const openClockInFlow = (...args) => openTool(clock, 'openClockInFlow', ...args);
-const openClockOutFlow = (...args) => openTool(clock, 'openClockOutFlow', ...args);
-const openAddSegmentFlow = (...args) => openTool(clock, 'openAddSegmentFlow', ...args);
+const loadClockFlow = () => import('./clock-flow.js');
+const openClockInFlow = (...args) => openTool(loadClockFlow, 'openClockInFlow', ...args);
+const openClockOutFlow = (...args) => openTool(loadClockFlow, 'openClockOutFlow', ...args);
+const openAddSegmentFlow = (...args) => openTool(loadClockFlow, 'openAddSegmentFlow', ...args);
 const openDayDetailDrawer = (...args) => openTool(() => import('./calendar-tab.js'), 'openDayDetailDrawer', ...args);
 
 const BACKUP_REMINDER_DAYS = 30;
@@ -273,9 +274,10 @@ export function renderHomeTab(containerEl, store) {
   const face = document.createElement('section');
   face.className = 'punch-face';
   const value = time || formatLocalTime(nowDateObj);
+  const [hour, minute] = value.split(':');
   face.innerHTML = `
     <div class="punch-date">${nowDateObj.getMonth() + 1} 月 ${nowDateObj.getDate()} 日　${formatChineseWeekday(todayDate, true)}</div>
-    <div class="punch-time" data-testid="home-live-clock" data-text="${escapeHtml(value)}">${escapeHtml(value)}</div>
+    <div class="punch-time" data-testid="home-live-clock" data-text="${escapeHtml(value)}"><span>${escapeHtml(hour)}</span><span class="punch-time-separator">:</span><span>${escapeHtml(minute)}</span></div>
     <button class="punch-status" data-testid="${working ? 'active-shift-card' : 'punch-status'}">${status}</button>
     <button class="punch-place">${icons.pin}<span>${escapeHtml(location || '添加地点')}</span></button>
     <div class="punch-stats">
@@ -285,12 +287,17 @@ export function renderHomeTab(containerEl, store) {
         </button>`).join('')}
     </div>`;
   containerEl.append(face);
-  const clock = face.querySelector('.punch-time');
+  const clockDisplay = face.querySelector('.punch-time');
   if (!time) {
     homeLiveTickTimerId = window.setInterval(() => {
-      if (!clock.isConnected) return clearHomeLiveTimer();
+      if (!clockDisplay.isConnected) return clearHomeLiveTimer();
       const current = formatLocalTime(new Date(getLiveNowMs(store, store.getState())));
-      if (clock.dataset.text !== current) clock.textContent = clock.dataset.text = current;
+      if (clockDisplay.dataset.text !== current) {
+        const [nextHour, nextMinute] = current.split(':');
+        clockDisplay.dataset.text = current;
+        clockDisplay.firstElementChild.textContent = nextHour;
+        clockDisplay.lastElementChild.textContent = nextMinute;
+      }
     }, 1000);
   }
   face.querySelector('.punch-status').onclick = () => {
@@ -374,7 +381,7 @@ export function renderHomeTab(containerEl, store) {
   tools.innerHTML = `
     <button class="glass-pill" data-testid="btn-comp-off">${icons.moon}调休</button>
     <button class="glass-pill" data-testid="btn-batch-import">${icons.photo}批量导图</button>`;
-  tools.firstElementChild.onclick = () => openTool(clock, 'openCompOffFlow', store);
+  tools.firstElementChild.onclick = () => openTool(loadClockFlow, 'openCompOffFlow', store);
   tools.lastElementChild.onclick = () => openTool(() => import('./batch-flow.js'), 'openBatchImportFlow', store);
   containerEl.append(tools);
 }

@@ -558,13 +558,26 @@ function assertValidPlan(plan) {
 }
 
 function reassignItemsForGroup(items, splitTwoSegments) {
-  if (splitTwoSegments) {
-    const twoSeg = assignTwoSegmentRolesForItems(items);
-    if (twoSeg) {
-      return { items: twoSeg, splitTwoSegments: true };
+  const twoSegments = splitTwoSegments ? assignTwoSegmentRolesForItems(items) : null;
+  const manualRoles = new Map();
+  for (const item of items) {
+    if (!item.roleManuallyAssigned) continue;
+    if (item.role === ITEM_ROLES.ATTACHMENT ||
+        (parseTimeToMinutes(item.time) !== null &&
+          (twoSegments || (item.role !== ITEM_ROLES.SEG2_CLOCK_IN && item.role !== ITEM_ROLES.SEG2_CLOCK_OUT)))) {
+      manualRoles.set(item.id, item.role);
     }
   }
-  return { items: autoAssignRolesForItems(items), splitTwoSegments: false };
+  const claimedSlots = new Set([...manualRoles.values()].filter(role => UNIQUE_SLOT_ROLES.has(role)));
+  const assigned = (twoSegments || autoAssignRolesForItems(items)).map(item => {
+    const manual = manualRoles.get(item.id);
+    return {
+      ...item,
+      role: manual ?? (claimedSlots.has(item.role) ? ITEM_ROLES.ATTACHMENT : item.role),
+      roleManuallyAssigned: Boolean(manual),
+    };
+  });
+  return { items: assigned, splitTwoSegments: Boolean(twoSegments) };
 }
 
 export function buildBatchImportPlan(items, options = {}) {
@@ -718,7 +731,7 @@ export function toggleBatchDayTwoSegments(plan, workDate, forceEnabled) {
     const updated = {
       ...group,
       splitTwoSegments: nextEnabled,
-      items: nextItems,
+      items: nextItems.map(item => ({ ...item, roleManuallyAssigned: false })),
     };
     const preview = computePreviewState(updated, plan.existingByDate);
     updated.previewCalc = preview.previewCalc;
@@ -762,10 +775,10 @@ export function setBatchItemRole(plan, workDate, itemId, newRole) {
 
     const nextItems = group.items.map((it) => {
       if (it.id === itemId) {
-        return cloneItem(it, { role: newRole });
+        return cloneItem(it, { role: newRole, roleManuallyAssigned: true });
       }
       if (UNIQUE_SLOT_ROLES.has(newRole) && it.role === newRole) {
-        return cloneItem(it, { role: ITEM_ROLES.ATTACHMENT });
+        return cloneItem(it, { role: ITEM_ROLES.ATTACHMENT, roleManuallyAssigned: true });
       }
       return it;
     });
@@ -907,6 +920,7 @@ export function applyOvernightMerge(plan, fromDate, itemId, targetDate) {
     workDate: targetDate,
     originalWorkDate: sourceItem.originalWorkDate ?? fromDate,
     role: ITEM_ROLES.CLOCK_OUT,
+    roleManuallyAssigned: true,
     isOvernightMerged: true,
   });
 
@@ -1382,6 +1396,7 @@ export function updateBatchItemFields(
         }
       : {}),
     isOvernightMerged: sourceDate && nextWorkDate === sourceDate ? Boolean(sourceItem.isOvernightMerged) : false,
+    roleManuallyAssigned: sourceDate === nextWorkDate && Boolean(sourceItem.roleManuallyAssigned),
     needsTimeAdjust: parseTimeToMinutes(nextTime) === null,
   });
 
