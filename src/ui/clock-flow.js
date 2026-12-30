@@ -2436,6 +2436,7 @@ function openClockCaptureSheet(store, config) {
   confirmationMotion = bindPunchConfirmation({
     sheet,
     button: submitBtn,
+    hasPhoto: () => Boolean(preparedPhoto?.blob),
     submit: submitPrimary,
   });
   syncPhotoConfirm();

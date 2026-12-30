@@ -21,7 +21,7 @@ function celebrate(effect, gesture, background, reduced) {
   effect.success(gesture, background, finish);
 }
 
-export function bindPunchConfirmation({ sheet, button, submit }) {
+export function bindPunchConfirmation({ sheet, button, hasPhoto, submit }) {
   stopSuccess?.();
   const shell = document.querySelector('.app-shell[data-active-tab=home]');
   const dock = shell?.querySelector('[data-tab=home] .tab-icon');
@@ -136,6 +136,7 @@ export function bindPunchConfirmation({ sheet, button, submit }) {
     if (event) move(event);
     advance(g, performance.now());
     if (!g.inside || (g.started ? g.p < 1 : g.left)) return cancel();
+    g.hasPhoto = hasPhoto();
     saving = true;
     cancelAnimationFrame(frame);
     button.classList.remove('punch-press');
